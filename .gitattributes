@@ -1,0 +1,19 @@
+# 统一行尾为 LF：Rust 源码、配置、文档都是文本，跨平台协作时不留噪音
+* text=auto eol=lf
+
+*.rs   text eol=lf
+*.toml text eol=lf
+*.ron  text eol=lf
+*.md   text eol=lf
+*.py   text eol=lf
+*.html text eol=lf
+
+# 二进制
+*.exe  binary
+*.png  binary
+*.jpg  binary
+*.wav  binary
+*.ogg  binary
+
+# Cargo.lock 对 binary 项目必须入库（保证构建可复现），且不做 diff 折叠
+Cargo.lock merge=binary

@@ -1,0 +1,27 @@
+# Rust / Cargo
+# 注意是 target/ 而不是 /target：workspace 里子包单独编译时会生成
+# crates/*/target，只锚根目录会漏掉（曾误提交 24MB 构建产物）。
+target/
+**/*.rs.bk
+*.pdb
+
+# 模拟器编译产物（源码入库，exe 不入库）
+tools/sim/sim.exe
+tools/sim2/sim2.exe
+tools/sim/last_run.txt
+tools/sim/run_*.txt
+tools/sim2/run_*.txt
+
+# 存档（原型阶段不追踪玩家数据）
+*.sav
+meta.ron.tmp
+run.ron.tmp
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+.DS_Store
+
+# 注意：.workbuddy/ 是项目数据，不是缓存，不要忽略也不要删除

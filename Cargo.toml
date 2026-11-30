@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+members = ["crates/tog-core", "crates/tog-game"]
+# 默认只构建可执行的那一层；core 作为依赖自动参与
+default-members = ["crates/tog-game"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.1"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Bevy 官方建议：自身代码 opt-level=1（增量编译快），依赖 opt-level=3（运行快）。
+# 自身不开 3 是因为全量优化会显著拖慢每次改动的链接。
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

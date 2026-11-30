@@ -1,0 +1,15 @@
+[package]
+name = "tog-game"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "万神黄昏 · Bevy 表现层"
+
+[dependencies]
+bevy = "0.20.1"
+tog-core = { path = "../tog-core" }
+
+[lints.rust]
+unsafe_code = "forbid"
