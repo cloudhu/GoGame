@@ -200,13 +200,17 @@ fn setup_hud(mut commands: Commands) {
         });
 
     // ── 左下：战报 ──
+    //
+    // 从"底部横条"改成"左栏第二块"：手牌栏现在最多放 8 张卡、居中铺满底部，
+    // 一条 372 宽的横条会和它抢位置。左侧竖排是唯一不打架的方案，
+    // 顺手也让"选中详情 / 战报"变成同一列——都在回答"我这局怎么样"。
     commands
         .spawn((
             Node {
                 position_type: PositionType::Absolute,
                 left: Val::Px(12.0),
-                bottom: Val::Px(16.0),
-                width: Val::Px(372.0),
+                top: Val::Px(228.0),
+                width: Val::Px(236.0),
                 min_height: Val::Px(96.0),
                 padding: UiRect::all(Val::Px(10.0)),
                 border: UiRect::all(Val::Px(1.0)),

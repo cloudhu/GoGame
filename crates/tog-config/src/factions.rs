@@ -1,9 +1,12 @@
-//! `config/factions.ron`：8 阵营、11 词条、8 流派、掉落权重与节奏。
+//! `config/factions.ron`：8 阵营、11 词条、8 流派、双子共鸣、掉落权重与节奏。
 //!
-//! 未建模的字段（`dual_resonance` / `opposition` / `faction_passives` /
-//! `boss_resistance` / `scouting`）目前没有代码消费。serde 默认忽略未知字段，
+//! 未建模的字段（`opposition` / `faction_passives` / `boss_resistance` /
+//! `scouting`）目前没有代码消费。serde 默认忽略未知字段，
 //! 所以它们仍留在文件里给策划看，等实现到那一层再加类型——现在建模等于写死一堆
 //! 没人读的结构体，反而增加维护面。
+//!
+//! `dual_resonance` 例外：卡面要显示"这尊神和谁共鸣"，它是玩家看得见的字段，
+//! 所以已经建模（[`DualResonanceCfg`]）。
 
 use serde::Deserialize;
 
@@ -18,12 +21,43 @@ pub struct FactionsFile {
     pub tags: Vec<TagCfg>,
     /// 8 个流派。
     pub loadouts: Vec<LoadoutCfg>,
+    /// 双子共鸣（两阵营配对）。
+    pub dual_resonance: Vec<DualResonanceCfg>,
     /// 掉落权重。
     pub drop_weights: DropWeightsByRoomCfg,
     /// 掉落节奏。
     pub drop_pacing: DropPacingCfg,
     /// 阵营锁定参数。
     pub faction_lock: FactionLockCfg,
+}
+
+impl FactionsFile {
+    /// 某阵营参与的双子共鸣。没有配对时返回 `None`（8 阵营里必然有，但别假定）。
+    #[must_use]
+    pub fn resonance_of(&self, pantheon: &str) -> Option<&DualResonanceCfg> {
+        self.dual_resonance
+            .iter()
+            .find(|r| r.pair.iter().any(|p| p == pantheon))
+    }
+
+    /// 某阵营的**本命词条**：`native` 指向本阵营，且乘法维度与阵营一致的那一条。
+    ///
+    /// 为什么要"维度一致"这一条件：儒的本命词条有两条（供奉 / 礼序），
+    /// 供奉是通用词条（任何神系都要烧香），礼序才是儒"站对位置越站越强"的那个机制。
+    /// 卡面上写"供奉"会让玩家以为儒的核心是通用操作——错的是信息，不是数值。
+    /// 维度对不上时（例如阿萨的 Reuse 没有专属词条）回落到第一条本命词条，
+    /// 宁可写一条不够精确的，也不要在卡面上留白。
+    #[must_use]
+    pub fn native_tag(&self, pantheon: &PantheonCfg) -> Option<&TagCfg> {
+        let mut first: Option<&TagCfg> = None;
+        for tag in self.tags.iter().filter(|t| t.native == pantheon.id) {
+            if tag.mult_axis == pantheon.mult_axis {
+                return Some(tag);
+            }
+            first = first.or(Some(tag));
+        }
+        first
+    }
 }
 
 /// 一个阵营。
@@ -308,6 +342,21 @@ impl DropWeightsCfg {
             ("growth", self.growth),
         ]
     }
+}
+
+/// 双子共鸣：两个阵营各带 ≥2 尊神时解锁的联动效果。
+#[derive(Debug, Clone, Deserialize)]
+pub struct DualResonanceCfg {
+    /// id。
+    pub id: String,
+    /// 共鸣名。
+    pub name: String,
+    /// 配对的两个阵营 id。
+    pub pair: Vec<String>,
+    /// 效果。
+    pub effect: String,
+    /// 触发条件。
+    pub condition: String,
 }
 
 /// 掉落节奏。

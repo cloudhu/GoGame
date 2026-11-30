@@ -13,8 +13,8 @@
 ## 快速开始
 
 ```bash
-cargo run                          # 启动原型（3×3 棋盘 + 6 尊神祇 + HUD + 卡牌商店）
-cargo test --workspace             # 48 项单测（规则 32 / 配置契约 10 / 卡牌交易 6），0.00s
+cargo run                          # 启动原型（8×8 双半场棋盘 + 河界 + 6 尊神祇 + HUD + 卡牌商店）
+cargo test --workspace             # 56 项单测（规则 32 / 配置契约 10 / 棋盘几何与卡牌 14），0.00s
 cargo run --release -p tog-sim     # 八流派千局模拟，约 40s，结论见 docs/14
 ```
 
@@ -33,18 +33,24 @@ cargo run --release -p tog-sim     # 八流派千局模拟，约 40s，结论见
 画面会自动按队伍战力挑一间 `need` 最接近的房——调高等级会真的换成更强的敌人。
 体力 8/12 起手，每打完一场（离开结算）恢复 3 点，上限 12。
 
+棋盘是 **8 列 × 8 行、每方 32 格**，中间一条河界（楚河汉界）。红方（己方）在下半场，
+蓝方（敌方）在上半场；**整备阶段谁也不越界，开战后双方前沿一起推进到河岸**——
+敌方不是"本来就在那儿"，是打过来的。手牌只显示实际持有的卡，超过 760px 宽自动折叠。
+
 视觉验证（可复现）：
 
 ```bash
-TOG_DEMO_LEVELS=1 TOG_CAPTURE="screenshots/ui_ready.png" TOG_CAPTURE_DELAY=3.5 cargo run
-TOG_SHOP=1 TOG_CAPTURE="screenshots/ui_shop.png" TOG_CAPTURE_DELAY=3.5 cargo run
-TOG_DEMO_LEVELS=1 TOG_AUTOBATTLE=1 TOG_CAPTURE="screenshots/ui_battle.png" TOG_CAPTURE_DELAY=3.2 cargo run
+TOG_DEMO_LEVELS=1 TOG_CAPTURE="screenshots/ui_ready.png" TOG_CAPTURE_DELAY=3.0 cargo run
+TOG_SHOP=1 TOG_DEMO_HAND=5 TOG_CAPTURE="screenshots/ui_shop.png" TOG_CAPTURE_DELAY=3.0 cargo run
+TOG_DEMO_HAND=8 TOG_CAPTURE="screenshots/ui_hand8.png" TOG_CAPTURE_DELAY=3.0 cargo run
+TOG_DEMO_LEVELS=1 TOG_AUTOBATTLE=1 TOG_CAPTURE="screenshots/ui_battle.png" TOG_CAPTURE_DELAY=1.4 cargo run
 TOG_DEMO_LEVELS=1 TOG_AUTOBATTLE=1 TOG_AUTOFLOW=1 TOG_CAPTURE="screenshots/ui_round2.png" TOG_CAPTURE_DELAY=7 cargo run
 ```
 
 开发期开关：`TOG_DEMO_LEVELS`（摆到各质变节点）/ `TOG_CAPTURE` + `TOG_CAPTURE_DELAY`
 （延时截图，字体库建好前拍会拍到空面板）/ `TOG_AUTOBATTLE`（跳过整备直接开战）/
-`TOG_AUTOFLOW`（结算页停 2.5 秒自动回整备）/ `TOG_SHOP`（启动即展开商店）。
+`TOG_AUTOFLOW`（结算页停 2.5 秒自动回整备）/ `TOG_SHOP`（启动即展开商店）/
+`TOG_DEMO_HAND=n`（直接塞 n 张手牌，用来看折叠态——买到 8 张要按 7 次 A，截图验证不了）。
 
 ## 工程结构
 

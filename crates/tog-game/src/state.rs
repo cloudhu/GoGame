@@ -18,7 +18,7 @@ use std::collections::VecDeque;
 use tog_core::PowerModel;
 use tog_core::combat::{Battle, BattleEvent, BattleResult, BoardPos, Side, Unit};
 
-use crate::board::{BoardShape, GOD_BASE_SCALE, Roster};
+use crate::board::{BoardShape, GOD_BASE_SCALE, March, Roster};
 use crate::data::GameData;
 
 /// 单局的大阶段。
@@ -221,23 +221,22 @@ fn begin_battle(
 
     let model = PowerModel::new(rules.base_stats);
     let mut units = Vec::with_capacity(6 + 3);
+    let last_local_row = shape.rows_per_side().saturating_sub(1);
+    let last_col = shape.cols.saturating_sub(1);
 
     // 玩家：战力按等级倍率分摊到个人。集中度在这里变成"一个人打全场"。
     let sum: f32 = mults.iter().sum::<f32>().max(1e-6);
     for (i, god) in roster.gods.iter().enumerate() {
-        let Some(&(row, col)) = PLAYER_SEATS.get(i) else {
-            continue;
-        };
         let pv = team_pv * mults[i] / sum;
         units.push(Unit::new(
             u32::try_from(i).unwrap_or(0) + 1,
             Side::Player,
             god.level,
             model.stats(pv),
-            BoardPos::new(
-                row.min(shape.rows.saturating_sub(1)),
-                col.min(shape.cols.saturating_sub(1)),
-            ),
+            // 阵位的唯一真相在 `Roster`（`board.rs` 的 `ROSTER_SEATS`）里，
+            // 这里不再维护第二张表——两张表迟早有一张忘记改，
+            // 症状是"画面上站这儿、战斗里打那儿"，最难查的一类错。
+            BoardPos::new(god.row.min(last_local_row), god.col.min(last_col)),
         ));
     }
 
@@ -272,17 +271,22 @@ fn begin_battle(
             Side::Enemy,
             level,
             model.stats(per),
-            BoardPos::new(row.min(shape.rows - 1), col.min(shape.cols - 1)),
+            BoardPos::new(row.min(last_local_row), col.min(last_col)),
         ));
 
         // 敌方阵列。为什么必须在画面上：顶栏写着"敌 722"而棋盘上一片空旷，
         // 玩家没有办法确认战斗真的发生了——数值可信度是 UI 的责任，不是日志的。
-        let base = shape.cell_center(row, col);
+        //
+        // 生成即行军：敌人不是"本来就在那儿"，是**打过来的**。
+        // 从自家阵地走到河岸，和己方的推进同时发生，两边在河上会师。
+        let base = shape.seat(Side::Enemy, row, col);
+        let target = shape.march_target(Side::Enemy, row, col);
         commands
             .spawn((
                 EnemyView,
                 Transform::from_translation(base).with_scale(Vec3::splat(GOD_BASE_SCALE)),
                 Visibility::default(),
+                March(target),
             ))
             .with_children(|root| {
                 // 不给敌方挂 `GodPart`：那是"质变发光"的锚点，
@@ -326,11 +330,13 @@ fn begin_battle(
     phase.set(TurnPhase::Running);
 }
 
-/// 玩家阵位：前排 3 + 后排 3。与 `board.rs` 的 `Roster` 顺序一致（先前排后后排）。
-const PLAYER_SEATS: [(u8, u8); 6] = [(1, 0), (1, 1), (1, 2), (2, 0), (2, 1), (2, 2)];
-
-/// 敌方阵位：棋盘远端（row 0）一排。
-const ENEMY_SEATS: [(u8, u8); 3] = [(0, 0), (0, 1), (0, 2)];
+/// 敌方阵位：`(相对行, 列)`，0 = 该方最前排（贴河）。
+///
+/// **列 2、5，不要用 3、4**。第一版让敌人正对己方（列 3、4），结果开战后
+/// 双方前沿同时停在河岸，两排人马的 x 完全重合——48° 俯视下敌人被己方
+/// 整排遮住，画面上只看得到一个灰点。错开一列之后两军是"咬合"的，
+/// 谁在哪一格一眼能数清。侧翼两列同时也是对称的（8 列的中轴在 3.5）。
+const ENEMY_SEATS: [(u8, u8); 3] = [(0, 2), (0, 5), (1, 3)];
 
 /// 推进战斗。一个系统负责全部推进，保证确定性。
 fn advance_battle(

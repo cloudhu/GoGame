@@ -9,6 +9,12 @@
 //! 起手 / 上限 / 每回合恢复 / 卡价 / 刷新价 / 卡牌格数都是**平衡数值**，
 //! 按 `docs/07 §7` 一律不许写进代码。本文件只负责把 `StaminaCfg` 搬上屏幕并执行交易。
 //!
+//! # 卡面信息从哪来
+//! 名称 / 角色 / 机制说明来自 `factions.ron` 的 `gods`；**词条**取本命阵营里
+//! 乘法维度一致的那一条（`FactionsFile::native_tag`）；**共鸣**取 `dual_resonance`
+//! 里含本阵营的那一对。全部现场推导，不在代码里再抄一份词条表——
+//! 抄一份的后果不是"多写几行"，是策划改 RON 之后卡面开始撒谎。
+//!
 //! # 交互约定
 //! - `B`：开关商店（也可点右下角按钮）
 //! - `F`：刷新候选（花 `reroll_cost` 点体力）
@@ -20,6 +26,7 @@
 
 use bevy::prelude::*;
 
+use crate::board::pantheon_color;
 use crate::data::GameData;
 use crate::hud::{INK, INK_DIM, INK_HOT, LINE, PANEL, text_style};
 use crate::state::AppState;
@@ -36,21 +43,37 @@ const SHOP_PANEL: Color = Color::srgba(0.02, 0.03, 0.06, 0.96);
 /// 卡面底色（可买）。
 const CARD_BG: Color = Color::srgba(0.09, 0.11, 0.18, 0.94);
 
-/// 空槽底色：比可买卡更透明，一眼能看出"这里还能放"。
-const EMPTY_BG: Color = Color::srgba(0.16, 0.18, 0.26, 0.35);
-
 /// 买不起的卡：压暗而不是隐藏，玩家要看得见"差多少"。
-const POOR_BG: Color = Color::srgba(0.08, 0.09, 0.12, 0.86);
+const POOR_BG: Color = Color::srgba(0.06, 0.07, 0.10, 0.94);
+
+/// 空槽（只有商店会有：买走的位留着，方便记"我买的是第几张"）。
+const EMPTY_BG: Color = Color::srgba(0.14, 0.16, 0.22, 0.30);
+
+/// 卡名用的近白色。比 `INK` 更亮，因为它压在花色底板上。
+const CARD_NAME: Color = Color::srgb(0.97, 0.96, 0.93);
 
 /// 一张可招募的神祇卡。
+///
+/// 字段全是**卡面要显示的东西**，不是规则数据：等级、血量、倍率都不在这里，
+/// 那些在 `tog-core` 与 `config/*.ron`。卡是"招募入口"，不是单位快照。
 #[derive(Clone, Debug)]
 pub struct Card {
     /// 神名。
     pub name: String,
     /// 阵营单字名（儒 / 释 / 道 …）。
     pub pantheon: String,
+    /// 阵营全名（礼乐·儒门）——底部色带用。
+    pub pantheon_full: String,
     /// 角色（核心 / 辅助 / 战术）。
     pub role: String,
+    /// 本命词条名（礼序 / 轮转 / 丹成 …）。
+    pub tag: String,
+    /// 机制说明（一句话，来自配置的 `note`）。
+    pub note: String,
+    /// 所属共鸣名。没有配对时为空串。
+    pub resonance: String,
+    /// 立绘底色（跟随阵营）。
+    pub color: Color,
     /// 价格（体力）。
     pub cost: u32,
 }
@@ -65,11 +88,15 @@ impl Card {
 /// 卡池：配置里全部 8 阵营 × 4 尊神。
 ///
 /// 不预先分池、不按流派过滤——阵营锁定（`factions.ron` 的 `faction_lock`）落地时
-/// 再加过滤器，现在多加一层只会让"为什么商店里只有这几个"变成需要解释的问题。
+/// 再加过滤器，现在多加一层只会让"为什么商店里只有这几张"变成需要解释的问题。
 #[derive(Resource)]
 pub struct CardPool(Vec<Card>);
 
 /// 卡牌栏。固定 `hand_slots` 格，空格用 `None` 表示。
+///
+/// 存储仍是定长槽位：**槽位是规则，卡面是表现**。玩家看得见的只有手里那几张，
+/// 但"还能不能再拿一张"必须有个确定的上限，否则 `buy()` 的判定就没有依据。
+/// 空槽不上屏（见 [`spawn_hand_row`]），这是表现层的选择，不是规则层的。
 #[derive(Resource)]
 pub struct Hand {
     /// 槽位。
@@ -82,9 +109,22 @@ impl Hand {
         self.slots.iter().position(Option::is_none)
     }
 
+    /// 手里的实牌，按槽位顺序。
+    fn cards(&self) -> impl Iterator<Item = &Card> {
+        self.slots.iter().filter_map(Option::as_ref)
+    }
+
     /// 已占用的格数。
     fn len(&self) -> usize {
-        self.slots.iter().filter(|s| s.is_some()).count()
+        self.cards().count()
+    }
+
+    /// 手牌的内容指纹。变了才重建卡面。
+    fn signature(&self) -> String {
+        self.cards()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>()
+            .join("|")
     }
 }
 
@@ -144,12 +184,10 @@ impl Toast {
 /// 卡牌 UI 的文本格子。
 ///
 /// 与 `hud.rs` 的 `HudSlot` 同构：一个枚举 + 一次查询，避开 N 个 `Without<…>` 链。
+/// 卡面里的字**不在这里**——卡是动态重建的实体树，字随卡走，
+/// 不需要每帧比字符串（见 [`spawn_card`]）。
 #[derive(Component, Clone, Copy, PartialEq, Eq, Debug)]
 enum CardUi {
-    /// 卡牌栏第 n 格。
-    Hand(usize),
-    /// 商店第 n 个候选。
-    Offer(usize),
     /// 体力数字。
     Stamina,
     /// 体力说明（下回合 +N）。
@@ -158,7 +196,7 @@ enum CardUi {
     Toast,
 }
 
-/// 商店候选卡的背景，随"买得起 / 买不起 / 已买走"变色。
+/// 商店候选卡的背景，随"买得起 / 买不起"变色。
 #[derive(Component, Clone, Copy)]
 struct OfferBg(usize);
 
@@ -166,9 +204,32 @@ struct OfferBg(usize);
 #[derive(Component)]
 struct ShopRoot;
 
+/// 商店候选行。买完/刷新后整行重建——卡面内容变了，改文本没有意义。
+#[derive(Component)]
+struct ShopRow;
+
+/// 手牌行。有牌才建，牌变了就整行重建。
+///
+/// 为什么不保留 `hand_slots` 个空槽、只切换显隐：
+/// 空槽会把手牌栏撑成一排"还没抽到的位子"，玩家的第一眼是"我缺了 7 张"，
+/// 而不是"我手里有 1 张"。参考图里手牌是**按持有量生长**的，不是棋盘格。
+#[derive(Component)]
+struct HandRoot;
+
+/// 手牌卡根实体。重建时要按它清场——只清卡，不清栏。
+#[derive(Component)]
+struct HandCard;
+
 /// 商店按钮。
 #[derive(Component)]
 struct ShopButton;
+
+/// 上一次建卡面时用的内容指纹。变了才重建。
+#[derive(Resource, Default)]
+struct UiSig {
+    hand: Option<String>,
+    shop: Option<String>,
+}
 
 /// 卡牌插件。
 pub struct CardPlugin;
@@ -176,6 +237,7 @@ pub struct CardPlugin;
 impl Plugin for CardPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(PreStartup, init_cards)
+            .init_resource::<UiSig>()
             .add_systems(Startup, setup_card_ui)
             .add_systems(Update, (card_hotkeys, refresh_card_ui, tick_toast))
             // 开战就收摊：战斗阶段按 A/F/B 不应该还在买卡
@@ -189,20 +251,38 @@ impl Plugin for CardPlugin {
 
 /// 从配置建卡池、手牌、商店、体力。
 fn init_cards(mut commands: Commands, data: Res<GameData>) {
+    let cfg = data.config.economy.stamina;
+    let factions = &data.config.factions;
+
     let mut pool = Vec::new();
-    for pantheon in &data.config.factions.pantheons {
+    for pantheon in &factions.pantheons {
+        // 本命词条与共鸣是**阵营级**的，四尊神共用同一个。
+        // 逐神写一份只会让 RON 变成四倍长，而且改一处漏三处。
+        let tag = factions
+            .native_tag(pantheon)
+            .map(|t| t.name.clone())
+            .unwrap_or_default();
+        let resonance = factions
+            .resonance_of(&pantheon.id)
+            .map(|r| r.name.clone())
+            .unwrap_or_default();
+        let color = pantheon_color(&pantheon.id);
         for god in &pantheon.gods {
             pool.push(Card {
                 name: god.name.clone(),
                 pantheon: pantheon.name.clone(),
+                pantheon_full: pantheon.full_name.clone(),
                 role: role_name(&god.role),
-                cost: data.config.economy.stamina.card_cost,
+                tag: tag.clone(),
+                note: god.note.clone(),
+                resonance: resonance.clone(),
+                color,
+                cost: cfg.card_cost,
             });
         }
     }
     let pool_len = pool.len();
 
-    let cfg = data.config.economy.stamina;
     let mut shop = Shop {
         open: std::env::var("TOG_SHOP").is_ok(),
         offers: Vec::new(),
@@ -215,10 +295,19 @@ fn init_cards(mut commands: Commands, data: Res<GameData>) {
     );
 
     // 起手带一张：不是"送卡"，是让卡牌栏在空手牌和有卡之间有个中间态——
-    // 三个全空槽看不出"槽"是什么形状，三个全满又看不出"还能再拿"。
+    // 全空时玩家看不到"手牌栏长什么样"，全靠买第一张来发现，反馈太晚。
     let mut slots = vec![None; usize::from(cfg.hand_slots)];
     if let Some(first) = pool.first() {
         slots[0] = Some(first.clone());
+    }
+    // 开发期开关：`TOG_DEMO_HAND=n` 直接塞 n 张不同的牌。
+    // 折叠只在 7~8 张时才发生，而"买到 8 张"要按 7 次 A——人手验证可以，
+    // 截图验证不行。和 `TOG_DEMO_LEVELS` 同一条理由：可复现的画面才是证据。
+    if let Ok(n) = std::env::var("TOG_DEMO_HAND") {
+        let n = n.parse::<usize>().unwrap_or(0).min(slots.len());
+        for (i, slot) in slots.iter_mut().enumerate().take(n) {
+            *slot = pool.get(i % pool.len().max(1)).cloned();
+        }
     }
 
     let hand_count = slots.iter().filter(|s| s.is_some()).count();
@@ -333,41 +422,367 @@ fn buy(shop: &mut Shop, hand: &mut Hand, stamina: &mut Stamina, toast: &mut Toas
     );
 }
 
-// ── UI ────────────────────────────────────────────────────────────────
+// ── 卡面 ──────────────────────────────────────────────────────────────
 
-/// 建三块界面：底部卡牌栏、右下体力、居中商店。
+/// 卡面的几何参数，全部由卡宽等比推出。
 ///
-/// 全部绝对定位：UI 要像参考图那样"浮在战场上"，就不能占掉中间那块给棋盘。
-fn setup_card_ui(mut commands: Commands, hand: Res<Hand>) {
-    let slots = hand.slots.len();
+/// 手牌 112 宽、商店 132 宽：两处必须"看起来是同一张卡"，
+/// 所以比例只写一份。写两套写死的尺寸，改一处另一处就走形。
+#[derive(Clone, Copy)]
+struct CardMetrics {
+    /// 卡宽。
+    w: f32,
+    /// 卡高。
+    h: f32,
+    /// 立绘区高。
+    portrait: f32,
+    /// 名字字号。
+    name: f32,
+    /// 正文字号。
+    body: f32,
+    /// 底部色带高。
+    band: f32,
+}
 
-    // ── 卡牌栏：底部居中 ──
-    commands
+impl CardMetrics {
+    fn of(w: f32) -> Self {
+        Self {
+            w,
+            h: w * 1.46,
+            portrait: w * 0.60,
+            name: w * 0.125,
+            body: w * 0.082,
+            band: w * 0.145,
+        }
+    }
+}
+
+/// 把颜色按比例压暗。立绘底板与底部色带是"同一个阵营色、两个明度"，
+/// 用同一个函数推，色相就不会在两处漂移。
+fn shade(color: Color, k: f32) -> Color {
+    let l = LinearRgba::from(color);
+    Color::linear_rgb(l.red * k, l.green * k, l.blue * k)
+}
+
+/// 画一张卡，返回根实体。
+///
+/// 版式照参考图从上到下四段：
+/// ```text
+/// ┌──────────────┐
+/// │(3)     立绘  │  ← 左上角能量角标 + 阵营单字水印
+/// │     孔子      │  ← 名字压在立绘下沿
+/// ├──────────────┤
+/// │ 词条 礼序     │  ← 中下：词条 / 机制说明 / 共鸣
+/// │ 位次加成源…   │
+/// │ 共鸣 礼法自然  │
+/// ├──────────────┤
+/// │   礼乐·儒门   │  ← 底部阵营色带
+/// └──────────────┘
+/// ```
+///
+/// `margin_left` 是给手牌折叠用的负外边距（见 [`hand_step`]）。
+/// `offer` 为 `Some(i)` 时挂点击观察者——只有商店的卡能点着买：
+/// 手牌点了没有语义（打出还没做），给手牌挂观察者只会骗玩家去点。
+fn spawn_card(
+    commands: &mut Commands,
+    card: &Card,
+    w: f32,
+    affordable: bool,
+    margin_left: f32,
+    offer: Option<usize>,
+) -> Entity {
+    let m = CardMetrics::of(w);
+
+    let root = commands
+        .spawn((
+            Node {
+                width: Val::Px(m.w),
+                height: Val::Px(m.h),
+                margin: UiRect::left(Val::Px(margin_left)),
+                flex_direction: FlexDirection::Column,
+                border: UiRect::all(Val::Px(1.0)),
+                border_radius: BorderRadius::all(Val::Px(7.0)),
+                ..default()
+            },
+            BackgroundColor(if affordable { CARD_BG } else { POOR_BG }),
+            BorderColor::all(shade(card.color, 0.95)),
+            Pickable::default(),
+        ))
+        .id();
+
+    // ① 立绘区
+    let portrait = commands
+        .spawn((
+            Node {
+                width: Val::Percent(100.0),
+                height: Val::Px(m.portrait),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                ..default()
+            },
+            BackgroundColor(shade(card.color, 0.52)),
+            Pickable::IGNORE,
+            ChildOf(root),
+        ))
+        .id();
+
+    // 没有美术资源时，一个低透明度的大字比一块纯色更像"立绘占位"：
+    // 纯色卡一眼看不出是哪一家，大字一眼就是。
+    commands.spawn((
+        Text::new(card.pantheon.clone()),
+        text_style(m.portrait * 0.56, Color::srgba(1.0, 1.0, 1.0, 0.09)),
+        Pickable::IGNORE,
+        ChildOf(portrait),
+    ));
+
+    // 名字牌：压在立绘下沿。半透明黑底是必须的——
+    // 亮阵营色（道门的金）上直接写白字，对比度只有 2:1 上下，读不清。
+    let plate = commands
         .spawn((
             Node {
                 position_type: PositionType::Absolute,
-                bottom: Val::Px(16.0),
                 left: Val::Px(0.0),
-                width: Val::Percent(100.0),
+                right: Val::Px(0.0),
+                bottom: Val::Px(0.0),
+                height: Val::Px(m.portrait * 0.38),
                 justify_content: JustifyContent::Center,
-                column_gap: Val::Px(8.0),
+                align_items: AlignItems::Center,
                 ..default()
             },
+            BackgroundColor(Color::srgba(0.02, 0.02, 0.04, 0.58)),
             Pickable::IGNORE,
+            ChildOf(portrait),
         ))
-        .with_children(|bar| {
-            for i in 0..slots {
-                bar.spawn(card_box(104.0, 74.0)).with_children(|slot| {
-                    // 两张文本叠在同一个槽里：名字在上，阵营在下。
-                    // 用 Column 排，避免依赖绝对定位的像素对齐。
-                    slot.spawn((
-                        Text::new("空位"),
-                        text_style(13.0, INK_DIM),
-                        CardUi::Hand(i),
-                    ));
-                });
+        .id();
+    commands.spawn((
+        Text::new(card.name.clone()),
+        text_style(m.name, CARD_NAME),
+        Pickable::IGNORE,
+        ChildOf(plate),
+    ));
+
+    // 能量角标（左上）。圆形 + 金边：与体力面板同一个强调色，
+    // 玩家不需要被告知"这就是要花的东西"。
+    let badge = m.w * 0.21;
+    let badge_node = commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(3.0),
+                top: Val::Px(3.0),
+                width: Val::Px(badge),
+                height: Val::Px(badge),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                border: UiRect::all(Val::Px(1.5)),
+                border_radius: BorderRadius::all(Val::Percent(50.0)),
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.03, 0.04, 0.07, 0.94)),
+            BorderColor::all(INK_HOT),
+            Pickable::IGNORE,
+            ChildOf(portrait),
+        ))
+        .id();
+    commands.spawn((
+        Text::new(card.cost.to_string()),
+        text_style(m.w * 0.115, INK_HOT),
+        Pickable::IGNORE,
+        ChildOf(badge_node),
+    ));
+
+    // ② 中下：词条与共鸣
+    let desc = commands
+        .spawn((
+            Node {
+                width: Val::Percent(100.0),
+                flex_grow: 1.0,
+                padding: UiRect::new(Val::Px(6.0), Val::Px(6.0), Val::Px(4.0), Val::Px(3.0)),
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(1.0),
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.04, 0.05, 0.09, 0.97)),
+            Pickable::IGNORE,
+            ChildOf(root),
+        ))
+        .id();
+    commands.spawn((
+        Text::new(if card.tag.is_empty() {
+            format!("词条 · {}", card.role)
+        } else {
+            format!("词条 {}", card.tag)
+        }),
+        text_style(m.body * 1.04, INK_HOT),
+        Pickable::IGNORE,
+        ChildOf(desc),
+    ));
+    commands.spawn((
+        Text::new(card.note.clone()),
+        text_style(m.body, INK),
+        Pickable::IGNORE,
+        ChildOf(desc),
+    ));
+    if !card.resonance.is_empty() {
+        commands.spawn((
+            Text::new(format!("共鸣 {}", card.resonance)),
+            text_style(m.body * 0.95, INK_DIM),
+            Pickable::IGNORE,
+            ChildOf(desc),
+        ));
+    }
+
+    // ③ 底部阵营色带
+    let band = commands
+        .spawn((
+            Node {
+                width: Val::Percent(100.0),
+                height: Val::Px(m.band),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                ..default()
+            },
+            BackgroundColor(shade(card.color, 0.82)),
+            Pickable::IGNORE,
+            ChildOf(root),
+        ))
+        .id();
+    commands.spawn((
+        Text::new(card.pantheon_full.clone()),
+        text_style(m.band * 0.52, CARD_NAME),
+        Pickable::IGNORE,
+        ChildOf(band),
+    ));
+
+    if let Some(i) = offer {
+        commands
+            .entity(root)
+            .insert(OfferBg(i))
+            .observe(click_offer);
+    }
+    root
+}
+
+/// 手牌卡宽与间距。
+const HAND_CARD_W: f32 = 112.0;
+const HAND_GAP: f32 = 8.0;
+
+/// 手牌栏的最大跨度（像素）。
+///
+/// 760 是"两块侧面板之间的净宽"：左面板右缘 248、右面板左缘 1032，中间 784。
+/// 写成 100% 会让手牌盖住侧面板——面板里是等级和战报，
+/// 手牌遮住它们等于让玩家在"看牌"和"看队伍"之间二选一。
+const HAND_MAX_SPAN: f32 = 760.0;
+
+/// 每张卡前进多少像素。小于卡宽时即折叠（后一张压住前一张的右缘）。
+///
+/// 折叠不是"超过 N 张就折"——那个 N 会随窗口宽度失效。这里直接解：
+/// 总宽超了就把间距压到"正好铺满 [`HAND_MAX_SPAN`]"，压到负值自然开始叠。
+/// 于是 8 张时每张露 92px（约 82%），再多也不会溢出屏幕。
+fn hand_step(n: usize, w: f32) -> f32 {
+    if n <= 1 {
+        return w + HAND_GAP;
+    }
+    let total = n as f32 * w + (n - 1) as f32 * HAND_GAP;
+    if total <= HAND_MAX_SPAN {
+        w + HAND_GAP
+    } else {
+        (HAND_MAX_SPAN - w) / (n - 1) as f32
+    }
+}
+
+/// 把当前手牌铺进栏里。调用前必须先清掉旧的卡（见 [`refresh_card_ui`]）。
+fn fill_hand(commands: &mut Commands, root: Entity, hand: &Hand) {
+    let n = hand.len();
+    if n == 0 {
+        commands.spawn((
+            Text::new("手牌为空 · 按 B 打开商店"),
+            text_style(13.0, INK_DIM),
+            Pickable::IGNORE,
+            ChildOf(root),
+        ));
+        return;
+    }
+
+    let step = hand_step(n, HAND_CARD_W);
+    for (i, card) in hand.cards().enumerate() {
+        // 折叠的落地方式是**负外边距**，不是把卡缩小：
+        // 卡宽一致，字就不会一张大一张小；叠起来只压住右缘，名字仍然露着。
+        let margin = if i == 0 { 0.0 } else { step - HAND_CARD_W };
+        let card_e = spawn_card(commands, card, HAND_CARD_W, true, margin, None);
+        commands.entity(card_e).insert((ChildOf(root), HandCard));
+    }
+}
+
+/// 把当前货架铺进行里。
+fn fill_shop(commands: &mut Commands, row: Entity, shop: &Shop, stamina: &Stamina) {
+    let m = CardMetrics::of(132.0);
+    for (i, offer) in shop.offers.iter().enumerate() {
+        match offer {
+            Some(card) => {
+                let card_e = spawn_card(
+                    commands,
+                    card,
+                    132.0,
+                    card.cost <= stamina.current,
+                    0.0,
+                    Some(i),
+                );
+                commands.entity(card_e).insert(ChildOf(row));
             }
-        });
+            None => {
+                // 买走的位留着不塌缩：位置固定，玩家才不会觉得"刷新后牌跳了位"。
+                let box_e = commands
+                    .spawn((
+                        Node {
+                            width: Val::Px(m.w),
+                            height: Val::Px(m.h),
+                            justify_content: JustifyContent::Center,
+                            align_items: AlignItems::Center,
+                            border: UiRect::all(Val::Px(1.0)),
+                            border_radius: BorderRadius::all(Val::Px(7.0)),
+                            ..default()
+                        },
+                        BackgroundColor(EMPTY_BG),
+                        BorderColor::all(LINE),
+                        OfferBg(i),
+                        Pickable::default(),
+                        ChildOf(row),
+                    ))
+                    .id();
+                commands.spawn((
+                    Text::new("已购入"),
+                    text_style(13.0, INK_DIM),
+                    Pickable::IGNORE,
+                    ChildOf(box_e),
+                ));
+            }
+        }
+    }
+}
+
+// ── UI 骨架 ────────────────────────────────────────────────────────────
+
+/// 建三块固定界面：底部手牌栏、右下体力、居中商店。
+///
+/// 全部绝对定位：UI 要像参考图那样"浮在战场上"，就不能占掉中间那块给棋盘。
+/// 手牌和货架的**内容**不在这里建——它们随买卖变化，由 [`refresh_card_ui`]
+/// 按内容指纹重建，骨架只建一次。
+fn setup_card_ui(mut commands: Commands) {
+    // ── 手牌栏：底部居中，空容器，卡由 refresh 填 ──
+    commands.spawn((
+        HandRoot,
+        Node {
+            position_type: PositionType::Absolute,
+            bottom: Val::Px(14.0),
+            left: Val::Px(0.0),
+            width: Val::Percent(100.0),
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::FlexEnd,
+            ..default()
+        },
+        Pickable::IGNORE,
+    ));
 
     // ── 体力：右下 ──
     commands
@@ -430,7 +845,7 @@ fn setup_card_ui(mut commands: Commands, hand: Res<Hand>) {
         .spawn((
             Node {
                 position_type: PositionType::Absolute,
-                top: Val::Percent(16.0),
+                top: Val::Percent(9.0),
                 left: Val::Px(0.0),
                 width: Val::Percent(100.0),
                 justify_content: JustifyContent::Center,
@@ -443,7 +858,7 @@ fn setup_card_ui(mut commands: Commands, hand: Res<Hand>) {
         .with_children(|wrap| {
             wrap.spawn((
                 Node {
-                    width: Val::Px(468.0),
+                    width: Val::Px(452.0),
                     padding: UiRect::all(Val::Px(14.0)),
                     flex_direction: FlexDirection::Column,
                     row_gap: Val::Px(10.0),
@@ -471,29 +886,16 @@ fn setup_card_ui(mut commands: Commands, hand: Res<Hand>) {
                         row.spawn((Text::new(""), text_style(12.0, INK_DIM), CardUi::Toast));
                     });
 
-                // 候选卡
-                panel
-                    .spawn((
-                        Node {
-                            column_gap: Val::Px(10.0),
-                            justify_content: JustifyContent::Center,
-                            ..default()
-                        },
-                        Pickable::IGNORE,
-                    ))
-                    .with_children(|row| {
-                        for i in 0..3 {
-                            row.spawn((card_box(132.0, 96.0), OfferBg(i)))
-                                .with_children(|card| {
-                                    card.spawn((
-                                        Text::new("—"),
-                                        text_style(14.0, INK),
-                                        CardUi::Offer(i),
-                                    ));
-                                })
-                                .observe(click_offer);
-                        }
-                    });
+                // 货架行：位置固定在标题与提示之间，卡由 refresh 填
+                panel.spawn((
+                    ShopRow,
+                    Node {
+                        column_gap: Val::Px(10.0),
+                        justify_content: JustifyContent::Center,
+                        ..default()
+                    },
+                    Pickable::IGNORE,
+                ));
 
                 // 操作提示
                 panel.spawn((
@@ -502,25 +904,6 @@ fn setup_card_ui(mut commands: Commands, hand: Res<Hand>) {
                 ));
             });
         });
-}
-
-/// 统一卡盒样式：底色 + 细边 + 圆角 + 内边距，内容纵向排列。
-fn card_box(width: f32, height: f32) -> (Node, BackgroundColor, BorderColor) {
-    (
-        Node {
-            width: Val::Px(width),
-            height: Val::Px(height),
-            padding: UiRect::all(Val::Px(8.0)),
-            flex_direction: FlexDirection::Column,
-            justify_content: JustifyContent::Center,
-            row_gap: Val::Px(2.0),
-            border: UiRect::all(Val::Px(1.0)),
-            border_radius: BorderRadius::all(Val::Px(RADIUS)),
-            ..default()
-        },
-        BackgroundColor(CARD_BG),
-        BorderColor::all(LINE),
-    )
 }
 
 // ── 输入 ──────────────────────────────────────────────────────────────
@@ -587,18 +970,28 @@ fn click_offer(
 
 // ── 每帧刷新 ──────────────────────────────────────────────────────────
 
-/// 文本与显隐。内容没变就不写（与 `hud.rs` 同一条理由：重写会触发文本重排）。
+/// 每帧：显隐、文本、买得起与否，以及**按内容指纹重建卡面**。
+///
+/// 为什么重建而不是原地改文本：卡面的信息量来自结构（角标、色带、四段版式），
+/// "改一张卡"实际要改六七个节点。买卖是低频事件（一次点击一次重建），
+/// 重建的成本远低于维护一套增量更新卡面的逻辑——后者每加一个字段就要多一处同步。
 #[allow(clippy::too_many_arguments)]
 fn refresh_card_ui(
     shop: Res<Shop>,
     hand: Res<Hand>,
     stamina: Res<Stamina>,
     toast: Res<Toast>,
+    mut sig: ResMut<UiSig>,
+    mut commands: Commands,
+    hand_root: Query<Entity, With<HandRoot>>,
+    shop_row: Query<Entity, With<ShopRow>>,
+    hand_cards: Query<Entity, With<HandCard>>,
+    offer_cards: Query<Entity, With<OfferBg>>,
     mut root: Query<&mut Node, With<ShopRoot>>,
     mut texts: Query<(&CardUi, &mut Text, &mut TextColor)>,
-    mut offer_bgs: Query<(&OfferBg, &mut BackgroundColor)>,
+    mut offer_bgs: Query<(&OfferBg, &mut BackgroundColor), Without<CardUi>>,
 ) {
-    // ① 显隐
+    // ① 商店显隐
     let want = if shop.open {
         Display::Flex
     } else {
@@ -610,30 +1003,39 @@ fn refresh_card_ui(
         }
     }
 
-    // ② 文本
+    // ② 手牌：内容变了就整行重建
+    let hand_sig = hand.signature();
+    if sig.hand.as_deref() != Some(hand_sig.as_str()) {
+        for entity in &hand_cards {
+            commands.entity(entity).despawn();
+        }
+        if let Some(root_entity) = hand_root.iter().next() {
+            fill_hand(&mut commands, root_entity, &hand);
+            sig.hand = Some(hand_sig);
+        }
+    }
+
+    // ③ 货架：同上。指纹只看"哪几张、还剩几张"，
+    //    买得起买不起不进指纹——那只改底色，进指纹会让每次体力变化都重建整排。
+    let shop_sig = shop
+        .offers
+        .iter()
+        .map(|o| o.as_ref().map_or("-", |c| c.name.as_str()))
+        .collect::<Vec<_>>()
+        .join("|");
+    if sig.shop.as_deref() != Some(shop_sig.as_str()) {
+        for entity in &offer_cards {
+            commands.entity(entity).despawn();
+        }
+        if let Some(row_entity) = shop_row.iter().next() {
+            fill_shop(&mut commands, row_entity, &shop, &stamina);
+            sig.shop = Some(shop_sig);
+        }
+    }
+
+    // ④ 固定文本
     for (slot, mut text, mut color) in &mut texts {
         let (next, ink) = match *slot {
-            CardUi::Hand(i) => hand.slots.get(i).map_or_else(
-                || ("空位".to_string(), INK_DIM),
-                |c| match c {
-                    Some(card) => (format!("{}\n{}", card.name, card.subtitle()), INK),
-                    None => ("空位".to_string(), INK_DIM),
-                },
-            ),
-            CardUi::Offer(i) => shop.offers.get(i).map_or_else(
-                || ("已购\n".to_string(), INK_DIM),
-                |o| match o {
-                    Some(card) => (
-                        format!("{}\n{}\n{} 体", card.name, card.subtitle(), card.cost),
-                        if card.cost <= stamina.current {
-                            INK
-                        } else {
-                            INK_DIM
-                        },
-                    ),
-                    None => ("已购\n".to_string(), INK_DIM),
-                },
-            ),
             CardUi::Stamina => (
                 format!("体力 {}/{}", stamina.current, stamina.max),
                 if stamina.current == 0 {
@@ -660,7 +1062,7 @@ fn refresh_card_ui(
         }
     }
 
-    // ③ 候选卡底色：买得起 / 买不起 / 已买走
+    // ⑤ 买得起 / 买不起只改卡底亮度，不重建
     for (bg, mut color) in &mut offer_bgs {
         let want = match shop.offers.get(bg.0) {
             Some(Some(card)) if card.cost <= stamina.current => CARD_BG,
@@ -709,7 +1111,12 @@ mod tests {
         Card {
             name: "试".to_string(),
             pantheon: "儒".to_string(),
+            pantheon_full: "礼乐·儒门".to_string(),
             role: "核心".to_string(),
+            tag: "礼序".to_string(),
+            note: "位次加成源".to_string(),
+            resonance: "礼法自然".to_string(),
+            color: Color::srgb(0.78, 0.26, 0.22),
             cost,
         }
     }
@@ -802,6 +1209,34 @@ mod tests {
 
         assert_eq!(st.current, 0, "体力不足时不该扣");
         assert_eq!(shop.offers.len(), before.len());
+    }
+
+    /// 六张以内不重叠：间距就是卡宽 + 间距本身。
+    #[test]
+    fn 手牌六张以内不折叠() {
+        for n in 1..=6 {
+            assert!(
+                (hand_step(n, HAND_CARD_W) - (HAND_CARD_W + HAND_GAP)).abs() < 1e-3,
+                "{n} 张时不该折叠"
+            );
+        }
+    }
+
+    /// 超宽之后按公式压缩：既不溢出上限，也不缩成一堆。
+    #[test]
+    fn 手牌超宽时折叠且不溢出() {
+        let n = 8usize;
+        let step = hand_step(n, HAND_CARD_W);
+        assert!(step < HAND_CARD_W, "八张必须开始重叠");
+        let span = (n - 1) as f32 * step + HAND_CARD_W;
+        assert!(
+            span <= HAND_MAX_SPAN + 1e-3,
+            "折叠后总宽 {span} 不该超过上限"
+        );
+        assert!(
+            span + HAND_CARD_W + HAND_GAP > HAND_MAX_SPAN,
+            "折叠后应尽量铺满，别缩成一堆"
+        );
     }
 
     #[test]

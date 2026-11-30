@@ -1,4 +1,4 @@
-//! 棋盘插件：九宫阵、神祇组装体、等级视觉、选择交互。
+//! 棋盘插件：双半场棋盘、河界、神祇组装体、等级视觉、选择交互。
 //!
 //! # 为什么规则状态不放在 ECS 组件里
 //! 战斗是确定性的（`docs/02 §1`），而 Bevy 的系统调度是多线程并行的，
@@ -12,26 +12,48 @@
 //!
 //! # 数值从哪来
 //! 棋盘尺寸、等级上限、质变档位名、上阵名单全部来自 [`GameData`]（`config/*.ron`）。
-//! 本文件只剩**视觉常数**（世界单位、配色、发光强度），它们是表现参数，不是平衡数值。
+//! 本文件只剩**视觉常数**（世界单位、配色、发光强度、河宽），它们是表现参数，不是平衡数值。
+//!
+//! # 坐标系统（两套，别混）
+//! - **世界行号**：`0` 是远端（蓝方底线），`rows-1` 是近端（红方底线）。
+//!   只在本模块内部用于摆模型。
+//! - **相对行号**：`0` 是**该方最前排**（贴着河），与 `tog_core::combat::BoardPos`
+//!   完全一致。战斗层只用这一套，所以红蓝双方可以共用同一张选靶表。
+//!
+//! 两套的换算只有一处：[`BoardShape::world_row`]。谁需要摆模型就调它，
+//! 不允许在别处再写一遍 `rows - 1 - row`——那种镜像公式写错方向不会报错，
+//! 只会让敌我阵型同时上下颠倒，看起来"好像在对面"。
 
 use bevy::prelude::*;
 use std::collections::HashMap;
 use tog_config::Config;
 use tog_config::factions::PantheonCfg;
 use tog_core::Rules;
+use tog_core::combat::Side;
 use tog_core::level::Grades;
 
 use crate::data::GameData;
 
-/// 单格世界单位。与镜头距离配合，保证九宫占满视野但不溢出。
-pub const CELL: f32 = 2.2;
+use crate::state::AppState;
+
+/// 单格世界单位。
+///
+/// 2.2 → 1.30：棋盘从九宫 3×3 扩到 8×8，格数涨到 7 倍，
+/// 但**屏幕只有这么大**。格子必须缩到"一屏装得下 8×8"的量级，
+/// 神像才不会被放大成贴图——角色高度仍是格宽的 0.45 倍，
+/// 这个比例才是参考图里那个"人比格小一半"的手感，与格子的绝对值无关。
+pub const CELL: f32 = 1.30;
+
+/// 河界（楚河汉界）的宽度，世界单位。
+///
+/// 它不是一行格子，是两个半场之间的**间隙**——所以 `rooms.ron` 的 `rows` 必须是偶数，
+/// 河宽也进不了配置：它不是平衡数值，是构图参数。
+pub const RIVER: f32 = 0.70;
 
 /// 神像的基准缩放（**表现参数**）。
 ///
-/// 由参考图的"角色高 / 格宽 ≈ 0.5"反推：原尺寸是 1.0，等于人跟格子一样高，
-/// 俯视时前后排会互相遮挡，站位就看不出来了。0.45 是叠了相机距离（11.4）之后的结果——
-/// 距离变远本身已经缩小了一次，这里再压一档让九格空地在俯视下同时可见，
-/// 同时保留等级带来的整体放大（×1.0 → ×1.35）的余地。
+/// 0.45：角色高 1.3 × 0.45 = 0.585 世界单位，约等于 0.45 个格宽。
+/// 再大前后排就会互相遮挡，站位读不出来；再小则看不清等级带来的放大。
 pub const GOD_BASE_SCALE: f32 = 0.45;
 
 /// 上阵名单的三系（其余 5 个阵营待阵营选择系统落地后开放）。
@@ -64,7 +86,7 @@ impl PantheonView {
 }
 
 /// 8 阵营配色。未知 id 回落为中性灰——宁可难看，也不要 panic。
-fn pantheon_color(id: &str) -> Color {
+pub(crate) fn pantheon_color(id: &str) -> Color {
     match id {
         "Confucian" => Color::srgb(0.78, 0.26, 0.22),
         "Buddhist" => Color::srgb(0.24, 0.50, 0.72),
@@ -122,47 +144,52 @@ impl Roster {
                 })
         };
 
-        let mut gods = Vec::new();
+        let mut picks: Vec<(String, PantheonView)> = Vec::new();
         // 前排：各系核心
-        for (col, id) in ROSTER_PANTHEONS.iter().enumerate() {
+        for id in ROSTER_PANTHEONS {
             let pantheon = find(id);
             let core = pantheon
                 .god_by_role("Core")
                 .unwrap_or_else(|| panic!("阵营 {id} 缺少 Core 神祇（Config::validate 本应拦住）"));
-            gods.push(GodEntry {
-                name: core.name.clone(),
-                pantheon: PantheonView::new(pantheon),
-                level: 1,
-                // 前排落在 row 1：row 0 是敌方阵列，row 2 是我方后排。
-                // 自走棋的惯例是"己方在近端、敌方在远端"，俯视时玩家的视线
-                // 从下往上推进，前排贴着敌人那一侧才符合直觉。
-                row: 1,
-                col: u8::try_from(col).expect("上阵名单不超过 3 列"),
-            });
+            picks.push((core.name.clone(), PantheonView::new(pantheon)));
         }
         // 后排：各系首个辅助
-        for (col, id) in ROSTER_PANTHEONS.iter().enumerate() {
+        for id in ROSTER_PANTHEONS {
             let pantheon = find(id);
-            let Some(support) = pantheon.god_by_role("Support") else {
-                continue;
-            };
-            gods.push(GodEntry {
-                name: support.name.clone(),
-                pantheon: PantheonView::new(pantheon),
-                level: 1,
-                row: 2,
-                col: u8::try_from(col).expect("上阵名单不超过 3 列"),
-            });
+            if let Some(support) = pantheon.god_by_role("Support") {
+                picks.push((support.name.clone(), PantheonView::new(pantheon)));
+            }
         }
+
+        let gods = picks
+            .into_iter()
+            .zip(ROSTER_SEATS)
+            .map(|((name, pantheon), (row, col))| GodEntry {
+                name,
+                pantheon,
+                level: 1,
+                row,
+                col,
+            })
+            .collect();
 
         Self { gods, selected: 0 }
     }
 }
 
+/// 上阵六尊的阵位，`(相对行, 列)`。
+///
+/// 形状是**楔形**：前排两人夹住中轴（列 3、4），中排向两翼张开（列 2、5），
+/// 后排再收回中轴。为什么不用"前排三连"：
+/// 8 列宽的棋盘上，三尊并排必然偏半格（中轴落在列 3 与 4 之间），
+/// 整支队伍会在视觉上向左或向右歪，玩家会读成"我摆歪了"。
+/// 两人一组天然对称，八个格子怎么摆都不会偏。
+const ROSTER_SEATS: [(u8, u8); 6] = [(0, 3), (0, 4), (1, 2), (1, 5), (2, 3), (2, 4)];
+
 /// 棋盘形状（来自 `rooms.ron` 的 `board` 段）。
 #[derive(Resource, Clone, Copy)]
 pub struct BoardShape {
-    /// 行数。
+    /// 行数（**含双方**，河界夹在中间，不算一行）。
     pub rows: u8,
     /// 列数。
     pub cols: u8,
@@ -176,18 +203,81 @@ impl BoardShape {
         }
     }
 
-    /// 格心世界坐标。
+    /// 单边行数。`rows` 是奇数时向下取整，多出来的那一行算远端。
+    pub fn rows_per_side(&self) -> u8 {
+        (self.rows / 2).max(1)
+    }
+
+    /// 棋盘总宽（世界单位）。
+    pub fn width(&self) -> f32 {
+        f32::from(self.cols) * CELL
+    }
+
+    /// 棋盘总深：两条边线之间含河界的距离。
+    pub fn depth(&self) -> f32 {
+        f32::from(self.rows) * CELL + RIVER
+    }
+
+    /// 世界行号的格心。`world_row` 0 = 远端（蓝方底线），`rows-1` = 近端。
     ///
-    /// `pub`：战斗层要按 `BoardPos` 把敌方摆到同一套格心上，
-    /// 两套坐标系各算一次是"敌人偏移半格"这类 bug 的温床。
-    pub fn cell_center(&self, row: u8, col: u8) -> Vec3 {
+    /// 上下半场各按自己的边线往里推 `(r + 0.5)` 格，中间自然是河界那条缝，
+    /// 不需要把河宽摊进每一行——摊进去之后行距就不再等于 `CELL`，
+    /// 摆模型和画格子会用两套加法，迟早对不上。
+    pub fn cell_center(&self, world_row: u8, col: u8) -> Vec3 {
+        let per_side = self.rows_per_side();
+        let half_depth = self.depth() * 0.5;
+        let world_row = world_row.min(self.rows.saturating_sub(1));
+        let z = if world_row < per_side {
+            -half_depth + (f32::from(world_row) + 0.5) * CELL
+        } else {
+            half_depth - (f32::from(self.rows - 1 - world_row) + 0.5) * CELL
+        };
         let half_col = (f32::from(self.cols) - 1.0) * 0.5;
-        let half_row = (f32::from(self.rows) - 1.0) * 0.5;
-        Vec3::new(
-            (f32::from(col) - half_col) * CELL,
-            0.0,
-            (f32::from(row) - half_row) * CELL,
+        Vec3::new((f32::from(col) - half_col) * CELL, 0.0, z)
+    }
+
+    /// 相对行号（0 = 该方最前排）→ 世界行号。
+    ///
+    /// 红方在下半场（z 为正，靠近相机），蓝方在上半场，两边都以"贴着河"为第 0 行。
+    pub fn world_row(&self, side: Side, row: u8) -> u8 {
+        let per_side = self.rows_per_side();
+        let row = row.min(per_side.saturating_sub(1));
+        match side {
+            Side::Player => (per_side + row).min(self.rows.saturating_sub(1)),
+            Side::Enemy => per_side.saturating_sub(1).saturating_sub(row),
+        }
+    }
+
+    /// 站位（整备时）。`row` 是相对行号，与 `BoardPos` 同一套。
+    pub fn seat(&self, side: Side, row: u8, col: u8) -> Vec3 {
+        self.cell_center(
+            self.world_row(side, row),
+            col.min(self.cols.saturating_sub(1)),
         )
+    }
+
+    /// 行军目标：向河界推进一步，最多推进到自家河岸。
+    ///
+    /// "只在战斗时过界"的落地方式：整备阶段所有人站在 `seat()`；
+    /// 开战时每人朝对面走一格，走到河岸为止——于是前沿两排会站到河上，
+    /// 后排依次前压，整条阵线整体越过原来的分界线。
+    /// 为什么不做逐次寻路：战斗是确定性的 ATB 结算，真正的位置推进
+    /// 属于规则层（`docs/02 §7`），在表现层自己模拟位移只会造出第二套真相。
+    pub fn march_target(&self, side: Side, row: u8, col: u8) -> Vec3 {
+        let world = self.world_row(side, row);
+        let next = match side {
+            Side::Player => world.saturating_sub(1),
+            Side::Enemy => (world + 1).min(self.rows.saturating_sub(1)),
+        };
+        let mut pos = self.cell_center(next, col.min(self.cols.saturating_sub(1)));
+        // 停在自家河岸，不抢河心：两边都推进到河心会叠在同一个 z 上，
+        // 俯视读起来像穿模，而不是"两军对峙"。
+        let bank = RIVER * 0.35;
+        pos.z = match side {
+            Side::Player => pos.z.max(bank),
+            Side::Enemy => pos.z.min(-bank),
+        };
+        pos
     }
 }
 
@@ -213,6 +303,15 @@ pub enum GodPart {
 #[derive(Component)]
 pub struct SelectionRing;
 
+/// 行军目标。挂上即表示"正在往这个坐标走"，走到了也不会自动摘——
+/// 留着它反而有用：`march` 系统每帧只是在做一次"靠近"，无需状态机。
+#[derive(Component)]
+pub struct March(pub Vec3);
+
+/// 行军速度（世界单位/秒）。一格 1.3 单位，约 0.4 秒一格——
+/// 足够让玩家看清"他们冲出去了"，又不至于等它走完才开打。
+const MARCH_SPEED: f32 = 3.2;
+
 /// 棋盘插件。
 pub struct BoardPlugin;
 
@@ -222,8 +321,18 @@ impl Plugin for BoardPlugin {
             .add_systems(Startup, (apply_demo_levels, setup_board).chain())
             .add_systems(
                 Update,
-                (handle_input, apply_level_visuals, update_selection_ring),
-            );
+                (
+                    handle_input,
+                    apply_level_visuals,
+                    update_selection_ring,
+                    march,
+                ),
+            )
+            // 开战才过界，收兵即回位。两条都挂在状态切换上，
+            // 而不是"每帧比较当前状态"——后者在切状态那一帧之外也成立，
+            // 会让手动拖动（以后的布阵功能）被系统悄悄拉回去。
+            .add_systems(OnEnter(AppState::Battle), march_out)
+            .add_systems(OnExit(AppState::Battle), march_home);
     }
 }
 
@@ -277,35 +386,97 @@ fn setup_board(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
-    let span_x = f32::from(shape.cols) * CELL;
-    let span_z = f32::from(shape.rows) * CELL;
+    let width = shape.width();
+    let depth = shape.depth();
+    let per_side = shape.rows_per_side();
 
-    // 棋盘底板
+    // ① 底板：比棋盘大一圈，让"棋盘"有一块实体边界
     commands.spawn((
-        Mesh3d(meshes.add(Plane3d::default().mesh().size(span_x + 1.0, span_z + 1.0))),
-        MeshMaterial3d(materials.add(Color::srgb(0.10, 0.11, 0.15))),
+        Mesh3d(meshes.add(Plane3d::default().mesh().size(width + 1.4, depth + 1.4))),
+        MeshMaterial3d(materials.add(Color::srgb(0.045, 0.050, 0.070))),
+        Transform::from_xyz(0.0, -0.03, 0.0),
     ));
 
-    // 格线：用细长的扁平立方体拼，避免依赖 gizmo 的生命周期
-    let line_mat = materials.add(Color::srgb(0.22, 0.24, 0.30));
-    for row in 0..=shape.rows {
-        let offset = (f32::from(row) - f32::from(shape.rows) * 0.5) * CELL;
-        commands.spawn((
-            Mesh3d(meshes.add(Cuboid::new(span_x, 0.02, 0.03))),
-            MeshMaterial3d(line_mat.clone()),
-            Transform::from_xyz(0.0, 0.01, offset),
-        ));
+    // ② 格子：一格一块薄板，板间留缝，缝隙本身就是格线。
+    //
+    // 为什么不用 gizmo / 细长立方体拼线：格子还要按阵营上色（红蓝双方），
+    // 一块板同时解决"格线"和"阵营色"两件事，实体数还少一半。
+    // 缝宽 8% 是下限：再窄，俯视 + 抗锯齿下格线会糊成一片，玩家数不清走了几格。
+    let tile_mesh = meshes.add(Plane3d::default().mesh().size(CELL * 0.92, CELL * 0.92));
+    let mut tile = |c: (f32, f32, f32)| {
+        materials.add(StandardMaterial {
+            base_color: Color::srgb(c.0, c.1, c.2),
+            perceptual_roughness: 0.95,
+            ..default()
+        })
+    };
+    // 红 = 己方（近端），蓝 = 敌方（远端）。
+    // 饱和度压得很低：棋盘是背景，抢了神像的颜色，玩家就更难靠颜色认阵营。
+    let red_tile = tile((0.255, 0.115, 0.105));
+    let blue_tile = tile((0.100, 0.135, 0.245));
+
+    for row in 0..shape.rows {
+        for col in 0..shape.cols {
+            let pos = shape.cell_center(row, col);
+            let mat = if row < per_side {
+                blue_tile.clone()
+            } else {
+                red_tile.clone()
+            };
+            commands.spawn((
+                Mesh3d(tile_mesh.clone()),
+                MeshMaterial3d(mat),
+                Transform::from_xyz(pos.x, 0.0, pos.z),
+            ));
+        }
     }
-    for col in 0..=shape.cols {
-        let offset = (f32::from(col) - f32::from(shape.cols) * 0.5) * CELL;
+
+    // ③ 河界：一条横贯棋盘的浅色带，两端各压一条岸线
+    let river_mat = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.16, 0.26, 0.30),
+        // 极轻的自发光：河面要比两侧的哑光格子"亮一档"，
+        // 但别到 Bloom 的阈值——河发光会盖住站在河上的神像。
+        emissive: LinearRgba::rgb(0.015, 0.035, 0.045),
+        perceptual_roughness: 0.18,
+        ..default()
+    });
+    commands.spawn((
+        Mesh3d(meshes.add(Plane3d::default().mesh().size(width + 1.4, RIVER))),
+        MeshMaterial3d(river_mat),
+        Transform::from_xyz(0.0, 0.002, 0.0),
+    ));
+    let bank_mat = materials.add(Color::srgb(0.58, 0.64, 0.70));
+    for z in [-RIVER * 0.5, RIVER * 0.5] {
         commands.spawn((
-            Mesh3d(meshes.add(Cuboid::new(0.03, 0.02, span_z))),
-            MeshMaterial3d(line_mat.clone()),
-            Transform::from_xyz(offset, 0.01, 0.0),
+            Mesh3d(meshes.add(Cuboid::new(width + 1.4, 0.02, 0.05))),
+            MeshMaterial3d(bank_mat.clone()),
+            Transform::from_xyz(0.0, 0.006, z),
         ));
     }
 
-    // 神祇
+    // ④ 河心刻线：一排短横，等距横贯水面
+    //
+    // 为什么不写"楚河 / 汉界"四个字：`Text2d` 属于 sprite 的 2D 渲染路径，
+    // 只由 Camera2d 的渲染图绘制，Camera3d 根本不画它（试过，画面上什么都不出现）。
+    // 要在地面上写字得把字形烘成贴图做自定义材质，那是美术阶段的事。
+    // 现在用一个等距刻线表达"这是一条界"，语义一样，成本差两个数量级。
+    let dash_mesh = meshes.add(Cuboid::new(0.30, 0.01, 0.035));
+    let dash_mat = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.62, 0.72, 0.76),
+        ..default()
+    });
+    let pitch = 0.52;
+    let dashes = (width / pitch).floor() as i32;
+    for i in 0..dashes {
+        let x = (i as f32 - (dashes - 1) as f32 * 0.5) * pitch;
+        commands.spawn((
+            Mesh3d(dash_mesh.clone()),
+            MeshMaterial3d(dash_mat.clone()),
+            Transform::from_xyz(x, 0.010, 0.0),
+        ));
+    }
+
+    // ⑤ 神祇
     let body_mesh = meshes.add(Cylinder::new(0.36, 1.3));
     let head_mesh = meshes.add(Sphere::new(0.28));
     let crown_mesh = meshes.add(Cone {
@@ -314,7 +485,7 @@ fn setup_board(
     });
 
     for (index, god) in roster.gods.iter().enumerate() {
-        let base = shape.cell_center(god.row, god.col);
+        let base = shape.seat(Side::Player, god.row, god.col);
         let color = god.pantheon.color;
 
         let root = commands
@@ -368,7 +539,7 @@ fn setup_board(
         ));
     }
 
-    // 选中环。Bevy 的 Torus 默认就平躺在 XZ 平面（轴沿 Y），
+    // ⑥ 选中环。Bevy 的 Torus 默认就平躺在 XZ 平面（轴沿 Y），
     // 不要再绕 X 轴转 90°——那样会把它立起来。
     commands.spawn((
         Mesh3d(meshes.add(Torus::new(0.32, 0.42))),
@@ -382,15 +553,62 @@ fn setup_board(
     ));
 
     println!(
-        "棋盘就绪：{} 尊神祇，{}×{} 阵位（配置驱动）",
+        "棋盘就绪：{} 尊神祇，{}×{} = {} 格（每方 {}×{} = {} 格，中间一条河界）",
         roster.gods.len(),
         shape.rows,
-        shape.cols
+        shape.cols,
+        u16::from(shape.rows) * u16::from(shape.cols),
+        per_side,
+        shape.cols,
+        u16::from(per_side) * u16::from(shape.cols)
     );
     println!(
         "操作：数字 1-{} 选择 / + - 调整等级 ±50 / Tab 跳到下一质变节点 / 空格 开战",
         roster.gods.len()
     );
+}
+
+/// 开战：全员向河界推进。敌方由 `state.rs` 生成时自带行军目标。
+fn march_out(
+    roster: Res<Roster>,
+    shape: Res<BoardShape>,
+    roots: Query<(Entity, &GodRoot)>,
+    mut commands: Commands,
+) {
+    for (entity, root) in &roots {
+        if let Some(god) = roster.gods.get(root.index) {
+            commands.entity(entity).insert(March(shape.march_target(
+                Side::Player,
+                god.row,
+                god.col,
+            )));
+        }
+    }
+}
+
+/// 收兵：全部退回各自阵位。
+fn march_home(
+    roster: Res<Roster>,
+    shape: Res<BoardShape>,
+    roots: Query<(Entity, &GodRoot)>,
+    mut commands: Commands,
+) {
+    for (entity, root) in &roots {
+        if let Some(god) = roster.gods.get(root.index) {
+            commands
+                .entity(entity)
+                .insert(March(shape.seat(Side::Player, god.row, god.col)));
+        }
+    }
+}
+
+/// 朝目标匀速靠近。用 `move_towards` 而不是 `lerp`：
+/// 后者每帧按比例逼近，帧率一变速度就变，而且永远到不了终点。
+fn march(time: Res<Time>, mut units: Query<(&March, &mut Transform)>) {
+    let step = MARCH_SPEED * time.delta_secs();
+    for (target, mut transform) in &mut units {
+        transform.translation = transform.translation.move_towards(target.0, step);
+    }
 }
 
 /// 输入处理。整备阶段唯一的可变入口。
@@ -553,8 +771,96 @@ fn update_selection_ring(
     let Some(god) = roster.gods.get(roster.selected) else {
         return;
     };
-    let pos = shape.cell_center(god.row, god.col);
+    let pos = shape.seat(Side::Player, god.row, god.col);
     for mut t in ring.iter_mut() {
         t.translation = Vec3::new(pos.x, 0.03, pos.z);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shape() -> BoardShape {
+        BoardShape { rows: 8, cols: 8 }
+    }
+
+    #[test]
+    fn 每方三十二格() {
+        let s = shape();
+        assert_eq!(s.rows_per_side(), 4);
+        assert_eq!(s.rows_per_side() * s.cols, 32);
+    }
+
+    /// 河界只在两个半场交界处撑开一格，别处行距必须严格等于 `CELL`。
+    /// 这条断言守的是"格心不能靠累加算"：一旦有人把行距写成
+    /// `(depth - RIVER) / rows`，河界那一段就会被均摊成微小偏移，
+    /// 摆模型和画格子会开始差几毫米——肉眼看不出来，但拾取会错格。
+    #[test]
+    fn 河界只在一处撑开() {
+        let s = shape();
+        for row in 0..s.rows - 1 {
+            let dz = (s.cell_center(row + 1, 0).z - s.cell_center(row, 0).z).abs();
+            let expect = if row + 1 == s.rows_per_side() {
+                CELL + RIVER
+            } else {
+                CELL
+            };
+            assert!(
+                (dz - expect).abs() < 1e-4,
+                "第 {row} 与 {} 行的间距是 {dz}，应为 {expect}",
+                row + 1
+            );
+        }
+    }
+
+    #[test]
+    fn 红蓝关于河心对称() {
+        let s = shape();
+        for row in 0..s.rows_per_side() {
+            for col in 0..s.cols {
+                let player = s.seat(Side::Player, row, col);
+                let enemy = s.seat(Side::Enemy, row, col);
+                assert!((player.x - enemy.x).abs() < 1e-6, "同相对行应在同一列");
+                assert!(
+                    (player.z + enemy.z).abs() < 1e-6,
+                    "同相对行应关于河心镜像：{player:?} vs {enemy:?}"
+                );
+            }
+        }
+    }
+
+    /// 前排（相对行 0）的格子边缘正好压在河岸上。
+    #[test]
+    fn 双方前排贴着河岸() {
+        let s = shape();
+        let gap = RIVER * 0.5 + CELL * 0.5;
+        assert!((s.seat(Side::Player, 0, 0).z - gap).abs() < 1e-4);
+        assert!((s.seat(Side::Enemy, 0, 0).z + gap).abs() < 1e-4);
+    }
+
+    /// 行军不越河心：两边前沿都停在自家岸一侧，中间留一条空带。
+    #[test]
+    fn 行军不越河心() {
+        let s = shape();
+        let limit = RIVER * 0.35;
+        for row in 0..s.rows_per_side() {
+            let player = s.march_target(Side::Player, row, 3);
+            let enemy = s.march_target(Side::Enemy, row, 3);
+            assert!(player.z >= limit - 1e-4, "红方第 {row} 行推到 {}", player.z);
+            assert!(enemy.z <= -limit + 1e-4, "蓝方第 {row} 行推到 {}", enemy.z);
+        }
+    }
+
+    /// 行军只前进一步，且方向朝河。
+    #[test]
+    fn 行军只前进一步() {
+        let s = shape();
+        for row in 0..s.rows_per_side() {
+            let seat = s.seat(Side::Player, row, 3).z;
+            let target = s.march_target(Side::Player, row, 3).z;
+            assert!(target < seat, "红方应朝 z 减小的方向推进");
+            assert!(seat - target <= CELL + RIVER, "一步不该超过一格加河宽");
+        }
     }
 }

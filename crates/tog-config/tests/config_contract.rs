@@ -98,10 +98,29 @@ fn 八阵营各四神且都有核心() {
 #[test]
 fn 棋盘尺寸来自配置而不是代码() {
     let c = config();
-    assert_eq!(c.rooms.board.rows, 3);
-    assert_eq!(c.rooms.board.cols, 3);
+    assert_eq!(c.rooms.board.rows, 8);
+    assert_eq!(c.rooms.board.cols, 8);
     assert_eq!(c.rooms.board.max_deployed, 6);
-    assert_eq!(c.rooms.board.row_hit_weight, vec![3.0, 1.0, 0.5]);
+
+    // 河界夹在两个半场之间、不占格子，所以行数必须是偶数，
+    // 否则会有一整行卡在河中间，红蓝两半也就不等大了。
+    assert_eq!(
+        c.rooms.board.rows % 2,
+        0,
+        "行数必须为偶数：河界是两个半场之间的间隙，不是一行格子"
+    );
+
+    // 每方 32 格（4 行 × 8 列）
+    let per_side = u32::from(c.rooms.board.rows / 2) * u32::from(c.rooms.board.cols);
+    assert_eq!(per_side, 32, "每方应有 32 格");
+
+    // 承伤权重按"离己方前排第几行"给，长度必须与棋盘行数一致；
+    // 首尾 6 倍是原九宫阵的锚（前排承伤是后排的 6 倍）
+    let w = &c.rooms.board.row_hit_weight;
+    assert_eq!(w.len(), usize::from(c.rooms.board.rows));
+    assert!((w[0] - 3.0).abs() < f32::EPSILON);
+    assert!((w[w.len() - 1] - 0.5).abs() < f32::EPSILON);
+    assert!(w.windows(2).all(|p| p[0] >= p[1]), "承伤权重必须单调不增");
 }
 
 #[test]
