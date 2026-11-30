@@ -56,6 +56,14 @@ enum RunFlow {
 
 **`TurnPhase` 必须是 State 而不是 Resource 里的 enum 字段。** 用 State 才能用 `OnEnter` / `OnExit` 挂一次性系统，避免"每帧触发"的事故（04 §6 的备战淬炼就是这么踩坑的）。
 
+> **实现偏差（2026-11-30，以 `docs/13 §11` 为准）**：
+> 原型只落地了三段，没有按上面三个枚举铺开：
+> `AppState = { Ready, Battle, Reward }`，`TurnPhase = { Intro, Running, Resolved }`。
+> 原因是 `Shop`（商店）/ `Prepare`（备战）/ `RoomSelect`（门选择）这三个阶段的**内容都还不存在**，
+> 先建空状态只会让 `OnEnter` 里全是空函数，等于是把规划伪装成实现。
+> 三段的职责与设计一致：`AppState` 管玩家可见的大阶段，`TurnPhase` 管一次战斗的内部阶段。
+> 接入商店与门选择时按本节的枚举回填，`TurnPhase` 由 `Battle` 一档扩成四档。
+
 ---
 
 ## 3. 组件定义
@@ -306,6 +314,18 @@ fn save_meta(meta: Res<MetaState>) {
 | 武器 | Box / Capsule | 词条决定 |
 
 全部用 **Instanced Mesh**，单场景 60+ 单位不掉帧。
+
+> **实现偏差（2026-11-30，补充在 §9 开头）**：中文 UI 文字**不需要**往仓库里放字体文件，
+> 但需要显式打开两个 Bevy 特性，否则要么整块文字不渲染、要么每帧刷 ICU4X 报错：
+>
+> ```toml
+> bevy = { version = "0.20.1", features = ["system_font_discovery", "complex_script_segmentation"] }
+> ```
+>
+> Bevy 0.20 的文字走 Parley，`TextFont::font` 可以直接填**字体族名**
+> （`FontSource::families("Microsoft YaHei, SimHei, sans-serif")`）。
+> 但默认不编译 `parley/system`，字体族名一个都解析不到——症状是连 ASCII 都不画，
+> 而不是显示成豆腐块。详见 `docs/13 §11.4`。
 
 ### 9.2 四组 Shader 参数
 

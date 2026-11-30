@@ -1,0 +1,333 @@
+//! 单局流程状态机：`AppState` 管大阶段，`TurnPhase` 管一次战斗内部的阶段。
+//!
+//! # 为什么分两层
+//! `docs/07 §2` 要求"四阶段流转"（整备 → 交战 → 结算 → 下一房）。四阶段是**玩家可见**的，
+//! 但战斗本身还有"未开始 / 推进中 / 已出结果"三个内部状态，玩家不关心却决定系统行为。
+//! 塞进同一个枚举会让"整备"和"战斗推进中"这两个毫不相干的检查出现在同一个 match 里。
+//!
+//! 所以用 Bevy 的 `States` + `SubStates`：`TurnPhase` 只在 `AppState::Battle` 存在，
+//! 离开战斗时自动作废，不需要手写清理。
+//!
+//! # 战斗状态为什么放在 Resource 而不是组件
+//! 与 `board.rs` 同一条理由：战斗是确定性的，而 ECS 调度并行、顺序靠显式约束维持。
+//! 把 ATB 累加拆进多个系统会让确定性"运行时才成立"。这里只保留一个 `BattleSession`，
+//! 推进逻辑在一个系统里跑完。
+
+use bevy::prelude::*;
+use std::collections::VecDeque;
+use tog_core::PowerModel;
+use tog_core::combat::{Battle, BattleEvent, BattleResult, BoardPos, Side, Unit};
+
+use crate::board::{BoardShape, Roster};
+use crate::data::GameData;
+
+/// 单局的大阶段。
+#[derive(States, Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum AppState {
+    /// 整备：看棋盘、调等级、选神。
+    #[default]
+    Ready,
+    /// 交战：跑真实战斗。
+    Battle,
+    /// 结算：展示战果，等待确认。
+    Reward,
+}
+
+/// 一次战斗内部的阶段。只在 [`AppState::Battle`] 下存在。
+#[derive(SubStates, Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[source(AppState = AppState::Battle)]
+pub enum TurnPhase {
+    /// 已布好阵，等待第一帧推进。
+    #[default]
+    Intro,
+    /// 战斗推进中。
+    Running,
+    /// 已出结果，等待结算。
+    Resolved,
+}
+
+/// 战斗推进的时间尺度。
+///
+/// 逻辑帧是 60Hz（`combat.ron` 的 `tick_hz`），实时播放一局要十几秒。
+/// 演示阶段用 4 倍速，让"看战斗"变成几秒钟的事；接入特效后应降到 1.0。
+const PLAYBACK_SPEED: f32 = 4.0;
+
+/// 已完成的战斗与战报缓冲。
+///
+/// 战报是 `docs/08 P2` 的验收线：「让失败可归因」。所以这里存的是**已翻译成人话**的行，
+/// 不是 `BattleEvent` 原样——UI 层不该知道 `attacker: 27` 是谁。
+#[derive(Resource, Default)]
+pub struct BattleLog {
+    /// 最近的若干行，新的在前。
+    pub lines: VecDeque<String>,
+    /// 已结算的场次。
+    pub fights: u32,
+    /// 玩家赢下的场次。
+    pub wins: u32,
+}
+
+impl BattleLog {
+    /// 最多保留的行数。再多屏幕放不下，也没有人会往上翻。
+    pub const CAP: usize = 9;
+
+    /// 追加一行，超出上限时丢弃最旧的。
+    pub fn push(&mut self, line: impl Into<String>) {
+        self.lines.push_front(line.into());
+        while self.lines.len() > Self::CAP {
+            self.lines.pop_back();
+        }
+    }
+}
+
+/// 当前这一场战斗。
+#[derive(Resource)]
+pub struct BattleSession {
+    /// 规则层战斗实例。
+    pub battle: Battle,
+    /// 帧累加器：把渲染帧的零碎 delta 攒成逻辑帧。
+    acc: f32,
+    /// 敌方来源房间号（来自 `enemies.ron`），战报里要报出来。
+    pub room: u8,
+    /// 敌方总战力，用于战报对比。
+    pub enemy_pv: f32,
+    /// 玩家总战力。
+    pub player_pv: f32,
+}
+
+/// 流程插件。
+pub struct FlowPlugin;
+
+impl Plugin for FlowPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_state::<AppState>()
+            .add_sub_state::<TurnPhase>()
+            .init_resource::<BattleLog>()
+            .add_systems(OnEnter(AppState::Battle), begin_battle)
+            .add_systems(OnEnter(TurnPhase::Resolved), settle_battle)
+            .add_systems(OnExit(AppState::Battle), cleanup_battle)
+            .add_systems(Update, advance_battle.run_if(in_state(TurnPhase::Running)))
+            // 不挂 run_if：`in_state(A).or(in_state(B))` 需要一个组合子，
+            // 而"在系统里查一次状态"的成本比维持两条运行条件更低、更难写错。
+            .add_systems(Update, flow_hotkeys)
+            // 开发期直通：设了 `TOG_AUTOBATTLE` 就跳过整备直接开打。
+            // 没有它，截图验证"战斗中的 HUD"就得靠人手按空格——自动化不了。
+            .add_systems(Startup, autostart_battle);
+    }
+}
+
+/// 开发期直通：`TOG_AUTOBATTLE` 存在时绕过整备直接开战。
+fn autostart_battle(mut next: ResMut<NextState<AppState>>) {
+    if std::env::var("TOG_AUTOBATTLE").is_ok() {
+        println!("▶ TOG_AUTOBATTLE：跳过整备，直接开战");
+        next.set(AppState::Battle);
+    }
+}
+
+/// 整备/结算阶段的按键：空格推进一个阶段。
+fn flow_hotkeys(
+    keys: Res<ButtonInput<KeyCode>>,
+    state: Res<State<AppState>>,
+    mut next: ResMut<NextState<AppState>>,
+) {
+    if !keys.just_pressed(KeyCode::Space) {
+        return;
+    }
+    match state.get() {
+        AppState::Ready => next.set(AppState::Battle),
+        AppState::Reward => next.set(AppState::Ready),
+        AppState::Battle => {}
+    }
+}
+
+/// 整备 → 交战：按队伍当前等级造一场与该战力匹配的战斗。
+///
+/// **打法**：队伍战力 = `100 × 平均倍率 × 协同`，然后去 `enemies.ron` 里找
+/// `need` 最接近的房间。这样"调高等级"会真的换成更强的敌人，
+/// 而不是把同一个沙包越打越碎——后者看不出等级有什么用。
+fn begin_battle(
+    mut commands: Commands,
+    roster: Res<Roster>,
+    shape: Res<BoardShape>,
+    data: Res<GameData>,
+    mut log: ResMut<BattleLog>,
+    mut phase: ResMut<NextState<TurnPhase>>,
+) {
+    let rules = &data.rules;
+    let mults: Vec<f32> = roster
+        .gods
+        .iter()
+        .map(|g| rules.level.mult(g.level))
+        .collect();
+    let avg = mults.iter().sum::<f32>() / mults.len().max(1) as f32;
+    let team_pv = rules.base_stats.atk * avg * 1.15;
+
+    // 找最接近的房间：|need − team_pv| 最小的一间战斗/精英房
+    let target = data
+        .config
+        .enemies
+        .rooms
+        .iter()
+        .filter(|r| r.kind != "none")
+        .min_by(|a, b| {
+            (a.need as f32 - team_pv)
+                .abs()
+                .total_cmp(&(b.need as f32 - team_pv).abs())
+        });
+    let Some(room) = target else {
+        log.push("! 配置里没有可用的战斗房（检查 enemies.ron）");
+        return;
+    };
+
+    let model = PowerModel::new(rules.base_stats);
+    let mut units = Vec::with_capacity(6 + 3);
+
+    // 玩家：战力按等级倍率分摊到个人。集中度在这里变成"一个人打全场"。
+    let sum: f32 = mults.iter().sum::<f32>().max(1e-6);
+    for (i, god) in roster.gods.iter().enumerate() {
+        let Some(&(row, col)) = PLAYER_SEATS.get(i) else {
+            continue;
+        };
+        let pv = team_pv * mults[i] / sum;
+        units.push(Unit::new(
+            u32::try_from(i).unwrap_or(0) + 1,
+            Side::Player,
+            god.level,
+            model.stats(pv),
+            BoardPos::new(
+                row.min(shape.rows.saturating_sub(1)),
+                col.min(shape.cols.saturating_sub(1)),
+            ),
+        ));
+    }
+
+    // 敌方：三只，等级由自身 PV 反查，保证"神威碾压"按等级判定而不是另造字段。
+    let enemy_pv = room.pv as f32;
+    let per = enemy_pv / 3.0;
+    for j in 0..3u8 {
+        let level = rules
+            .level
+            .level_for_mult(per / rules.base_stats.atk.max(1.0));
+        units.push(Unit::new(
+            u32::from(j) + 100,
+            Side::Enemy,
+            level,
+            model.stats(per),
+            BoardPos::new(0, j.min(shape.cols.saturating_sub(1))),
+        ));
+    }
+
+    log.push(format!(
+        "> 房 {} {}：我方 {:.0} 对敌 {:.0}",
+        room.room,
+        match room.kind.as_str() {
+            "boss" => "BOSS",
+            "elite" => "精英",
+            _ => "战斗",
+        },
+        team_pv,
+        enemy_pv
+    ));
+    println!(
+        "开始战斗：房 {}（{}）我方 {:.0} / 敌方 {:.0}",
+        room.room, room.kind, team_pv, enemy_pv
+    );
+
+    commands.insert_resource(BattleSession {
+        battle: Battle::new(units, rules.battle),
+        acc: 0.0,
+        room: room.room,
+        enemy_pv,
+        player_pv: team_pv,
+    });
+    phase.set(TurnPhase::Running);
+}
+
+/// 玩家阵位：前排 3 + 后排 3。与 `board.rs` 的 `Roster` 顺序一致（先前排后后排）。
+const PLAYER_SEATS: [(u8, u8); 6] = [(0, 0), (0, 1), (0, 2), (2, 0), (2, 1), (2, 2)];
+
+/// 推进战斗。一个系统负责全部推进，保证确定性。
+fn advance_battle(
+    time: Res<Time>,
+    data: Res<GameData>,
+    mut session: ResMut<BattleSession>,
+    mut phase: ResMut<NextState<TurnPhase>>,
+) {
+    let hz = data.rules.battle.tick_hz.max(1.0);
+    let fixed = 1.0 / hz;
+    session.acc += time.delta_secs() * PLAYBACK_SPEED;
+    // 上限防掉帧后瞬间追帧：一帧最多补 4 个逻辑帧，否则一次卡顿会跳过整场
+    let mut budget = 4;
+    while session.acc >= fixed && budget > 0 {
+        session.battle.step(fixed);
+        session.acc -= fixed;
+        budget -= 1;
+        if session.battle.result.is_some() {
+            break;
+        }
+    }
+    if session.battle.result.is_some() {
+        phase.set(TurnPhase::Resolved);
+    }
+}
+
+/// 战斗出结果：写战报、记账，转入结算阶段。
+fn settle_battle(
+    session: Res<BattleSession>,
+    mut log: ResMut<BattleLog>,
+    mut next: ResMut<NextState<AppState>>,
+) {
+    let Some(result) = session.battle.result else {
+        return;
+    };
+    let won = session.battle.player_won();
+    let hp = session.battle.hp_ratio(Side::Player) * 100.0;
+    let secs = session.battle.elapsed;
+
+    log.fights += 1;
+    if won {
+        log.wins += 1;
+    }
+
+    let how = match result {
+        BattleResult::Annihilation(side) => match side {
+            Side::Player => "全歼敌方",
+            Side::Enemy => "我方全灭",
+        },
+        BattleResult::Timeout(None) => "超时平局",
+        BattleResult::Timeout(Some(_)) => "超时判血",
+    };
+    // 战报要能回答"我为什么输"：谁挨得最重，比一句"失败"有用
+    let (victim, dmg) = heaviest_hit(&session.battle.log);
+    log.push(format!(
+        "{} 房 {} · {} · {:.1}s · 血线 {:.0}% · 最重一击 {:.0} 打在单位 {}",
+        // 不用 ✔ / ✖ / ▶：U+2714 这一类会被系统按彩色 emoji 渲染，
+        // 一块蓝底白勾贴在深色面板上非常刺眼。ASCII 记号没有这个问题。
+        if won { "[胜]" } else { "[败]" },
+        session.room,
+        how,
+        secs,
+        hp,
+        dmg,
+        victim
+    ));
+
+    next.set(AppState::Reward);
+}
+
+/// 战报里挑出最重的一击。返回 `(受击单位 id, 伤害)`。
+fn heaviest_hit(events: &[BattleEvent]) -> (u32, f32) {
+    let mut best = (0u32, 0.0f32);
+    for e in events {
+        if let BattleEvent::Attack { target, damage, .. } = e
+            && *damage > best.1
+        {
+            best = (*target, *damage);
+        }
+    }
+    best
+}
+
+/// 离开战斗时把会话丢掉。留着会让"上一场"的数据混进下一场。
+fn cleanup_battle(mut commands: Commands) {
+    commands.remove_resource::<BattleSession>();
+}

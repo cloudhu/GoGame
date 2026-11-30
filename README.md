@@ -13,27 +13,36 @@
 ## 快速开始
 
 ```bash
-cargo run                          # 启动原型（3×3 棋盘 + 6 尊神祇）
-cargo test -p tog-core             # 规则层单测，0.00s
+cargo run                          # 启动原型（3×3 棋盘 + 6 尊神祇 + HUD）
+cargo test --workspace             # 41 项单测（规则层 32 / 配置契约 9），0.00s
+cargo run --release -p tog-sim     # 八流派千局模拟，约 40s，结论见 docs/14
 ```
 
-操作：数字 `1`–`6` 选择神祇 / `+` `-` 调整等级 ±50 / `空格` 跳到下一质变节点。
+操作：数字 `1`–`6` 选择神祇 / `+` `-` 调整等级 ±50 / `Tab` 跳到下一质变节点 / `空格` 开战、继续。
+
+画面会自动按队伍战力挑一间 `need` 最接近的房——调高等级会真的换成更强的敌人。
 
 视觉验证（可复现）：
 
 ```bash
-TOG_CAPTURE="screenshots/board.png" cargo run                    # 基准画面
-TOG_DEMO_LEVELS=1 TOG_CAPTURE="screenshots/grades.png" cargo run # 五质变对比
+TOG_CAPTURE="screenshots/board.png" cargo run                       # 基准画面
+TOG_DEMO_LEVELS=1 TOG_CAPTURE="screenshots/grades.png" cargo run    # 五质变对比
+TOG_CAPTURE_DELAY=3 TOG_DEMO_LEVELS=1 TOG_CAPTURE="screenshots/hud_ready.png" cargo run
+TOG_AUTOBATTLE=1 TOG_DEMO_LEVELS=1 TOG_CAPTURE="screenshots/hud_battle.png" cargo run
 ```
 
 ## 工程结构
 
 ```
-crates/tog-core/     规则真值层，零外部依赖（等级、确定性战斗）
-crates/tog-game/     Bevy 表现层（棋盘、输入、视觉、Bloom）
+config/*.ron         数据（唯一真理源）
+crates/tog-config/   配置解析 + 跨文件校验 → 转成规则类型
+crates/tog-core/     规则真值层，零外部依赖（等级曲线、确定性战斗）
+crates/tog-game/     Bevy 表现层（棋盘、HUD、状态机、视觉、Bloom）
+tools/sim/           八流派千局模拟器（workspace 成员，与实机共用同一份战斗代码）
 ```
 
-**依赖方向单向**：`tog-game` → `tog-core`。规则层不知道 Bevy 存在，因此可被 `tools/sim` 直接复用，模拟与实机不会出现两套逻辑。详见 [13 · 原型实现说明](docs/13-原型实现说明.md)。
+**依赖方向单向**：`tog-game` / `tog-sim` → `tog-config` → `tog-core`。规则层不知道 Bevy 存在，
+因此模拟与实机不会出现两套逻辑。详见 [13 · 原型实现说明](docs/13-原型实现说明.md)。
 
 ---
 
@@ -54,7 +63,8 @@ crates/tog-game/     Bevy 表现层（棋盘、输入、视觉、Bloom）
 | 10 | [阵营与流派](docs/10-阵营与流派.md) | 策划 / 程序 | 万象棋 9 套流派谱系、6 个乘法维、8 阵营专属机制、8 套流派、三层共鸣 |
 | 11 | [成型率模拟报告](docs/11-成型率模拟报告.md) | **全员必读** | 8 流派抽卡实测：「池稀释」假说被推翻，真问题是成型率过高 |
 | 12 | [八流派模拟报告](docs/12-八流派模拟报告.md) | **全员必读** | 战斗层实测：八条引擎、等战力标定、定案配平表、溢出重定向与霜蚀上限被证实、胜负阈值化是配平死结 |
-| 13 | [原型实现说明](docs/13-原型实现说明.md) | 程序 | 落地事实：架构决策、Bevy 0.20 实测 API 变更、配置勘误、已知问题 P1–P5 |
+| 13 | [原型实现说明](docs/13-原型实现说明.md) | 程序 | 落地事实：架构决策、Bevy 0.20 实测 API 变更、配置勘误、已知问题 I1–I8 |
+| 14 | [血量维度模拟报告](docs/14-血量维度模拟报告.md) | **全员必读** | 真战斗重跑八流派：阶跃展宽 20 倍但未根治；**集中度才是主序参量**，碾压/溢出重定向双双被证伪 |
 | — | **[数值速查页](docs/数值速查.html)** | 全员 | 单页速查 + 战力计算器（输入等级/装备阶，实时算出能打通哪一房） |
 
 ## 配置数据（可直接喂给 Bevy）
@@ -76,7 +86,7 @@ crates/tog-game/     Bevy 表现层（棋盘、输入、视觉、Bloom）
 |---|---|
 | [tools/verify_config.py](tools/verify_config.py) | RON 括号/引号粗检 + 数值锚点校验 + 敌人曲线单调性检查 |
 | [tools/verify_factions.py](tools/verify_factions.py) | 阵营配置结构校验：乘法维唯一性、字段集合一致性、引用完整性、权重合计 |
-| [tools/sim/src/main.rs](tools/sim/src/main.rs) | **八流派千局模拟器**（战斗层 v2：11 词条 / 8 引擎 / 自动标定 / 难度扫描） |
+| [tools/sim/src/main.rs](tools/sim/src/main.rs) | **八流派千局模拟器**（战斗层 v3：真战斗判定 / 11 词条 / 8 引擎 / 标定线裁决 / 难度扫描 / 碾压敏感度） |
 | [tools/sim2/src/main.rs](tools/sim2/src/main.rs) | **八流派成型率模拟器**（抽卡层，含 8×8 矩阵与参数扫描） |
 
 ```bash
@@ -86,15 +96,19 @@ python tools/verify_factions.py    # 阵营结构校验（括号检查查不出�
 cd tools/sim2                      # 成型率：8 流派 × 8 阵营矩阵 + 掉落参数扫描
 rustc -O src/main.rs -o sim2.exe && ./sim2.exe
 
-cd tools/sim                       # 战斗层：八流派千局模拟（含标定、难度扫描、敏感度分析）
-rustc -O src/main.rs -o sim.exe && ./sim.exe      # 默认追踪「化身千相」
-./sim.exe 2                                       # 传流派序号 0..7 可换追踪对象
-rustc -O src/main.rs -o sim.exe && ./sim.exe
+# 战斗层：八流派千局模拟（含标定线裁决、难度扫描、碾压敏感度）
+cargo run --release -p tog-sim        # 默认追踪「化身千相」
+cargo run --release -p tog-sim -- 2   # 传流派序号 0..7 可换追踪对象
 ```
 
 **每次改动 `.ron` 或文档里的公式后必须跑配置校验。** 它会抓出三类错误：括号失衡、倍率锚点漂移、敌人曲线倒挂。
 
 > ⚠️ **`docs/06` 的配平表已被模拟证伪。** 原参数下三流派终局胜率均为 0%，100% 死在第 8 房。改数值前先读 [模拟报告](docs/09-模拟报告.md)。
+>
+> ⚠️ **八流派配平目前无解，且不是数值问题。** 血量维度上线后，胜负的主序参量变成了
+> 「主C等级 / 全队均级」——七支流派严格单调，比值（PV/需求）反而乱序。
+> 全局难度总闸只能平移、压不平 100pp 极差，调碾压倍率与溢出重定向均无效。
+> 改规则前先读 [血量维度模拟报告](docs/14-血量维度模拟报告.md)。
 >
 > ⚠️ **`docs/10 §6` 的"池稀释"判断也已被证伪。** 实测成型率 70–88%，真问题是**太容易**。推荐参数 11 次掉落 / 三选一，见 [成型率报告](docs/11-成型率模拟报告.md)。
 >

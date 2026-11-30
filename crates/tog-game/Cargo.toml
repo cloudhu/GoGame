@@ -8,7 +8,12 @@ publish.workspace = true
 description = "万神黄昏 · Bevy 表现层"
 
 [dependencies]
-bevy = "0.20.1"
+# 两个默认关闭、但本项目必须开的特性：
+# - system_font_discovery：不开则 `FontSource::Family("Microsoft YaHei")` 一个都解析不到，
+#   文字整块不渲染（不是缺字形，是什么都不画）。开了才不用往仓库塞中文字体文件。
+# - complex_script_segmentation：中日文的断行需要 ICU4X 的分词模型，不开则每帧刷
+#   "No segmentation model for complex script"。
+bevy = { version = "0.20.1", features = ["system_font_discovery", "complex_script_segmentation"] }
 tog-core = { path = "../tog-core" }
 tog-config = { path = "../tog-config" }
 # 入口层错误用 anyhow 补上下文并决定退出码；库层（tog-core / tog-config）不用它。

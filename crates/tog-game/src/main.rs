@@ -19,9 +19,13 @@
 //! # 模块
 //! - [`board`]：九宫阵、神祇组装体、等级视觉、选择交互
 //! - [`data`]：配置加载与规则参数包
+//! - [`state`]：`AppState` + `TurnPhase` 双层状态机、战斗推进、战报缓冲
+//! - [`hud`]：把等级 / 倍率 / 档位 / 战报搬上屏幕
 
 mod board;
 mod data;
+mod hud;
+mod state;
 
 use bevy::camera::Hdr;
 use bevy::post_process::bloom::Bloom;
@@ -29,6 +33,8 @@ use bevy::prelude::*;
 use bevy::render::view::screenshot::{Screenshot, save_to_disk};
 use board::BoardPlugin;
 use data::GameData;
+use hud::HudPlugin;
+use state::FlowPlugin;
 
 fn main() -> AppExit {
     // 配置缺失/写错必须在开窗前就失败：玩家看不到窗口，开发者看得到错误链。
@@ -52,7 +58,13 @@ fn main() -> AppExit {
         }))
         .insert_resource(ClearColor(Color::srgb(0.04, 0.05, 0.08)))
         .insert_resource(data)
-        .add_plugins((BootstrapPlugin, BoardPlugin, DevCapturePlugin))
+        .add_plugins((
+            BootstrapPlugin,
+            BoardPlugin,
+            FlowPlugin,
+            HudPlugin,
+            DevCapturePlugin,
+        ))
         .add_systems(Startup, setup_camera)
         .run()
 }
@@ -73,7 +85,12 @@ impl Plugin for DevCapturePlugin {
         if std::env::var("TOG_CAPTURE").is_err() {
             return;
         }
-        app.insert_resource(CaptureTimer(Timer::from_seconds(2.0, TimerMode::Once)))
+        // 延迟可调：UI 文字要等字体库建好才成形，2 秒的快照会拍到空面板。
+        let delay = std::env::var("TOG_CAPTURE_DELAY")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(2.0);
+        app.insert_resource(CaptureTimer(Timer::from_seconds(delay, TimerMode::Once)))
             .add_systems(Update, capture_once);
     }
 }

@@ -371,7 +371,7 @@ fn setup_board(
         shape.cols
     );
     println!(
-        "操作：数字 1-{} 选择 / + - 调整等级 ±50 / 空格 跳到下一质变节点",
+        "操作：数字 1-{} 选择 / + - 调整等级 ±50 / Tab 跳到下一质变节点 / 空格 开战",
         roster.gods.len()
     );
 }
@@ -419,8 +419,9 @@ fn handle_input(keys: Res<ButtonInput<KeyCode>>, mut roster: ResMut<Roster>, dat
         report(g, &data.rules);
     }
 
-    // 跳到下一个质变节点——用来快速验证各档视觉差异
-    if keys.just_pressed(KeyCode::Space) {
+    // 跳到下一个质变节点——用来快速验证各档视觉差异。
+    // 用 Tab 而不是空格：空格是"推进阶段"（开战/继续），归状态机管。
+    if keys.just_pressed(KeyCode::Tab) {
         let next = data
             .rules
             .grades
