@@ -1,16 +1,24 @@
 //! 万神黄昏 · Bevy 表现层入口。
 //!
 //! # 分层
-//! 规则层在 `tog-core`（零依赖、可秒级单测）；这里是它的外壳：
-//! 把规则层的状态画出来，把玩家的意图接进去。
+//! ```text
+//! crates/tog-core   规则真值（零依赖，可秒级单测）
+//!       ↑ 单向依赖
+//! crates/tog-game   ECS 表现层（棋盘、输入、视觉）
+//! ```
+//! 依赖方向只有一个方向。规则层不知道 Bevy 存在，因此它既能在游戏里跑，
+//! 也能被 `tools/sim` 这类无界面模拟器复用——模拟与实机不会出现两套逻辑。
 //!
-//! # 当前阶段
-//! 阶段 0：App 能起来、3D 场景能渲染、规则层能被调用。
-//! 后续按 `docs/07` 的插件划分逐个补齐，每个插件单独编译验证。
+//! # 模块
+//! - [`board`]：九宫阵、神祇组装体、等级视觉、选择交互
 
+mod board;
+
+use bevy::camera::Hdr;
+use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
-use tog_core::combat::{Battle, BoardPos, Side, Stats, Unit};
-use tog_core::level::{Grade, level_mult};
+use bevy::render::view::screenshot::{Screenshot, save_to_disk};
+use board::BoardPlugin;
 
 fn main() {
     App::new()
@@ -23,15 +31,47 @@ fn main() {
             ..default()
         }))
         .insert_resource(ClearColor(Color::srgb(0.04, 0.05, 0.08)))
-        .add_plugins(BootstrapPlugin)
-        .add_systems(Startup, setup_scene)
+        .add_plugins((BootstrapPlugin, BoardPlugin, DevCapturePlugin))
+        .add_systems(Startup, setup_camera)
         .run();
 }
 
-/// 启动期自检插件。
+/// 开发期截图插件：启动 2 秒后把画面存到 `screenshots/`。
 ///
-/// 在窗口起来之前先把规则层跑一遍：如果 `tog-core` 与 `tog-game` 的集成有问题，
-/// 应该在这里就暴露，而不是等玩家点进战斗才发现。
+/// 为什么需要它：这个环境里无法直接用眼睛看窗口，"能编译、能运行"
+/// 并不等于"构图正确"。截图是唯一能证明画面对了的手段。
+/// 后续接入美术资源与 Shader 时，这仍是每次改动的第一道回归检查。
+struct DevCapturePlugin;
+
+#[derive(Resource)]
+struct CaptureTimer(Timer);
+
+impl Plugin for DevCapturePlugin {
+    fn build(&self, app: &mut App) {
+        // 只有显式要求时才截图，避免正式运行时每局都写盘
+        if std::env::var("TOG_CAPTURE").is_err() {
+            return;
+        }
+        app.insert_resource(CaptureTimer(Timer::from_seconds(2.0, TimerMode::Once)))
+            .add_systems(Update, capture_once);
+    }
+}
+
+fn capture_once(time: Res<Time>, mut timer: ResMut<CaptureTimer>, mut commands: Commands) {
+    if !timer.0.tick(time.delta()).just_finished() {
+        return;
+    }
+    let path = std::env::var("TOG_CAPTURE").unwrap_or_else(|_| "screenshots/proto.png".to_string());
+    println!("▶ 截图写入 {path}");
+    commands
+        .spawn(Screenshot::primary_window())
+        .observe(save_to_disk(path));
+}
+
+/// 启动期自检。
+///
+/// 在玩家看到画面之前先把规则层跑一遍：如果 `tog-core` 与 `tog-game` 的
+/// 契约被改坏，应该在这里就暴露，而不是等进战斗才发现。
 struct BootstrapPlugin;
 
 impl Plugin for BootstrapPlugin {
@@ -40,28 +80,26 @@ impl Plugin for BootstrapPlugin {
     }
 }
 
-/// 规则层冒烟自检：输出等级倍率锚点与一场确定性战斗的结果。
-///
-/// 这不是调试代码——原型阶段它是唯一能在无美术资源下证明"规则真的在跑"的手段。
 fn smoke_check() {
-    println!("── 万神黄昏 · 规则层自检 ─────────────────────────");
+    use tog_core::combat::{Battle, BoardPos, Side, Stats, Unit};
 
-    // 等级锚点
-    for lv in [1u16, 100, 300, 500, 999] {
+    println!("── 万神黄昏 · 规则层自检 ─────────────────────────");
+    for level in [1u16, 100, 300, 500, 999] {
         println!(
-            "  Lv {lv:>3}  {:<6} 倍率 ×{:.2}  词条槽 {}",
-            Grade::of(lv).name(),
-            level_mult(lv),
-            Grade::of(lv).tag_slots()
+            "  Lv {level:>3}  {:<6} 倍率 ×{:.2}  词条槽 {}",
+            tog_core::level::Grade::of(level).name(),
+            tog_core::level_mult(level),
+            tog_core::level::Grade::of(level).tag_slots()
         );
     }
 
-    // 一场 3v3 确定性战斗
     let mut units = Vec::new();
     for i in 0..3u8 {
-        let mut player = Stats::default();
-        player.atk = 120.0 + f32::from(i) * 25.0;
-        player.max_hp = 1_100.0;
+        let player = Stats {
+            atk: 120.0 + f32::from(i) * 25.0,
+            max_hp: 1_100.0,
+            ..default()
+        };
         units.push(Unit::new(
             u32::from(i) + 1,
             Side::Player,
@@ -70,9 +108,11 @@ fn smoke_check() {
             BoardPos::new(0, i),
         ));
 
-        let mut enemy = Stats::default();
-        enemy.atk = 95.0;
-        enemy.max_hp = 900.0 + f32::from(i) * 120.0;
+        let enemy = Stats {
+            atk: 95.0,
+            max_hp: 900.0 + f32::from(i) * 120.0,
+            ..default()
+        };
         units.push(Unit::new(
             u32::from(i) + 11,
             Side::Enemy,
@@ -85,79 +125,52 @@ fn smoke_check() {
     let mut battle = Battle::new(units);
     let result = battle.run_to_end();
     println!(
-        "  战斗: {:?}  帧数 {}  时长 {:.1}s  战报 {} 条  玩家胜 {}",
+        "  确定性战斗: {:?}  用时 {:.1}s  战报 {} 条",
         result,
-        battle.tick,
         battle.tick as f32 / 60.0,
-        battle.log.len(),
-        battle.player_won()
+        battle.log.len()
     );
     println!("──────────────────────────────────────────────────");
 }
 
-/// 最小 3D 场景：相机 + 平行光 + 三尊占位神像 + 地面。
+/// 相机与主光源。棋盘与神祇由 `BoardPlugin` 生成。
 ///
-/// 神像用基础几何体拼装（柱体躯干 + 球体头 + 锥体冠），这是 `docs/07 §9.1`
-/// 定下的低模方案——不依赖任何美术资源即可验证构图、配色与纵深。
-fn setup_scene(
-    mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-) {
+/// 视角取 45° 俯视：既要看清前后排差异（站位是核心决策），
+/// 又要看到神像的高度变化（等级视觉）。
+fn setup_camera(mut commands: Commands) {
+    // HDR + Bloom 是自发光"可见"的前提。
+    // 没有这两项，StandardMaterial::emissive 只表现为表面变白，
+    // 过曝能量不会扩散成辉光——质变就只剩"变大"，失去"发光"这个信号。
+    //
+    // Bevy 0.20 的变更：Hdr 从 `Camera { hdr: true }` 字段改成了独立组件；
+    // Bloom 移到了 bevy_post_process。
     commands.spawn((
         Camera3d::default(),
-        Transform::from_xyz(0.0, 5.0, 9.5).looking_at(Vec3::new(0.0, 1.0, 0.0), Vec3::Y),
-    ));
-
-    // 三个神系各一尊，用配色区分（对应 docs/10 的阵营色）
-    let pantheon_colors = [
-        (Color::srgb(0.78, 0.24, 0.22), "儒"),   // 朱红
-        (Color::srgb(0.24, 0.52, 0.72), "释"),   // 青蓝
-        (Color::srgb(0.85, 0.68, 0.24), "道"),   // 金
-    ];
-
-    for (i, (color, _name)) in pantheon_colors.iter().enumerate() {
-        let x = (i as f32 - 1.0) * 2.4;
-        let body = materials.add(*color);
-        let head = materials.add(Color::srgb(0.90, 0.82, 0.68));
-        let crown = materials.add(Color::srgb(0.96, 0.84, 0.42));
-
-        // 躯干
-        commands.spawn((
-            Mesh3d(meshes.add(Cylinder::new(0.40, 1.4))),
-            MeshMaterial3d(body),
-            Transform::from_xyz(x, 0.7, 0.0),
-        ));
-        // 头
-        commands.spawn((
-            Mesh3d(meshes.add(Sphere::new(0.32))),
-            MeshMaterial3d(head),
-            Transform::from_xyz(x, 1.68, 0.0),
-        ));
-        // 冠
-        commands.spawn((
-            Mesh3d(meshes.add(Cone {
-                radius: 0.26,
-                height: 0.46,
-            })),
-            MeshMaterial3d(crown),
-            Transform::from_xyz(x, 2.14, 0.0),
-        ));
-    }
-
-    // 地面：没有它就看不出纵深，构图会"飘"
-    commands.spawn((
-        Mesh3d(meshes.add(Plane3d::default().mesh().size(16.0, 16.0))),
-        MeshMaterial3d(materials.add(Color::srgb(0.09, 0.10, 0.13))),
+        Hdr,
+        Bloom {
+            intensity: 0.22,
+            ..default()
+        },
+        Transform::from_xyz(0.0, 7.2, 8.6).looking_at(Vec3::new(0.0, 0.8, 0.0), Vec3::Y),
     ));
 
     commands.spawn((
         DirectionalLight {
-            illuminance: 8_000.0,
-            // 0.20 把 shadows_enabled 改名为 shadow_maps_enabled
+            illuminance: 7_000.0,
+            // Bevy 0.20 把 shadows_enabled 改名为 shadow_maps_enabled
             shadow_maps_enabled: true,
             ..default()
         },
-        Transform::default().looking_to(Vec3::new(-1.0, -1.6, -0.7), Vec3::Y),
+        Transform::default().looking_to(Vec3::new(-0.8, -1.6, -0.9), Vec3::Y),
+    ));
+
+    // 补一盏冷色环境光，避免背光面全黑——低模没有法线贴图，光比要压平
+    commands.spawn((
+        DirectionalLight {
+            illuminance: 1_800.0,
+            color: Color::srgb(0.55, 0.70, 1.0),
+            ..default()
+        },
+        Transform::default().looking_to(Vec3::new(0.9, -1.2, 1.0), Vec3::Y),
     ));
 }

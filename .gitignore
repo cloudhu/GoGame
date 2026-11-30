@@ -25,3 +25,6 @@ Thumbs.db
 .DS_Store
 
 # 注意：.workbuddy/ 是项目数据，不是缓存，不要忽略也不要删除
+
+# 原型截图（验证用，二进制不入库）
+screenshots/

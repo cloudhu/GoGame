@@ -162,8 +162,7 @@ impl Unit {
 
     /// 是否可被「神威碾压」：自身已达 999 级，且目标等级低于自身 50%。
     pub fn crushes(&self, target: &Unit) -> bool {
-        Grade::of(self.level).has_crushing()
-            && (target.level as f32) < (self.level as f32) * 0.5
+        Grade::of(self.level).has_crushing() && (target.level as f32) < (self.level as f32) * 0.5
     }
 }
 
@@ -176,7 +175,14 @@ pub fn mitigation(def: f32, pen: f32) -> f32 {
 /// 单次伤害（docs/02 §4.1）。纯函数，无状态。
 ///
 /// `supp` 是神威碾压等外部增伤系数，平时传 1.0。
-pub fn damage(atk: f32, target_def: f32, pen: f32, crit_mult: f32, skill_mult: f32, supp: f32) -> f32 {
+pub fn damage(
+    atk: f32,
+    target_def: f32,
+    pen: f32,
+    crit_mult: f32,
+    skill_mult: f32,
+    supp: f32,
+) -> f32 {
     let mit = mitigation(target_def, pen);
     (atk * (1.0 - mit) * crit_mult * skill_mult * supp).max(0.0)
 }
@@ -253,7 +259,10 @@ impl Battle {
     }
 
     fn alive_count(&self, side: Side) -> usize {
-        self.units.iter().filter(|u| u.side == side && u.alive).count()
+        self.units
+            .iter()
+            .filter(|u| u.side == side && u.alive)
+            .count()
     }
 
     /// 按 id 查单位。战报里记的是 id，UI 与测试都通过它反查。
@@ -449,7 +458,8 @@ impl Battle {
     pub fn player_won(&self) -> bool {
         matches!(
             self.result,
-            Some(BattleResult::Annihilation(Side::Player)) | Some(BattleResult::Timeout(Some(Side::Player)))
+            Some(BattleResult::Annihilation(Side::Player))
+                | Some(BattleResult::Timeout(Some(Side::Player)))
         )
     }
 }
@@ -617,7 +627,13 @@ mod tests {
         units.push(Unit::new(1, Side::Player, 100, hard, BoardPos::new(0, 0)));
         let mut enemy_stats = hard;
         enemy_stats.max_hp = 1_000.0; // 敌人血更少，所以比例掉得更快
-        units.push(Unit::new(2, Side::Enemy, 100, enemy_stats, BoardPos::new(0, 0)));
+        units.push(Unit::new(
+            2,
+            Side::Enemy,
+            100,
+            enemy_stats,
+            BoardPos::new(0, 0),
+        ));
 
         let mut b = Battle::new(units);
         let r = b.run_to_end();
