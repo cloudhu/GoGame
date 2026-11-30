@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/tog-core", "crates/tog-game"]
-# 默认只构建可执行的那一层；core 作为依赖自动参与
+members = ["crates/tog-core", "crates/tog-config", "crates/tog-game"]
+# 默认只构建可执行的那一层；core / config 作为依赖自动参与
 default-members = ["crates/tog-game"]
 
 [workspace.package]

@@ -2,6 +2,9 @@
 // 六类房间、15 房推进图、门候选项
 // 对应文档：docs/01-单局循环与房间.md
 // 结构原则：精英固定在位 3，BOSS 固定在位 5，保证敌人强度单调递增
+//
+// 注：RON 对 Option 字段要求显式 Some(...)。这看起来啰嗦，但它把
+// 「这里可以没有决策」这件事写在了数据里，比让 serde 猜要清楚。
 
 (
     schema_version: 1,
@@ -22,7 +25,7 @@
             id: "elite",
             name: "精英房",
             waves: 2,
-            decision_type: RiskPricing,
+            decision_type: Some(RiskPricing),
             grants: [AdvancedGear, ForgeStones],
             reward: (faith: 800, forge_stones: 350, essence_mult: 2.0),
             why_choose: "打穿战力墙、拿质变件",
@@ -32,7 +35,7 @@
             id: "event",
             name: "事件房",
             waves: 0,
-            decision_type: Narrative,
+            decision_type: Some(Narrative),
             grants: [God, Tag, CursedGear],
             reward: (faith: 0, forge_stones: 150, essence_mult: 1.0),
             why_choose: "构筑分叉",
@@ -42,7 +45,7 @@
             id: "shop",
             name: "商店房",
             waves: 0,
-            decision_type: Economy,
+            decision_type: Some(Economy),
             grants: [BuyWithPrepPoint],
             reward: (faith: 0, forge_stones: 0, essence_mult: 0),
             why_choose: "补短板、凑三合一",
@@ -52,7 +55,7 @@
             id: "altar",
             name: "献祭房",
             waves: 0,
-            decision_type: SacrificePricing,
+            decision_type: Some(SacrificePricing),
             grants: [AltarSacrifice],
             reward: (faith: 0, forge_stones: 0, essence_mult: 2.0),
             why_choose: "全队等级 +50，长线投资",
@@ -62,7 +65,7 @@
             id: "oracle",
             name: "神谕房",
             waves: 0,
-            decision_type: RarePick,
+            decision_type: Some(RarePick),
             grants: [GodChoice3],
             reward: (faith: 0, forge_stones: 0, essence_mult: 0),
             why_choose: "三选一强力神祇（必带本命词条）",
@@ -171,10 +174,10 @@
     // ── 劫数（通关后难度阶梯）───────────────────────────────
     ascension: [
         (level: 0, enemy_mult: 1.00, rule: None,                          essence_mult: 1.0),
-        (level: 1, enemy_mult: 1.35, rule: EliteExtraWave,                essence_mult: 1.5),
-        (level: 2, enemy_mult: 1.70, rule: NoAltarRoom,                   essence_mult: 2.0),
-        (level: 3, enemy_mult: 2.10, rule: PrepPointHalved,               essence_mult: 2.8),
-        (level: 4, enemy_mult: 2.60, rule: FlameMinus1,                   essence_mult: 3.8),
-        (level: 5, enemy_mult: 3.20, rule: AllGodsStartAtLevel1,          essence_mult: 5.0),
+        (level: 1, enemy_mult: 1.35, rule: Some(EliteExtraWave),                essence_mult: 1.5),
+        (level: 2, enemy_mult: 1.70, rule: Some(NoAltarRoom),                   essence_mult: 2.0),
+        (level: 3, enemy_mult: 2.10, rule: Some(PrepPointHalved),               essence_mult: 2.8),
+        (level: 4, enemy_mult: 2.60, rule: Some(FlameMinus1),                   essence_mult: 3.8),
+        (level: 5, enemy_mult: 3.20, rule: Some(AllGodsStartAtLevel1),          essence_mult: 5.0),
     ],
 )

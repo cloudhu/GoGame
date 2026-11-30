@@ -2,25 +2,45 @@
 //!
 //! # 分层
 //! ```text
-//! crates/tog-core   规则真值（零依赖，可秒级单测）
+//! config/*.ron          数据（唯一真理源）
+//!       ↓ tog-config    解析 + 跨文件校验
+//! crates/tog-core       规则真值（零依赖，可秒级单测）
 //!       ↑ 单向依赖
-//! crates/tog-game   ECS 表现层（棋盘、输入、视觉）
+//! crates/tog-game       ECS 表现层（棋盘、输入、视觉）
 //! ```
 //! 依赖方向只有一个方向。规则层不知道 Bevy 存在，因此它既能在游戏里跑，
 //! 也能被 `tools/sim` 这类无界面模拟器复用——模拟与实机不会出现两套逻辑。
 //!
+//! # 启动顺序
+//! 1. `main` 先加载配置（失败即非零码退出，错误链指到具体文件与行）
+//! 2. `PreStartup` 由配置生成阵容与棋盘形状
+//! 3. `Startup` 跑规则层自检、建 3D 场景
+//!
 //! # 模块
 //! - [`board`]：九宫阵、神祇组装体、等级视觉、选择交互
+//! - [`data`]：配置加载与规则参数包
 
 mod board;
+mod data;
 
 use bevy::camera::Hdr;
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{Screenshot, save_to_disk};
 use board::BoardPlugin;
+use data::GameData;
 
-fn main() {
+fn main() -> AppExit {
+    // 配置缺失/写错必须在开窗前就失败：玩家看不到窗口，开发者看得到错误链。
+    let data = match GameData::load() {
+        Ok(data) => data,
+        Err(err) => {
+            eprintln!("✖ 配置加载失败：{err:#}");
+            return AppExit::error();
+        }
+    };
+    println!("✔ 配置就绪：{}", data.summary());
+
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
@@ -31,9 +51,10 @@ fn main() {
             ..default()
         }))
         .insert_resource(ClearColor(Color::srgb(0.04, 0.05, 0.08)))
+        .insert_resource(data)
         .add_plugins((BootstrapPlugin, BoardPlugin, DevCapturePlugin))
         .add_systems(Startup, setup_camera)
-        .run();
+        .run()
 }
 
 /// 开发期截图插件：启动 2 秒后把画面存到 `screenshots/`。
@@ -70,8 +91,8 @@ fn capture_once(time: Res<Time>, mut timer: ResMut<CaptureTimer>, mut commands: 
 
 /// 启动期自检。
 ///
-/// 在玩家看到画面之前先把规则层跑一遍：如果 `tog-core` 与 `tog-game` 的
-/// 契约被改坏，应该在这里就暴露，而不是等进战斗才发现。
+/// 在玩家看到画面之前先把规则层跑一遍：如果 `tog-core` 与配置的契约被改坏，
+/// 应该在这里就暴露，而不是等进战斗才发现。
 struct BootstrapPlugin;
 
 impl Plugin for BootstrapPlugin {
@@ -80,55 +101,53 @@ impl Plugin for BootstrapPlugin {
     }
 }
 
-fn smoke_check() {
+fn smoke_check(data: Res<GameData>) {
     use tog_core::combat::{Battle, BoardPos, Side, Stats, Unit};
 
+    let rules = &data.rules;
     println!("── 万神黄昏 · 规则层自检 ─────────────────────────");
     for level in [1u16, 100, 300, 500, 999] {
         println!(
             "  Lv {level:>3}  {:<6} 倍率 ×{:.2}  词条槽 {}",
-            tog_core::level::Grade::of(level).name(),
-            tog_core::level_mult(level),
-            tog_core::level::Grade::of(level).tag_slots()
+            rules.grades.name(level),
+            rules.level.mult(level),
+            rules.grades.tag_slots(level)
         );
     }
 
+    // 属性 = 基准 × 等级倍率。基准来自 combat.ron，倍率来自 grades.ron。
+    let scaled = |level: u16, atk_bias: f32, hp_bias: f32| Stats {
+        atk: rules.base_stats.atk * rules.level.mult(level) * atk_bias,
+        max_hp: rules.base_stats.max_hp * rules.level.mult(level) * hp_bias,
+        def: rules.base_stats.def * rules.level.mult(level),
+        ..rules.base_stats
+    };
+
     let mut units = Vec::new();
     for i in 0..3u8 {
-        let player = Stats {
-            atk: 120.0 + f32::from(i) * 25.0,
-            max_hp: 1_100.0,
-            ..default()
-        };
         units.push(Unit::new(
             u32::from(i) + 1,
             Side::Player,
             200,
-            player,
+            scaled(200, 1.0 + f32::from(i) * 0.2, 0.9),
             BoardPos::new(0, i),
         ));
-
-        let enemy = Stats {
-            atk: 95.0,
-            max_hp: 900.0 + f32::from(i) * 120.0,
-            ..default()
-        };
         units.push(Unit::new(
             u32::from(i) + 11,
             Side::Enemy,
             180,
-            enemy,
+            scaled(180, 0.9, 0.8 + f32::from(i) * 0.1),
             BoardPos::new(0, i),
         ));
     }
 
-    let mut battle = Battle::new(units);
+    let mut battle = Battle::new(units, rules.battle);
     let result = battle.run_to_end();
     println!(
-        "  确定性战斗: {:?}  用时 {:.1}s  战报 {} 条",
-        result,
-        battle.tick as f32 / 60.0,
-        battle.log.len()
+        "  确定性战斗: {result:?}  用时 {:.1}s  战报 {} 条  玩家血线 {:.0}%",
+        f64::from(battle.tick) / f64::from(rules.battle.tick_hz),
+        battle.log.len(),
+        battle.hp_ratio(Side::Player) * 100.0
     );
     println!("──────────────────────────────────────────────────");
 }

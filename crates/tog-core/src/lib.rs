@@ -9,9 +9,19 @@
 //! - 同一个引擎可以被 `tools/sim` 这类无界面模拟器复用，模拟与实机不会两套逻辑
 //! - 规则层无法"偷偷"依赖渲染顺序或帧率，确定性问题在编译期就被挡住
 //!
+//! # 数值从哪来
+//! 本 crate **不含任何平衡数值**。等级曲线、减免系数、帧率、超时、碾压参数
+//! 都由 `crates/tog-config` 从 `config/*.ron` 读出后构造注入
+//! （[`level::LevelCurve`] / [`level::Grades`] / [`level::XpCurve`] / [`combat::BattleRules`]）。
+//!
+//! 这是 `docs/07 §7` 的红线：「代码里不写死任何数值常数」。
+//! 早先规则层持有 `const` 展开的倍率表与战斗常数，结果改一段斜率要同时改配置和代码，
+//! 两份真理源必然漂移——哪怕它们当时相等，也没有任何机制阻止它们下次不等。
+//!
 //! # 模块
 //! - [`level`]：等级倍率分段、质变节点、XP 曲线
 //! - [`combat`]：确定性战斗（零随机、ATB 行动条、血量维度判定）
+//! - [`rules`]：把上述参数打成一个可注入的 [`Rules`]
 
 #![forbid(unsafe_code)]
 // 模块与公开类型均有文档；字段级 missing_docs 在原型阶段只会淹没真实警告，
@@ -19,6 +29,13 @@
 
 pub mod combat;
 pub mod level;
+pub mod rules;
 
-pub use combat::{Battle, BattleResult, BoardPos, Side, Stats, Unit};
-pub use level::{Grade, MAX_LEVEL, MIN_LEVEL, cumulative_xp, level_mult};
+pub use combat::{
+    Battle, BattleEvent, BattleResult, BattleRules, BoardPos, Crushing, Mitigation, Side, Stats,
+    Unit,
+};
+pub use level::{
+    CurveError, GradeGrant, GradeTier, Grades, LevelCurve, LevelRange, LevelSegment, XpCurve,
+};
+pub use rules::Rules;

@@ -262,6 +262,13 @@ fn load_data(mut commands: Commands, assets: Res<AssetServer>) {
 
 **代码里不写死任何数值常数。** 只有 `MAX_DEPTH = 8` 这类安全阀可以是常量。
 
+> **实现偏差（2026-11-30，以 `docs/13 §10` 为准）**：
+> 实际落地没有走 `AssetServer` 异步加载，而是在 `main` 里同步读、校验、转换后再插进 App。
+> 两个原因：① 配置缺失是启动期致命错误，应该报错退出而不是异步加载失败；
+> ② 数据要先转成 `tog-core` 的规则类型才能用，`AssetServer` 的句柄态不适合做转换。
+> 读取与转换在独立 crate `tog-config` 里，规则层依旧零依赖。
+> 另外新增了 `config/combat.ron`：减免常数、帧率、基准属性原先散在 Rust 常量里。
+
 ---
 
 ## 8. 存档

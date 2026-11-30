@@ -1,0 +1,25 @@
+[package]
+name = "tog-config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "万神黄昏 · 数据层：把 config/*.ron 强类型加载成规则参数"
+
+[dependencies]
+# 版本核实日期 2026-11-30（crates.io API）：serde 1.0.229 / ron 0.12.3 / thiserror 2.0.21
+serde = { version = "1.0.229", features = ["derive"] }
+ron = "0.12.3"
+thiserror = "2.0.21"
+tog-core = { path = "../tog-core" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[dev-dependencies]
+# 契约测试直接调用规则层函数校验锚点
+tog-core = { path = "../tog-core" }

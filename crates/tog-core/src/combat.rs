@@ -4,32 +4,28 @@
 //! 这个文件里**不允许出现任何随机数**。暴击改写为计数制：每 N 次攻击必暴击第 N 次。
 //! 理由不是洁癖——有随机数，玩家就无法从失败中学习，会把失败归因于运气然后重复同样错误。
 //!
+//! # 数值从哪来
+//! 本文件**不含任何数值常数**（`docs/07 §7` 红线）。减免系数、帧率、超时、碾压参数
+//! 全部来自 [`BattleRules`]，由 `crates/tog-config` 从 `config/combat.ron` 与
+//! `config/grades.ron` 构造后注入。规则层只负责"怎么算"，不负责"算多少"。
+//!
 //! # 为什么要有血量维度（docs/12 §6 的结论）
 //! 上一版模拟器用 `PV >= need` 的布尔判定，导致胜率对战力是**阶跃函数**：
 //! 战力 +2% 能让胜率从 18.6% 跳到 47.5%。这种模型下配平无法插值。
 //! 本引擎改为真实推进血量，胜负由"谁先被打空"决定，并保留超时按剩余血量比例判定。
 
-use crate::level::{Grade, level_mult};
-
-/// 战斗超时（秒）。超时后按剩余血量比例判胜负（docs/02 §2）。
-pub const BATTLE_TIMEOUT_SECS: f32 = 45.0;
-
-/// 逻辑帧率。所有战斗结算固定在此频率，与渲染帧率解耦。
-pub const TICK_HZ: f32 = 60.0;
-
-/// 减免公式的软上限常数。`DEF/(DEF+300)`，DEF=300 时减免 50%。
-pub const MITIGATION_K: f32 = 300.0;
-/// 减免率硬上限。没有这条，堆防会变成无敌。
-pub const MITIGATION_CAP: f32 = 0.75;
-
 /// 阵营。目前只需区分敌我。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Side {
+    /// 玩家方。
     Player,
+    /// 敌方。
     Enemy,
 }
 
 impl Side {
+    /// 另一方。
+    #[must_use]
     pub fn opposite(self) -> Side {
         match self {
             Side::Player => Side::Enemy,
@@ -41,47 +37,130 @@ impl Side {
 /// 九宫阵位。`row` 0 为前排（承伤最重），`col` 0 为最左。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BoardPos {
+    /// 行，0 为最前排。
     pub row: u8,
+    /// 列，0 为最左。
     pub col: u8,
 }
 
 impl BoardPos {
+    /// 构造阵位。
     pub const fn new(row: u8, col: u8) -> Self {
         Self { row, col }
     }
 }
 
-/// 战斗属性。基准值对应 1 级裸装（docs/02 §3）。
+/// 战斗属性。绝对值（已含等级与装备加成），不是基准值。
+///
+/// 基准值（1 级裸装）在 `config/combat.ron` 的 `base_stats` 里，由数据层读出。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Stats {
+    /// 物理攻击基数。
     pub atk: f32,
+    /// 法术强度基数。
     pub mag: f32,
+    /// 生命上限。
     pub max_hp: f32,
+    /// 物防。
     pub def: f32,
+    /// 抗性。
     pub res: f32,
-    /// 行动条填充速率。0.80 = 每 2.08 秒出手一次。
+    /// 行动条填充速率（0.80 = 每 2.08 秒出手一次）。
     pub atk_speed: f32,
-    /// 暴击率的百分比值（25.0 表示 25%），用于换算计数周期。
+    /// 暴击率的百分比值（25.0 表示 25%），只用于换算计数周期。
     pub crit_rate: f32,
-    /// 暴击伤害倍率。默认 1.5。
+    /// 暴击伤害倍率。
     pub crit_dmg: f32,
     /// 穿透比例 0..1。
     pub pen: f32,
 }
 
-impl Default for Stats {
-    fn default() -> Self {
-        Self {
-            atk: 100.0,
-            mag: 100.0,
-            max_hp: 1000.0,
-            def: 50.0,
-            res: 50.0,
-            atk_speed: 0.80,
-            crit_rate: 0.0,
-            crit_dmg: 1.5,
-            pen: 0.0,
+/// 减免公式参数：`MIT = EDEF/(EDEF+k)`，上限 `cap`。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Mitigation {
+    /// 软上限常数。EDEF 等于它时减免 50%。
+    pub k: f32,
+    /// 减免率硬上限。没有它，堆防会变成无敌。
+    pub cap: f32,
+}
+
+/// 神威碾压参数。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Crushing {
+    /// 解锁碾压的最低等级（来自 grades.ron 的 Crushing 节点）。
+    pub min_level: u16,
+    /// 目标等级低于自身该比例时触发（0.5 = 一半）。
+    pub level_ratio: f32,
+    /// 触发后的伤害倍率。
+    pub damage_mult: f32,
+}
+
+/// 一场战斗的全部数值参数。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BattleRules {
+    /// 逻辑帧率。
+    pub tick_hz: f32,
+    /// 超时秒数，超时按剩余血量比例判胜负。
+    pub timeout_secs: f32,
+    /// 减免公式参数。
+    pub mitigation: Mitigation,
+    /// 碾压参数。
+    pub crushing: Crushing,
+}
+
+/// 参数校验错误。配置写错要在加载期炸，不能等到战斗中算出 NaN。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RulesError {
+    /// `tick_hz` 必须为正且有限。
+    InvalidTickRate,
+    /// `timeout_secs` 必须为正且有限。
+    InvalidTimeout,
+    /// `k` 必须为正，`cap` 必须在 (0, 1) 内。
+    InvalidMitigation,
+    /// 碾压倍率必须 > 1，比例必须在 (0, 1) 内。
+    InvalidCrushing,
+}
+
+impl core::fmt::Display for RulesError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::InvalidTickRate => write!(f, "tick_hz 必须为正有限值"),
+            Self::InvalidTimeout => write!(f, "timeout_secs 必须为正有限值"),
+            Self::InvalidMitigation => write!(f, "减免参数非法：要求 k > 0 且 0 < cap < 1"),
+            Self::InvalidCrushing => write!(
+                f,
+                "碾压参数非法：要求 damage_mult > 1 且 0 < level_ratio < 1"
+            ),
         }
+    }
+}
+
+impl std::error::Error for RulesError {}
+
+impl BattleRules {
+    /// 校验参数合法性。
+    ///
+    /// # Errors
+    /// 任一参数越界时返回 [`RulesError`]。
+    pub fn validate(&self) -> Result<(), RulesError> {
+        if !self.tick_hz.is_finite() || self.tick_hz <= 0.0 {
+            return Err(RulesError::InvalidTickRate);
+        }
+        if !self.timeout_secs.is_finite() || self.timeout_secs <= 0.0 {
+            return Err(RulesError::InvalidTimeout);
+        }
+        let m = self.mitigation;
+        if !m.k.is_finite() || m.k <= 0.0 || !(m.cap > 0.0 && m.cap < 1.0) {
+            return Err(RulesError::InvalidMitigation);
+        }
+        let c = self.crushing;
+        if !c.damage_mult.is_finite()
+            || c.damage_mult <= 1.0
+            || !(c.level_ratio > 0.0 && c.level_ratio < 1.0)
+        {
+            return Err(RulesError::InvalidCrushing);
+        }
+        Ok(())
     }
 }
 
@@ -96,6 +175,7 @@ pub struct CritCounter {
 
 impl CritCounter {
     /// 由暴击率百分比换算周期。`25%` → 每 4 次第 4 次暴击。
+    #[must_use]
     pub fn from_rate(rate_pct: f32) -> Self {
         if rate_pct <= 0.0 {
             return Self { need: 0, count: 0 };
@@ -127,19 +207,29 @@ impl CritCounter {
 /// 战斗单位。
 #[derive(Debug, Clone)]
 pub struct Unit {
+    /// 全局唯一 id，战报与 UI 都靠它反查。
     pub id: u32,
+    /// 敌我。
     pub side: Side,
+    /// 等级，只影响碾压判定与显示；属性已是绝对值。
     pub level: u16,
+    /// 属性。
     pub stats: Stats,
+    /// 阵位。
     pub pos: BoardPos,
+    /// 当前血量。
     pub hp: f32,
+    /// 行动条 0..100。
     pub atb: f32,
+    /// 暴击计数。
     pub crit: CritCounter,
+    /// 是否存活。
     pub alive: bool,
 }
 
 impl Unit {
     /// 按等级与属性构造单位。`hp` 初始化为满。
+    #[must_use]
     pub fn new(id: u32, side: Side, level: u16, stats: Stats, pos: BoardPos) -> Self {
         let hp = stats.max_hp;
         Self {
@@ -155,26 +245,25 @@ impl Unit {
         }
     }
 
-    /// 该单位的等级战力倍率。
-    pub fn power_mult(&self) -> f32 {
-        level_mult(self.level)
-    }
-
-    /// 是否可被「神威碾压」：自身已达 999 级，且目标等级低于自身 50%。
-    pub fn crushes(&self, target: &Unit) -> bool {
-        Grade::of(self.level).has_crushing() && (target.level as f32) < (self.level as f32) * 0.5
+    /// 是否触发「神威碾压」：自身已达解锁等级，且目标等级低于自身规定比例。
+    #[must_use]
+    pub fn crushes(&self, target: &Unit, crushing: &Crushing) -> bool {
+        self.level >= crushing.min_level
+            && f32::from(target.level) < f32::from(self.level) * crushing.level_ratio
     }
 }
 
-/// 有效减免率。先算穿透，再套 `DEF/(DEF+K)`，最后封顶。
-pub fn mitigation(def: f32, pen: f32) -> f32 {
+/// 有效减免率。先算穿透，再套 `DEF/(DEF+k)`，最后封顶。
+#[must_use]
+pub fn mitigation(def: f32, pen: f32, rules: &BattleRules) -> f32 {
     let effective_def = (def * (1.0 - pen.clamp(0.0, 1.0))).max(0.0);
-    (effective_def / (effective_def + MITIGATION_K)).min(MITIGATION_CAP)
+    (effective_def / (effective_def + rules.mitigation.k)).min(rules.mitigation.cap)
 }
 
 /// 单次伤害（docs/02 §4.1）。纯函数，无状态。
 ///
 /// `supp` 是神威碾压等外部增伤系数，平时传 1.0。
+#[must_use]
 pub fn damage(
     atk: f32,
     target_def: f32,
@@ -182,31 +271,48 @@ pub fn damage(
     crit_mult: f32,
     skill_mult: f32,
     supp: f32,
+    rules: &BattleRules,
 ) -> f32 {
-    let mit = mitigation(target_def, pen);
+    let mit = mitigation(target_def, pen, rules);
     (atk * (1.0 - mit) * crit_mult * skill_mult * supp).max(0.0)
 }
 
 /// 一条战报记录。战报的存在意义是「让失败可归因」（docs/08 P2 验收线）。
 #[derive(Debug, Clone, PartialEq)]
 pub enum BattleEvent {
+    /// 一次攻击。
     Attack {
+        /// 逻辑帧号。
         tick: u32,
+        /// 攻击者 id。
         attacker: u32,
+        /// 目标 id。
         target: u32,
+        /// 伤害值。
         damage: f32,
+        /// 是否暴击。
         crit: bool,
+        /// 是否触发碾压。
         crushed: bool,
+        /// 目标剩余血量。
         target_hp_left: f32,
     },
+    /// 一次死亡。
     Death {
+        /// 逻辑帧号。
         tick: u32,
+        /// 死亡单位 id。
         unit: u32,
+        /// 所属阵营。
         side: Side,
     },
+    /// 超时结算。
     Timeout {
+        /// 胜方，`None` 为平局。
         winner: Option<Side>,
+        /// 玩家剩余血量比例。
         player_hp_ratio: f32,
+        /// 敌方剩余血量比例。
         enemy_hp_ratio: f32,
     },
 }
@@ -222,25 +328,47 @@ pub enum BattleResult {
 
 /// 确定性战斗状态机。
 pub struct Battle {
+    /// 全部单位，已按阵位排序。
     pub units: Vec<Unit>,
+    /// 已推进的逻辑帧数。
     pub tick: u32,
+    /// 战报。
     pub log: Vec<BattleEvent>,
+    /// 结果，`None` 表示未结束。
     pub result: Option<BattleResult>,
+    rules: BattleRules,
 }
 
 impl Battle {
-    pub fn new(mut units: Vec<Unit>) -> Self {
-        // 初始排序：行 → 列 → id。保证 ATB 同值时出手顺序完全确定。
+    /// 构造战斗。单位会按 (行, 列, 阵营, id) 排序，保证 ATB 同值时出手顺序确定。
+    ///
+    /// # Panics
+    /// 调试构建下若 `rules` 非法会 panic；正式构建由数据层在加载期校验。
+    #[must_use]
+    pub fn new(mut units: Vec<Unit>, rules: BattleRules) -> Self {
+        debug_assert!(
+            rules.validate().is_ok(),
+            "BattleRules 非法：{:?}",
+            rules.validate()
+        );
         units.sort_by_key(|u| (u.pos.row, u.pos.col, u.side == Side::Enemy, u.id));
         Self {
             units,
             tick: 0,
             log: Vec::new(),
             result: None,
+            rules,
         }
     }
 
+    /// 本场战斗使用的参数。
+    #[must_use]
+    pub fn rules(&self) -> &BattleRules {
+        &self.rules
+    }
+
     /// 某方存活单位的当前血量总和。
+    #[must_use]
     pub fn hp_sum(&self, side: Side) -> f32 {
         self.units
             .iter()
@@ -250,6 +378,7 @@ impl Battle {
     }
 
     /// 某方初始血量总和。
+    #[must_use]
     pub fn max_hp_sum(&self, side: Side) -> f32 {
         self.units
             .iter()
@@ -258,7 +387,9 @@ impl Battle {
             .sum()
     }
 
-    fn alive_count(&self, side: Side) -> usize {
+    /// 某方存活单位数。
+    #[must_use]
+    pub fn alive_count(&self, side: Side) -> usize {
         self.units
             .iter()
             .filter(|u| u.side == side && u.alive)
@@ -266,6 +397,7 @@ impl Battle {
     }
 
     /// 按 id 查单位。战报里记的是 id，UI 与测试都通过它反查。
+    #[must_use]
     pub fn index_of(&self, id: u32) -> Option<usize> {
         self.units.iter().position(|u| u.id == id)
     }
@@ -273,7 +405,8 @@ impl Battle {
     /// 目标选择（docs/02 §6）。完全确定，无随机。
     ///
     /// 规则：优先同列最前排；同列无人则取列距最近的列，再取该列最前排。
-    fn pick_target(&self, attacker: &Unit) -> Option<usize> {
+    #[must_use]
+    pub fn pick_target(&self, attacker: &Unit) -> Option<usize> {
         let enemy = attacker.side.opposite();
 
         let candidate = |idx: usize, col: u8| {
@@ -321,9 +454,10 @@ impl Battle {
         self.tick += 1;
 
         // ① ATB 填充
+        let tick_hz = self.rules.tick_hz;
         for u in self.units.iter_mut() {
             if u.alive {
-                u.atb += u.stats.atk_speed * TICK_HZ * dt;
+                u.atb += u.stats.atk_speed * tick_hz * dt;
             }
         }
 
@@ -360,9 +494,13 @@ impl Battle {
             let (dmg, crushed) = {
                 let attacker = &self.units[idx];
                 let target = &self.units[target_idx];
-                let crushed = attacker.crushes(target);
+                let crushed = attacker.crushes(target, &self.rules.crushing);
                 let crit_mult = if crit { attacker.stats.crit_dmg } else { 1.0 };
-                let supp = if crushed { 3.0 } else { 1.0 };
+                let supp = if crushed {
+                    self.rules.crushing.damage_mult
+                } else {
+                    1.0
+                };
                 let dmg = damage(
                     attacker.stats.atk,
                     target.stats.def,
@@ -370,6 +508,7 @@ impl Battle {
                     crit_mult,
                     1.0,
                     supp,
+                    &self.rules,
                 );
                 (dmg, crushed)
             };
@@ -416,8 +555,8 @@ impl Battle {
         }
 
         // ⑤ 超时按血量比例判（这是"加维度"的核心）
-        let elapsed = self.tick as f32 / TICK_HZ;
-        if elapsed >= BATTLE_TIMEOUT_SECS {
+        let elapsed = f64::from(self.tick) / f64::from(self.rules.tick_hz);
+        if elapsed >= f64::from(self.rules.timeout_secs) {
             let p = self.hp_sum(Side::Player) / self.max_hp_sum(Side::Player).max(1.0);
             let e = self.hp_sum(Side::Enemy) / self.max_hp_sum(Side::Enemy).max(1.0);
             // 只有真正数值相等才算平局。早先用 |p-e| < 0.02 判平局，
@@ -445,9 +584,9 @@ impl Battle {
 
     /// 跑到分出胜负（或超时）。返回结果。
     pub fn run_to_end(&mut self) -> BattleResult {
-        let dt = 1.0 / TICK_HZ;
+        let dt = 1.0 / self.rules.tick_hz;
         // 上限 = 超时帧数 + 余量，防止逻辑错误导致死循环
-        let max_ticks = (BATTLE_TIMEOUT_SECS * TICK_HZ) as u32 + 10;
+        let max_ticks = (self.rules.timeout_secs * self.rules.tick_hz) as u32 + 10;
         while self.result.is_none() && self.tick < max_ticks {
             self.step(dt);
         }
@@ -455,6 +594,7 @@ impl Battle {
     }
 
     /// 玩家是否获胜。
+    #[must_use]
     pub fn player_won(&self) -> bool {
         matches!(
             self.result,
@@ -462,30 +602,71 @@ impl Battle {
                 | Some(BattleResult::Timeout(Some(Side::Player)))
         )
     }
+
+    /// 玩家剩余血量比例，用于"惨胜/碾压"的分档统计。
+    #[must_use]
+    pub fn hp_ratio(&self, side: Side) -> f32 {
+        self.hp_sum(side) / self.max_hp_sum(side).max(1.0)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// 测试夹具：与 `config/combat.ron` 当前数值一致。
+    /// 运行时的唯一真理源是配置文件；这里只让单测不依赖磁盘。
+    fn rules() -> BattleRules {
+        BattleRules {
+            tick_hz: 60.0,
+            timeout_secs: 45.0,
+            mitigation: Mitigation {
+                k: 300.0,
+                cap: 0.75,
+            },
+            crushing: Crushing {
+                min_level: 999,
+                level_ratio: 0.5,
+                damage_mult: 3.0,
+            },
+        }
+    }
+
+    /// 测试夹具：1 级裸装基准属性。
+    fn base() -> Stats {
+        Stats {
+            atk: 100.0,
+            mag: 100.0,
+            max_hp: 1000.0,
+            def: 50.0,
+            res: 50.0,
+            atk_speed: 0.80,
+            crit_rate: 0.0,
+            crit_dmg: 1.5,
+            pen: 0.0,
+        }
+    }
+
     fn unit(id: u32, side: Side, level: u16, pos: BoardPos) -> Unit {
-        Unit::new(id, side, level, Stats::default(), pos)
+        Unit::new(id, side, level, base(), pos)
     }
 
     #[test]
     fn 减免公式锚点() {
+        let r = rules();
         // 文档 §4.1 给的三个锚点
-        assert!((mitigation(50.0, 0.0) - 0.142857).abs() < 1e-4);
-        assert!((mitigation(300.0, 0.0) - 0.5).abs() < 1e-6);
-        assert!((mitigation(900.0, 0.0) - 0.75).abs() < 1e-6);
+        assert!((mitigation(50.0, 0.0, &r) - 0.142857).abs() < 1e-4);
+        assert!((mitigation(300.0, 0.0, &r) - 0.5).abs() < 1e-6);
+        assert!((mitigation(900.0, 0.0, &r) - 0.75).abs() < 1e-6);
         // 超过 900 必须封顶，否则堆防无敌
-        assert!((mitigation(9000.0, 0.0) - 0.75).abs() < 1e-6);
+        assert!((mitigation(9000.0, 0.0, &r) - 0.75).abs() < 1e-6);
     }
 
     #[test]
     fn 穿透降低有效防御() {
-        let plain = mitigation(300.0, 0.0);
-        let pierced = mitigation(300.0, 0.5);
+        let r = rules();
+        let plain = mitigation(300.0, 0.0, &r);
+        let pierced = mitigation(300.0, 0.5, &r);
         assert!(pierced < plain);
         assert!((pierced - 0.333333).abs() < 1e-4);
     }
@@ -524,13 +705,13 @@ mod tests {
     fn atb出手间隔符合文档() {
         // AS=0.80 → 2.08 秒出手；用帧数验证
         let mut u = unit(1, Side::Player, 1, BoardPos::new(0, 0));
-        let dt = 1.0 / TICK_HZ;
+        let dt = 1.0 / rules().tick_hz;
         let mut ticks = 0;
         while u.atb < 100.0 && ticks < 1000 {
-            u.atb += u.stats.atk_speed * TICK_HZ * dt;
+            u.atb += u.stats.atk_speed * rules().tick_hz * dt;
             ticks += 1;
         }
-        let secs = ticks as f32 / TICK_HZ;
+        let secs = f32::from(ticks as u16) / rules().tick_hz;
         assert!((secs - 2.08).abs() < 0.05, "实际 {secs:.3}s，应约 2.08s");
     }
 
@@ -539,7 +720,7 @@ mod tests {
         let attacker = unit(1, Side::Player, 100, BoardPos::new(1, 1));
         let back = unit(2, Side::Enemy, 100, BoardPos::new(2, 1));
         let front = unit(3, Side::Enemy, 100, BoardPos::new(0, 1));
-        let b = Battle::new(vec![attacker, back, front]);
+        let b = Battle::new(vec![attacker, back, front], rules());
         // Battle::new 会按阵位重排，必须按 id 反查而不是假设索引
         let ai = b.index_of(1).expect("attacker 存在");
         let ti = b.pick_target(&b.units[ai]).expect("应有目标");
@@ -551,7 +732,7 @@ mod tests {
         let attacker = unit(1, Side::Player, 100, BoardPos::new(1, 0));
         let far = unit(2, Side::Enemy, 100, BoardPos::new(0, 2));
         let near = unit(3, Side::Enemy, 100, BoardPos::new(0, 1));
-        let b = Battle::new(vec![attacker, far, near]);
+        let b = Battle::new(vec![attacker, far, near], rules());
         let ai = b.index_of(1).expect("attacker 存在");
         let ti = b.pick_target(&b.units[ai]).expect("应有目标");
         assert_eq!(b.units[ti].id, 3, "应打列距更近的 col 1");
@@ -560,11 +741,14 @@ mod tests {
     #[test]
     fn 阵位排序保证出手确定性() {
         // new() 的排序键：(row, col, side==Enemy, id)
-        let b = Battle::new(vec![
-            unit(9, Side::Enemy, 1, BoardPos::new(0, 0)),
-            unit(5, Side::Player, 1, BoardPos::new(0, 0)),
-            unit(1, Side::Player, 1, BoardPos::new(0, 1)),
-        ]);
+        let b = Battle::new(
+            vec![
+                unit(9, Side::Enemy, 1, BoardPos::new(0, 0)),
+                unit(5, Side::Player, 1, BoardPos::new(0, 0)),
+                unit(1, Side::Player, 1, BoardPos::new(0, 1)),
+            ],
+            rules(),
+        );
         let order: Vec<u32> = b.units.iter().map(|u| u.id).collect();
         // 同为 (row0,col0) 时玩家先于敌人；col1 排在 col0 之后
         assert_eq!(order, vec![5, 9, 1]);
@@ -578,7 +762,7 @@ mod tests {
                 units.push(unit(i + 1, Side::Player, 200, BoardPos::new(0, i as u8)));
                 units.push(unit(i + 10, Side::Enemy, 200, BoardPos::new(0, i as u8)));
             }
-            Battle::new(units)
+            Battle::new(units, rules())
         };
         let mut a = build();
         let mut b = build();
@@ -591,37 +775,55 @@ mod tests {
 
     #[test]
     fn 战力悬殊时强者获胜() {
-        let mut units = Vec::new();
-        units.push(unit(1, Side::Player, 999, BoardPos::new(0, 0)));
-        units.push(unit(2, Side::Enemy, 1, BoardPos::new(0, 0)));
-        let mut b = Battle::new(units);
+        let strong = Stats {
+            atk: 100.0 * 27.0,
+            max_hp: 1000.0 * 27.0,
+            ..base()
+        };
+        let mut b = Battle::new(
+            vec![
+                Unit::new(1, Side::Player, 999, strong, BoardPos::new(0, 0)),
+                unit(2, Side::Enemy, 1, BoardPos::new(0, 0)),
+            ],
+            rules(),
+        );
         b.run_to_end();
         assert!(b.player_won());
     }
 
     #[test]
     fn 神威碾压只对等级低于自身一半的目标生效() {
+        let r = rules();
         let boss = unit(1, Side::Player, 999, BoardPos::new(0, 0));
         let weak = unit(2, Side::Enemy, 400, BoardPos::new(0, 0));
         let strong = unit(3, Side::Enemy, 600, BoardPos::new(0, 0));
-        assert!(boss.crushes(&weak), "400 < 999×0.5，应触发碾压");
-        assert!(!boss.crushes(&strong), "600 > 999×0.5，不应触发");
+        assert!(
+            boss.crushes(&weak, &r.crushing),
+            "400 < 999×0.5，应触发碾压"
+        );
+        assert!(
+            !boss.crushes(&strong, &r.crushing),
+            "600 > 999×0.5，不应触发"
+        );
     }
 
     #[test]
-    fn 未到999级不触发碾压() {
+    fn 未到解锁等级不触发碾压() {
+        let r = rules();
         let lv500 = unit(1, Side::Player, 500, BoardPos::new(0, 0));
         let weak = unit(2, Side::Enemy, 1, BoardPos::new(0, 0));
-        assert!(!lv500.crushes(&weak), "碾压是 999 级专属机制");
+        assert!(!lv500.crushes(&weak, &r.crushing), "碾压是 999 级专属机制");
     }
 
     #[test]
     fn 超时按血量比例判定而不是直接判负() {
         // 双方都极硬，45 秒打不死，看血量比例
-        let mut hard = Stats::default();
-        hard.max_hp = 1_000_000.0;
-        hard.atk = 1.0;
-        hard.def = 800.0;
+        let hard = Stats {
+            atk: 1.0,
+            max_hp: 1_000_000.0,
+            def: 800.0,
+            ..base()
+        };
 
         let mut units = Vec::new();
         units.push(Unit::new(1, Side::Player, 100, hard, BoardPos::new(0, 0)));
@@ -635,7 +837,7 @@ mod tests {
             BoardPos::new(0, 0),
         ));
 
-        let mut b = Battle::new(units);
+        let mut b = Battle::new(units, rules());
         let r = b.run_to_end();
         assert!(
             matches!(r, BattleResult::Timeout(_)),
@@ -646,12 +848,24 @@ mod tests {
 
     #[test]
     fn 全灭判定优先于超时() {
-        let mut units = Vec::new();
-        units.push(unit(1, Side::Player, 300, BoardPos::new(0, 0)));
-        units.push(unit(2, Side::Enemy, 1, BoardPos::new(0, 0)));
-        let mut b = Battle::new(units);
+        let units = vec![
+            unit(1, Side::Player, 300, BoardPos::new(0, 0)),
+            unit(2, Side::Enemy, 1, BoardPos::new(0, 0)),
+        ];
+        let mut b = Battle::new(units, rules());
         let r = b.run_to_end();
         assert_eq!(r, BattleResult::Annihilation(Side::Player));
-        assert!(b.tick < (BATTLE_TIMEOUT_SECS * TICK_HZ) as u32);
+        assert!(b.tick < (rules().timeout_secs * rules().tick_hz) as u32);
+    }
+
+    #[test]
+    fn 非法参数被拒() {
+        let mut r = rules();
+        r.tick_hz = 0.0;
+        assert_eq!(r.validate(), Err(RulesError::InvalidTickRate));
+        let mut r = rules();
+        r.mitigation.cap = 1.5;
+        assert_eq!(r.validate(), Err(RulesError::InvalidMitigation));
+        assert_eq!(rules().validate(), Ok(()));
     }
 }

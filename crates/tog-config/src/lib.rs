@@ -1,0 +1,411 @@
+//! 万神黄昏 · 数据层。
+//!
+//! 职责只有两件：把 `config/*.ron` 读成强类型，把强类型转成 `tog-core` 的规则参数。
+//! 它不解释玩法，也不做平衡——那些在 `docs/` 与配置文件的注释里。
+//!
+//! # 为什么单独一个 crate
+//! 规则层（`tog-core`）刻意零依赖，连 `serde` 都不引入：一旦它认识 RON，
+//! 单测就得带一个文件系统，模拟器和游戏也会各自找路径。
+//! 把"读文件"这件事收进独立 crate 之后：
+//! - `tog-core` 依旧可以用纯夹具秒级单测
+//! - 游戏层与 `tools/sim` 拿到的是同一个 [`Config`]，不存在两套数值
+//! - 只有这里依赖 `serde` / `ron` / `thiserror`，依赖面最小
+//!
+//! # 加载哪些文件
+//! 7 个：`grades` / `combat` / `enemies` / `rooms` / `economy` / `equipment` / `factions`。
+//! `tags.ron` 是 v1 归档（`factions.ron` 头部已声明以 v2 为准），`meta.ron` 属于局外系统，
+//! 两者暂时不加载——不装的配置不会有人误以为它生效了。
+
+#![forbid(unsafe_code)]
+
+pub mod combat;
+pub mod economy;
+pub mod enemies;
+pub mod equipment;
+pub mod factions;
+pub mod grades;
+pub mod rooms;
+
+use serde::de::DeserializeOwned;
+use std::path::{Path, PathBuf};
+use tog_core::combat::{BattleRules, Crushing};
+use tog_core::level::{LevelCurve, LevelRange, LevelSegment, XpCurve};
+use tog_core::rules::RulesError;
+use tog_core::{CurveError, Rules};
+
+/// 全部配置。
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// 等级曲线与质变节点。
+    pub grades: grades::GradesFile,
+    /// 战斗公式常数与基准属性。
+    pub combat: combat::CombatFile,
+    /// 敌人曲线。
+    pub enemies: enemies::EnemiesFile,
+    /// 房间与推进图。
+    pub rooms: rooms::RoomsFile,
+    /// 经济。
+    pub economy: economy::EconomyFile,
+    /// 装备。
+    pub equipment: equipment::EquipmentFile,
+    /// 阵营、词条、流派、掉落。
+    pub factions: factions::FactionsFile,
+}
+
+/// 配置错误。
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    /// 读文件失败。
+    #[error("读取 {path} 失败：{source}")]
+    Io {
+        /// 文件路径。
+        path: PathBuf,
+        /// 底层 IO 错误。
+        #[source]
+        source: std::io::Error,
+    },
+    /// RON 解析失败。
+    #[error("解析 {path} 失败：{source}")]
+    Parse {
+        /// 文件路径。
+        path: PathBuf,
+        /// RON 错误（含行列号，报错能直接定位到配置行）。
+        /// 装箱是因为 `SpannedError` 体积较大，不装箱会让整个 `Result` 变胖。
+        #[source]
+        source: Box<ron::error::SpannedError>,
+    },
+    /// 等级曲线非法。
+    #[error("等级曲线非法：{0}")]
+    Curve(#[from] CurveError),
+    /// 规则参数非法。
+    #[error("规则参数非法：{0}")]
+    Rules(#[from] RulesError),
+    /// 跨文件一致性校验失败。
+    #[error("配置校验失败：{0}")]
+    Validation(String),
+}
+
+impl Config {
+    /// 从目录加载全部 7 个文件。
+    ///
+    /// # Errors
+    /// 任一文件缺失、语法错误时返回 [`ConfigError`]。
+    pub fn load_dir(dir: &Path) -> Result<Self, ConfigError> {
+        Ok(Self {
+            grades: read_ron(dir, "grades.ron")?,
+            combat: read_ron(dir, "combat.ron")?,
+            enemies: read_ron(dir, "enemies.ron")?,
+            rooms: read_ron(dir, "rooms.ron")?,
+            economy: read_ron(dir, "economy.ron")?,
+            equipment: read_ron(dir, "equipment.ron")?,
+            factions: read_ron(dir, "factions.ron")?,
+        })
+    }
+
+    /// 默认配置目录。
+    ///
+    /// 顺序：`TOG_CONFIG_DIR` → 编译期 crate 路径旁的 `config/` → 工作目录下的 `config/`。
+    /// 前两者服务开发与测试，最后一个服务"把 exe 和 config 放一起"的分发形态。
+    #[must_use]
+    pub fn default_dir() -> PathBuf {
+        if let Some(dir) = std::env::var_os("TOG_CONFIG_DIR") {
+            return PathBuf::from(dir);
+        }
+        let beside_crate = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config");
+        if beside_crate.is_dir() {
+            return beside_crate;
+        }
+        PathBuf::from("config")
+    }
+
+    /// 转成规则层参数包。
+    ///
+    /// # Errors
+    /// 曲线非法、战斗参数越界、或缺少碾压节点时返回 [`ConfigError`]。
+    pub fn rules(&self) -> Result<Rules, ConfigError> {
+        let range = LevelRange::new(self.grades.level.min, self.grades.level.max);
+        let segments: Vec<LevelSegment> = self
+            .grades
+            .slope_segments
+            .iter()
+            .map(|s| LevelSegment {
+                from: s.from,
+                to: s.to,
+                per_level: s.per_level,
+            })
+            .collect();
+        let level = LevelCurve::new(range, &segments)?;
+        let grade_table = grades::to_grades(&self.grades);
+        let xp = XpCurve {
+            base: self.grades.level.xp_base,
+            per_level: self.grades.level.xp_per_level,
+        };
+
+        // 碾压的解锁等级必须来自质变节点表，而不是另抄一个数字：
+        // 抄一遍就等于允许两处不一致，而它们迟早会不一致。
+        let crushing_min = grade_table.crushing_tier_level().ok_or_else(|| {
+            ConfigError::Validation("grades.ron 没有任何节点授予 Crushing".to_string())
+        })?;
+
+        let battle = BattleRules {
+            tick_hz: self.combat.tick_hz,
+            timeout_secs: self.enemies.timeout.seconds,
+            mitigation: self.combat.mitigation.to_mitigation(),
+            crushing: Crushing {
+                min_level: crushing_min,
+                level_ratio: self.grades.crushing.level_threshold,
+                damage_mult: self.grades.crushing.damage_mult,
+            },
+        };
+
+        let rules = Rules {
+            level,
+            grades: grade_table,
+            xp,
+            battle,
+            base_stats: self.combat.base_stats.to_stats(),
+        };
+        rules.validate()?;
+        Ok(rules)
+    }
+
+    /// 跨文件一致性校验。
+    ///
+    /// 这些断言原先散落在 `tools/verify_config.py` 里，靠人记得去跑。
+    /// 放进 `cargo test` 之后，它们随每次提交执行。
+    ///
+    /// # Errors
+    /// 任一算式对不上时返回 [`ConfigError::Validation`]。
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        self.check_enemy_curve()?;
+        self.check_equipment()?;
+        self.check_factions()?;
+        self.check_economy()?;
+        Ok(())
+    }
+
+    fn check_enemy_curve(&self) -> Result<(), ConfigError> {
+        let curve = &self.enemies.curve;
+        if self.enemies.rooms.len() != 15 {
+            return Err(ConfigError::Validation(format!(
+                "enemies.rooms 应为 15 个房间，实际 {}",
+                self.enemies.rooms.len()
+            )));
+        }
+        for room in &self.enemies.rooms {
+            // pv = base × coeff；need = pv × headroom。允许取整误差。
+            let expect_pv = (f64::from(room.base) * room.coeff).round();
+            if (f64::from(room.pv) - expect_pv).abs() > 1.0 {
+                return Err(ConfigError::Validation(format!(
+                    "第 {} 房 pv={} 与 base×coeff={expect_pv} 不符",
+                    room.room, room.pv
+                )));
+            }
+            if room.pv > 0 {
+                let expect_need = (f64::from(room.pv) * curve.player_headroom).round();
+                if (f64::from(room.need) - expect_need).abs() > 1.0 {
+                    return Err(ConfigError::Validation(format!(
+                        "第 {} 房 need={} 与 pv×headroom={expect_need} 不符",
+                        room.room, room.need
+                    )));
+                }
+            }
+        }
+
+        // 幕内 base 必须按 growth 递增（非战斗位不参与）
+        for act in 1..=self.acts_count() {
+            let mut prev: Option<(u8, f64)> = None;
+            for room in self
+                .enemies
+                .rooms
+                .iter()
+                .filter(|r| r.act == act && r.kind != "none")
+            {
+                if let Some((prev_slot, prev_base)) = prev
+                    && room.slot == prev_slot + 1
+                {
+                    let expect = prev_base * curve.growth;
+                    if (f64::from(room.base) - expect).abs() > 1.5 {
+                        return Err(ConfigError::Validation(format!(
+                            "第 {} 房 base={} 与上一房×growth={expect:.1} 不符",
+                            room.room, room.base
+                        )));
+                    }
+                }
+                prev = Some((room.slot, f64::from(room.base)));
+            }
+        }
+        Ok(())
+    }
+
+    fn acts_count(&self) -> u8 {
+        u8::try_from(self.rooms.acts.len()).unwrap_or(0)
+    }
+
+    fn check_equipment(&self) -> Result<(), ConfigError> {
+        let mut cumulative = 0u32;
+        for tier in &self.equipment.tiers {
+            if tier.tier == 1 {
+                if tier.cost != 0 || tier.cumulative != 0 {
+                    return Err(ConfigError::Validation("T1 的消耗必须为 0".to_string()));
+                }
+                continue;
+            }
+            cumulative += tier.cost;
+            if cumulative != tier.cumulative {
+                return Err(ConfigError::Validation(format!(
+                    "T{} 累计消耗应为 {cumulative}，配置写 {}",
+                    tier.tier, tier.cumulative
+                )));
+            }
+            let expect_pv = (50.0 * f64::from(tier.stat_mult)).round();
+            let actual = f64::from(self.equipment.pv_by_tier.get(tier.tier));
+            if (actual - expect_pv).abs() > 1.0 {
+                return Err(ConfigError::Validation(format!(
+                    "T{} 战力当量 {actual} 与 50×stat_mult={expect_pv} 不符",
+                    tier.tier
+                )));
+            }
+        }
+        if self.equipment.slots.per_god == 0 {
+            return Err(ConfigError::Validation(
+                "每个神祇至少要有 1 个装备槽".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_factions(&self) -> Result<(), ConfigError> {
+        let pantheons = &self.factions.pantheons;
+        if pantheons.len() != 8 {
+            return Err(ConfigError::Validation(format!(
+                "应定义 8 个阵营，实际 {}",
+                pantheons.len()
+            )));
+        }
+        let ids: Vec<&str> = pantheons.iter().map(|p| p.id.as_str()).collect();
+        for pantheon in pantheons {
+            if pantheon.gods.len() != 4 {
+                return Err(ConfigError::Validation(format!(
+                    "阵营 {} 应有 4 尊神祇，实际 {}",
+                    pantheon.id,
+                    pantheon.gods.len()
+                )));
+            }
+            if pantheon.god_by_role("Core").is_none() {
+                return Err(ConfigError::Validation(format!(
+                    "阵营 {} 缺少 Core 神祇",
+                    pantheon.id
+                )));
+            }
+        }
+
+        let tag_ids: Vec<&str> = self.factions.tags.iter().map(|t| t.id.as_str()).collect();
+        if tag_ids.len() != 11 {
+            return Err(ConfigError::Validation(format!(
+                "应有 11 个词条，实际 {}",
+                tag_ids.len()
+            )));
+        }
+        for loadout in &self.factions.loadouts {
+            for tag in &loadout.tags {
+                if !tag_ids.contains(&tag.as_str()) {
+                    return Err(ConfigError::Validation(format!(
+                        "流派 {} 引用了不存在的词条 {tag}",
+                        loadout.id
+                    )));
+                }
+            }
+            for pantheon in &loadout.pantheons {
+                if !ids.contains(&pantheon.as_str()) {
+                    return Err(ConfigError::Validation(format!(
+                        "流派 {} 引用了不存在的阵营 {pantheon}",
+                        loadout.id
+                    )));
+                }
+            }
+        }
+
+        // 每张掉落权重表合计必须为 100，否则"权重"失去可比性
+        for (room, weights) in [
+            ("battle", self.factions.drop_weights.battle),
+            ("elite", self.factions.drop_weights.elite),
+            ("event", self.factions.drop_weights.event),
+            ("shop", self.factions.drop_weights.shop),
+        ] {
+            let sum: u32 = weights.entries().iter().map(|(_, w)| *w).sum();
+            if sum != 100 {
+                return Err(ConfigError::Validation(format!(
+                    "{room} 掉落权重合计 {sum}，应为 100"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_economy(&self) -> Result<(), ConfigError> {
+        // 香火总量必须锚在"一人 300 级"的累计 XP 上（docs/06 的核心不等式）
+        let xp = XpCurve {
+            base: self.grades.level.xp_base,
+            per_level: self.grades.level.xp_per_level,
+        };
+        let lv300 = xp.cumulative(300);
+        let run_total = u64::from(self.economy.faith.run_total);
+        let diff = run_total.abs_diff(lv300);
+        if diff > 3000 {
+            return Err(ConfigError::Validation(format!(
+                "香火单局总量 {run_total} 与 300 级累计 XP {lv300} 相差 {diff}，超出 3000 容差"
+            )));
+        }
+
+        // 淬炼石阶梯必须与装备表一致，否则两处各说一套
+        let economy_costs = &self.economy.forge_stone.sink.tier_up;
+        let gear_costs: Vec<u32> = self
+            .equipment
+            .tiers
+            .iter()
+            .filter(|t| t.tier > 1)
+            .map(|t| t.cost)
+            .collect();
+        if gear_costs.len() != economy_costs.len() {
+            return Err(ConfigError::Validation(format!(
+                "装备阶梯有 {} 档，经济表有 {} 档",
+                gear_costs.len(),
+                economy_costs.len()
+            )));
+        }
+        for (i, (a, b)) in gear_costs.iter().zip(economy_costs.iter()).enumerate() {
+            if a != b {
+                return Err(ConfigError::Validation(format!(
+                    "第 {i} 档淬炼消耗：equipment.ron={a}，economy.ron={b}"
+                )));
+            }
+        }
+
+        // 三种货币的作用域必须互斥：只有神格是跨局的
+        let meta_count = self
+            .economy
+            .currencies
+            .iter()
+            .filter(|c| matches!(c.scope, economy::CurrencyScopeCfg::Meta))
+            .count();
+        if meta_count != 1 {
+            return Err(ConfigError::Validation(format!(
+                "跨局货币应恰好 1 种，实际 {meta_count}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn read_ron<T: DeserializeOwned>(dir: &Path, name: &str) -> Result<T, ConfigError> {
+    let path = dir.join(name);
+    let text = std::fs::read_to_string(&path).map_err(|source| ConfigError::Io {
+        path: path.clone(),
+        source,
+    })?;
+    ron::from_str(&text).map_err(|source| ConfigError::Parse {
+        path,
+        source: Box::new(source),
+    })
+}

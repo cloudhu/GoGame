@@ -10,6 +10,9 @@ description = "万神黄昏 · Bevy 表现层"
 [dependencies]
 bevy = "0.20.1"
 tog-core = { path = "../tog-core" }
+tog-config = { path = "../tog-config" }
+# 入口层错误用 anyhow 补上下文并决定退出码；库层（tog-core / tog-config）不用它。
+anyhow = "1.0.105"
 
 [lints.rust]
 unsafe_code = "forbid"

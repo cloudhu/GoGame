@@ -361,12 +361,14 @@
     // ══ 掉落权重 v2.1（11 词条，每行合计 100）══════════════
     // 阵营专属词条只在"该阵营参与锁定"时才进池；下表为全量基准权重，
     // 实际权重 = 基准 × faction_lock 倍率
-    drop_weights: {
-        "battle": (epiphany: 13, offering: 11, divine_war: 13, sacrifice: 7,  reincarnation: 6, preparation: 9,  rite: 11, alchemy: 8,  frostbite: 9,  sermon: 6,  growth: 7),
-        "elite":  (epiphany: 9,  offering: 9,  divine_war: 9,  sacrifice: 13, reincarnation: 11, preparation: 9,  rite: 9,  alchemy: 9,  frostbite: 7,  sermon: 6,  growth: 9),
-        "event":  (epiphany: 9,  offering: 9,  divine_war: 9,  sacrifice: 9,  reincarnation: 7,  preparation: 11, rite: 9,  alchemy: 9,  frostbite: 9,  sermon: 9,  growth: 10),
-        "shop":   (epiphany: 9,  offering: 11, divine_war: 9,  sacrifice: 7,  reincarnation: 7,  preparation: 11, rite: 11, alchemy: 11, frostbite: 7,  sermon: 7,  growth: 10),
-    },
+    // 固定四个键 ⇒ 用 struct 语法而不是 map 语法。
+    // 写成 map 的话，少一个 "elite" 只会在运行时拿到 0 权重，静默出错。
+    drop_weights: (
+        battle: (epiphany: 13, offering: 11, divine_war: 13, sacrifice: 7,  reincarnation: 6, preparation: 9,  rite: 11, alchemy: 8,  frostbite: 9,  sermon: 6,  growth: 7),
+        elite:  (epiphany: 9,  offering: 9,  divine_war: 9,  sacrifice: 13, reincarnation: 11, preparation: 9,  rite: 9,  alchemy: 9,  frostbite: 7,  sermon: 6,  growth: 9),
+        event:  (epiphany: 9,  offering: 9,  divine_war: 9,  sacrifice: 9,  reincarnation: 7,  preparation: 11, rite: 9,  alchemy: 9,  frostbite: 9,  sermon: 9,  growth: 10),
+        shop:   (epiphany: 9,  offering: 11, divine_war: 9,  sacrifice: 7,  reincarnation: 7,  preparation: 11, rite: 11, alchemy: 11, frostbite: 7,  sermon: 7,  growth: 10),
+    ),
 
     // ══ 掉落节奏（v2.1 定案，据 tools/sim2 扫描）════════════
     // 「成型率太高」才是真问题，不是池稀释。拨杆是掉落次数，不是权重。

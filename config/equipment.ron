@@ -20,55 +20,55 @@
     // effect 中一切"概率"已改写为计数制（见 docs/02 §1）
     gear: [
         // 陨铁系（物理输出）
-        (id: "blade_pojun",   name: "破军", material: "meteor", stat: Atk, t1: 75, pantheon: Norse,
+        (id: "blade_pojun",   name: "破军", material: "meteor", stat: Atk, t1: 75, pantheon: "Norse",
          effect: "每 4 次攻击必暴击；暴伤 +50%", effect2: "每 3 次攻击必暴击", pv_t1: 50),
-        (id: "blade_shishen", name: "弑神", material: "meteor", stat: Atk, t1: 75, pantheon: Vedic,
+        (id: "blade_shishen", name: "弑神", material: "meteor", stat: Atk, t1: 75, pantheon: "Vedic",
          effect: "对等级高于自身的目标伤害 +40%", effect2: "该加成提升至 +70%", pv_t1: 50),
-        (id: "blade_zhanye",  name: "斩业", material: "meteor", stat: Atk, t1: 75, pantheon: Buddhist,
+        (id: "blade_zhanye",  name: "斩业", material: "meteor", stat: Atk, t1: 75, pantheon: "Buddhist",
          effect: "对生命 <30% 目标必定击杀（无视防御）", effect2: "阈值提升至 45%", pv_t1: 50),
-        (id: "blade_zhuri",   name: "逐日", material: "meteor", stat: Atk, t1: 75, pantheon: NewWorld,
+        (id: "blade_zhuri",   name: "逐日", material: "meteor", stat: Atk, t1: 75, pantheon: "NewWorld",
          effect: "攻速 +40%；每 3 击追加 1 次 60% 伤害", effect2: "追加伤害提升至 100%", pv_t1: 50),
 
         // 星砂系（法术输出）
-        (id: "tome_tianshu",  name: "天书", material: "starsand", stat: Mag, t1: 75, pantheon: Confucian,
+        (id: "tome_tianshu",  name: "天书", material: "starsand", stat: Mag, t1: 75, pantheon: "Confucian",
          effect: "技能伤害 +35%", effect2: "该加成提升至 +60%", pv_t1: 50),
-        (id: "tome_fentian",  name: "焚天", material: "starsand", stat: Mag, t1: 75, pantheon: Norse,
+        (id: "tome_fentian",  name: "焚天", material: "starsand", stat: Mag, t1: 75, pantheon: "Norse",
          effect: "技能命中附加灼烧（3% 最大生命/回合，3 回合）", effect2: "灼烧可叠 2 层", pv_t1: 50),
-        (id: "tome_guanxing", name: "观星", material: "starsand", stat: Mag, t1: 75, pantheon: Daoist,
+        (id: "tome_guanxing", name: "观星", material: "starsand", stat: Mag, t1: 75, pantheon: "Daoist",
          effect: "冷却 -30%", effect2: "冷却 -45%", pv_t1: 50),
-        (id: "tome_shehun",   name: "摄魂", material: "starsand", stat: Mag, t1: 75, pantheon: Buddhist,
+        (id: "tome_shehun",   name: "摄魂", material: "starsand", stat: Mag, t1: 75, pantheon: "Buddhist",
          effect: "法术吸血 25%", effect2: "法术吸血 40%", pv_t1: 50),
 
         // 神木系（生存）
-        (id: "armor_busimu",      name: "不死木", material: "divinewood", stat: Hp, t1: 500, pantheon: Daoist,
+        (id: "armor_busimu",      name: "不死木", material: "divinewood", stat: Hp, t1: 500, pantheon: "Daoist",
          effect: "每秒回复 2% 最大生命", effect2: "每秒回复 3.5%", pv_t1: 50),
-        (id: "armor_fanshang",    name: "反伤甲", material: "divinewood", stat: Hp, t1: 500, pantheon: Norse,
+        (id: "armor_fanshang",    name: "反伤甲", material: "divinewood", stat: Hp, t1: 500, pantheon: "Norse",
          effect: "受击反弹 30% 伤害", effect2: "反弹 45%", pv_t1: 50),
-        (id: "armor_shengmingshu",name: "生命树", material: "divinewood", stat: Hp, t1: 500, pantheon: Vedic,
+        (id: "armor_shengmingshu",name: "生命树", material: "divinewood", stat: Hp, t1: 500, pantheon: "Vedic",
          effect: "开局护盾 = 20% 最大生命；生命上限 +20%", effect2: "护盾提升至 35%", pv_t1: 50),
 
         // 玄冰系（减伤）
-        (id: "guard_bingxin",  name: "冰心",   material: "frostiron", stat: Def, t1: 50, pantheon: Confucian,
+        (id: "guard_bingxin",  name: "冰心",   material: "frostiron", stat: Def, t1: 50, pantheon: "Confucian",
          effect: "减伤 15%；免疫首次控制", effect2: "减伤 22%", pv_t1: 50),
-        (id: "guard_xuanbing", name: "玄冰甲", material: "frostiron", stat: Def, t1: 50, pantheon: Norse,
+        (id: "guard_xuanbing", name: "玄冰甲", material: "frostiron", stat: Def, t1: 50, pantheon: "Norse",
          effect: "每次受击使攻击者攻速 -30%（可叠 2 层）", effect2: "减速提升至 -45%", pv_t1: 50),
-        (id: "guard_jingbi",   name: "镜壁",   material: "frostiron", stat: Def, t1: 50, pantheon: Daoist,
+        (id: "guard_jingbi",   name: "镜壁",   material: "frostiron", stat: Def, t1: 50, pantheon: "Daoist",
          effect: "反弹 40% 法术伤害", effect2: "反弹 60%", pv_t1: 50),
 
         // 雷髓系（进攻节奏）
-        (id: "ring_leifa",  name: "雷罚", material: "thunder", stat: CritRate, t1: 12, pantheon: Vedic,
+        (id: "ring_leifa",  name: "雷罚", material: "thunder", stat: CritRate, t1: 12, pantheon: "Vedic",
          effect: "每次暴击使目标瘫痪 1 秒", effect2: "瘫痪 1.5 秒", pv_t1: 50),
-        (id: "ring_jifeng", name: "疾风", material: "thunder", stat: AtkSpeed, t1: 15, pantheon: NewWorld,
+        (id: "ring_jifeng", name: "疾风", material: "thunder", stat: AtkSpeed, t1: 15, pantheon: "NewWorld",
          effect: "每 4 次受击免疫 1 次伤害", effect2: "每 3 次受击免疫 1 次", pv_t1: 50),
-        (id: "ring_pokong", name: "破空", material: "thunder", stat: Pen, t1: 30, pantheon: Buddhist,
+        (id: "ring_pokong", name: "破空", material: "thunder", stat: Pen, t1: 30, pantheon: "Buddhist",
          effect: "无视 50% 防御", effect2: "无视 70% 防御", pv_t1: 50),
 
         // 月华系（技能循环）
-        (id: "orb_yuelun",      name: "月轮",   material: "moonlight", stat: Cdr, t1: 10, pantheon: Daoist,
+        (id: "orb_yuelun",      name: "月轮",   material: "moonlight", stat: Cdr, t1: 10, pantheon: "Daoist",
          effect: "每 3 秒回蓝 30%（下个技能冷却 -30%）", effect2: "每 2 秒回蓝 30%", pv_t1: 50),
-        (id: "orb_jingshi",     name: "净世",   material: "moonlight", stat: Res, t1: 20, pantheon: Confucian,
+        (id: "orb_jingshi",     name: "净世",   material: "moonlight", stat: Res, t1: 20, pantheon: "Confucian",
          effect: "免疫控制；每波净化 1 次负面", effect2: "净化 2 次", pv_t1: 50),
-        (id: "orb_lunhuijing",  name: "轮回镜", material: "moonlight", stat: Hp, t1: 300, pantheon: Buddhist,
+        (id: "orb_lunhuijing",  name: "轮回镜", material: "moonlight", stat: Hp, t1: 300, pantheon: "Buddhist",
          effect: "免死 1 次，复活后 50% 血", effect2: "复活后 70% 血", pv_t1: 50),
     ],
 
