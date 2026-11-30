@@ -1,0 +1,400 @@
+// config/factions.ron
+// v2 超集：8 阵营 + 10 词条 + 8 流派 + 阵营锁定 + 双子/对立共鸣
+// 对应文档：docs/10-阵营与流派.md
+//
+// 【与 tags.ron 的关系】
+//   tags.ron = v1（6 词条 / 6 神系 / 3 流派），归档保留，不再作为实现依据。
+//   factions.ron = v2，实现时以本文件为准。差异：
+//     - 神系 6 → 8（Norse 拆为 Aesir / Vanir / Jotunn）
+//     - 词条 6 → 10（新增 礼序 / 丹成 / 霜蚀 / 布道）
+//     - 流派 3 → 8
+//     - 新增 faction_lock：主神系锁定，防词条池稀释
+//
+// 【不可违反的三条约束】
+//   1. 每阵营 4 神祇（1 核心 + 2 辅助 + 1 战术），不按 6 做，控美术成本
+//   2. 词条池由阵营锁定筛选，池子总量扩大但玩家可见池不变
+//   3. 霜蚀/布道为"反制型"阵营，对 Boss 有硬上限（见 boss_resistance）
+
+(
+    schema_version: 2,
+
+    // ══ 阵营定义 ═══════════════════════════════════════════
+    // mult_axis 是"乘法发生在哪一维"，这是 8 阵营互不同质的唯一保证
+    pantheons: [
+        (
+            id: "Confucian",
+            name: "儒",
+            full_name: "礼乐·儒门",
+            culture: "中国三教",
+            core_mechanic: "礼序",
+            resource: "德望",
+            mult_axis: Position,          // 位次/秩序：站对位置就越来越强
+            tempo: Mid,
+            form_room: [5, 7],
+            one_line: "站对位置，越站越强",
+            death_line: "阵型被打乱，德望清零重计",
+            counter: "位移/换位类敌人",
+            gods: [
+                (id: "kongzi",   name: "孔子", role: "Core",   note: "礼，位次加成源，定为 C 位"),
+                (id: "mengzi",   name: "孟子", role: "Support", note: "义，德望阈值加速"),
+                (id: "xunzi",    name: "荀子", role: "Support", note: "法，阵型容错，允许 1 处错位不清零"),
+                (id: "zhougong", name: "周公", role: "Tactic",  note: "制，整备阶段可重排 2 个阵位"),
+            ],
+            compliance: "历史人物，风险低，可直接使用本名",
+        ),
+        (
+            id: "Buddhist",
+            name: "释",
+            full_name: "轮回·释门",
+            culture: "中国三教",
+            core_mechanic: "业力",
+            resource: "业力",
+            mult_axis: Death,             // 死亡转化：死得越多转得越快
+            tempo: Slow,
+            form_room: [7, 9],
+            one_line: "死得越多，转得越快",
+            death_line: "无人阵亡时业力枯竭，轮转断供",
+            counter: "不击杀只消耗的拖延型敌人",
+            gods: [
+                (id: "dizang",   name: "地藏", role: "Core",   note: "业力总量上限 +100%"),
+                (id: "guanyin",  name: "观音", role: "Support", note: "救度，友方阵亡时返还 30% 业力"),
+                (id: "wenshu",   name: "文殊", role: "Support", note: "慧，业力兑换效率 +25%"),
+                (id: "weituo",   name: "韦陀", role: "Tactic",  note: "护法，可替 1 名友方承伤 1 次"),
+            ],
+            compliance: "佛菩萨形象在大陆有宗教合规风险，建议泛化为「护法/修行者」称谓或架空化",
+        ),
+        (
+            id: "Daoist",
+            name: "道",
+            full_name: "丹鼎·道门",
+            culture: "中国三教",
+            core_mechanic: "丹元",
+            resource: "丹元",
+            mult_axis: Stockpile,         // 存量阈值：攒到一炉一次炸开
+            tempo: Slow,
+            form_room: [8, 10],
+            one_line: "攒到一炉，一次炸开",
+            death_line: "丹元未成即陨落，前期几乎无战力",
+            counter: "快攻型连续精英房",
+            gods: [
+                (id: "laozi",    name: "老子", role: "Core",   note: "丹元上限 +50%，一炉可存 2 次"),
+                (id: "zhuangzi", name: "庄子", role: "Support", note: "逍遥，丹元转化时额外 +20%"),
+                (id: "liezi",    name: "列子", role: "Support", note: "御风，每回合丹元获取 +1"),
+                (id: "zhangdaoling", name: "张道陵", role: "Tactic", note: "正一，可提前 1 回合点火"),
+            ],
+            compliance: "三清为宗教崇拜对象，建议用「真人/散仙」泛化，避免直接使用三清名号",
+        ),
+        (
+            id: "Aesir",
+            name: "阿萨",
+            full_name: "英灵·阿萨神族",
+            culture: "北欧",
+            core_mechanic: "英灵殿",
+            resource: "英灵位",
+            mult_axis: Reuse,             // 死亡复用：死了再打一次
+            tempo: Mid,
+            form_room: [5, 8],
+            one_line: "死了，再打一次",
+            death_line: "英灵位耗尽后无二次机会",
+            counter: "放逐/禁止复活类敌人",
+            gods: [
+                (id: "odin",      name: "奥丁", role: "Core",   note: "英灵位 +1"),
+                (id: "thor",      name: "托尔", role: "Support", note: "雷，英灵再战时属性 60%→80%"),
+                (id: "tyr",       name: "提尔", role: "Support", note: "誓，英灵阵亡给全队 +N 级"),
+                (id: "heimdall",  name: "海姆达尔", role: "Tactic", note: "守望，可预知下一房敌人标签"),
+            ],
+            compliance: "北欧神话为公版，无风险",
+        ),
+        (
+            id: "Vanir",
+            name: "华纳",
+            full_name: "丰饶·华纳神族",
+            culture: "北欧",
+            core_mechanic: "丰饶",
+            resource: "无（阵营被动）",
+            mult_axis: Compound,          // 时间复利：活着就在长，但有凛冬
+            tempo: Mid,
+            form_room: [6, 9],
+            one_line: "只要活着就在长，但冬天会来",
+            death_line: "凛冬回合被集火，增长中断且属性下降",
+            counter: "长线消耗、卡季节节奏的敌人",
+            gods: [
+                (id: "njord",   name: "尼约德", role: "Core",   note: "海与风，凛冬惩罚减半"),
+                (id: "freyr",   name: "弗雷", role: "Support", note: "丰饶，增长 +1 级/回合"),
+                (id: "freya",   name: "芙蕾雅", role: "Support", note: "魔法，凛冬回合仍保留 50% 增长"),
+                (id: "gerd",    name: "葛德", role: "Tactic",  note: "光，可跳过 1 次凛冬"),
+            ],
+            compliance: "北欧神话为公版，无风险",
+        ),
+        (
+            id: "Jotunn",
+            name: "霜巨",
+            full_name: "霜蚀·巨人族",
+            culture: "北欧",
+            core_mechanic: "霜蚀",
+            resource: "霜蚀层（施加于敌方）",
+            mult_axis: Inversion,         // 反成长：我不变强，你变弱
+            tempo: Fast,
+            form_room: [4, 6],
+            one_line: "我不变强，你变弱",
+            death_line: "对免疫霜蚀的敌人完全失效",
+            counter: "免疫/净化类敌人、Boss",
+            gods: [
+                (id: "ymir",      name: "伊米尔", role: "Core",   note: "始祖，霜蚀层上限 10→15"),
+                (id: "surtr",     name: "苏尔特尔", role: "Support", note: "火，霜封时附加灼烧"),
+                (id: "fenrir",    name: "芬里尔", role: "Support", note: "噬，对霜封目标伤害 +50%"),
+                (id: "loki",      name: "洛基", role: "Tactic",  note: "双阵营：同时计为 Aesir 与 Jotunn"),
+            ],
+            compliance: "北欧神话为公版，无风险",
+        ),
+        (
+            id: "Vedic",
+            name: "印度",
+            full_name: "化身·吠陀诸天",
+            culture: "印度",
+            core_mechanic: "化身",
+            resource: "化身数",
+            mult_axis: Split,             // 数量分裂：一个变三个
+            tempo: Mid,
+            form_room: [5, 7],
+            one_line: "一个变三个",
+            death_line: "本体被斩，化身全灭",
+            counter: "范围伤害、斩首型敌人",
+            gods: [
+                (id: "vishnu",   name: "毗湿奴", role: "Core",   note: "化身本源，化身 30%→40%"),
+                (id: "shiva",    name: "湿婆", role: "Support", note: "灭，化身阵亡自爆"),
+                (id: "indra",    name: "因陀罗", role: "Support", note: "雷，化身上限 +1"),
+                (id: "garuda",   name: "迦楼罗", role: "Tactic",  note: "金翅，可把 1 化身转为治疗"),
+            ],
+            compliance: "印度教现存宗教，湿婆/毗湿奴为崇拜对象，建议架空化处理",
+        ),
+        (
+            id: "NewWorld",
+            name: "新大陆",
+            full_name: "布道·新大陆信仰",
+            culture: "新大陆",
+            core_mechanic: "信众",
+            resource: "信众",
+            mult_axis: Conversion,        // 转化：打我的人最后替我打
+            tempo: Mid,
+            form_room: [6, 8],
+            one_line: "打我的人，最后替我打",
+            death_line: "对高等级敌人无法归化，全程无收益",
+            counter: "高等级单体、Boss",
+            gods: [
+                (id: "paul_bunyan",  name: "保罗·班扬", role: "Core",   note: "伐木巨人，归化判定 +20%"),
+                (id: "john_henry",   name: "约翰·亨利", role: "Support", note: "钢轨，信众属性 20%→35%"),
+                (id: "sam_uncle",    name: "山姆大叔", role: "Support", note: "征召，信众上限 +1"),
+                (id: "annie_oakley", name: "安妮·奥克利", role: "Tactic",  note: "神射，可远程标记归化目标"),
+            ],
+            // 合规要点：只用公版民俗原型；禁止使用温迪戈/Skinwalker 等原住民禁忌形象；
+            //           "美国众神/American Gods" 为尼尔·盖曼作品商标，禁用
+            compliance: "仅用公版民俗原型；避开原住民圣物；不得使用「美国众神」命名",
+        ),
+    ],
+
+    // ══ 阵营被动（不占词条槽，不参与掉落池）════════════════
+    // 只有华纳有。这是 8 阵营里唯一的"零词条"打法：
+    // 它的强度不来自抽卡运气，而来自"活着的回合数"
+    faction_passives: [
+        (
+            pantheon: "Vanir",
+            id: "vanir_growth",
+            rule: "每回合存活神祇 +1 级",
+            risk: "每 3 回合进入凛冬：本回合不增长且全队 -10% 属性",
+            occupy_tag_slot: false,
+        ),
+    ],
+
+    // ══ 词条 v2（10 条）════════════════════════════════════
+    // 前 6 条与 tags.ron 一致；后 4 条为阵营专属
+    // 关键：词条不是"通用增益"，每条只服务一个乘法维，否则会互相污染
+    tags: [
+        // —— 通用 6 条（沿用 v1）——
+        (id: "epiphany",      name: "显圣", axis: Level, phase: Summon,      native: "Vedic",     mult_axis: Chain,      max_stack: 2),
+        (id: "offering",      name: "供奉", axis: Level, phase: Prepare,     native: "Confucian", mult_axis: Linear,     max_stack: 2),
+        (id: "divine_war",    name: "神战", axis: Level, phase: BattleStart, native: "NewWorld",  mult_axis: Star,       max_stack: 2),
+        (id: "sacrifice",     name: "献祭", axis: Level, phase: Death,       native: "Aesir",     mult_axis: Death,      max_stack: 1),
+        (id: "reincarnation", name: "轮转", axis: Level, phase: OnEpiphany,  native: "Buddhist",  mult_axis: Chain,      max_stack: 2),
+        (id: "preparation",   name: "备战", axis: Gear,  phase: Shop,        native: "Daoist",    mult_axis: Gear,       max_stack: 2),
+
+        // —— 阵营专属 4 条（v2 新增）——
+        // 礼序：儒专属。位次正确时德望增长，错位则清零重计
+        (id: "rite",          name: "礼序", axis: Level, phase: Prepare,     native: "Confucian", mult_axis: Position,   max_stack: 2),
+        // 丹成：道专属。丹元累积到阈值后一次性引爆，是唯一的"批量兑换"入口
+        (id: "alchemy",       name: "丹成", axis: Level, phase: TurnEnd,     native: "Daoist",    mult_axis: Stockpile,  max_stack: 2),
+        // 霜蚀：霜巨专属。攻击叠层，10 层霜封。唯一"不加自己只削敌人"的词条
+        (id: "frostbite",     name: "霜蚀", axis: Debuff, phase: OnHit,      native: "Jotunn",    mult_axis: Inversion,  max_stack: 3),
+        // 布道：新大陆专属。击杀低等级敌人时归化为信众，是唯一的"敌方转化"入口
+        (id: "sermon",        name: "布道", axis: Convert, phase: OnKill,    native: "NewWorld",  mult_axis: Conversion, max_stack: 2),
+        // 丰饶：华纳专属（v2.1 补）。原设计让华纳"无词条"，实测锁定华纳时
+        // 8 个流派全部落在 51-70% 的万金油区间——因为它没有专属牌，
+        // 抽到的全是通用词条，每条流派都"半成型"。补一条专属牌修掉这个洞。
+        // 与阵营被动的分工：被动管"每回合 +1 级"，词汇条管"凛冬不减半"。
+        (id: "growth",        name: "丰饶", axis: Level, phase: TurnEnd,     native: "Vanir",     mult_axis: Compound,   max_stack: 2),
+    ],
+
+    // 三轴而非两轴：v1 只有 Level/Gear，v2 增加 Debuff/Convert
+    // 结算顺序：Debuff（战前）→ Gear（刷牌）→ Level（整备）→ Convert（击杀时）
+    axis_resolve_order: ["frostbite", "preparation", "offering", "rite", "alchemy", "growth", "divine_war", "epiphany", "reincarnation", "sacrifice", "sermon"],
+
+    // ══ 阵营锁定 ═══════════════════════════════════════════
+    // 【v2.1 修正，据 tools/sim2 实测】
+    // 原始设计假设"锁定是筛选器"，实测证明做不到，也不该做。原因：
+    //   1. 通用词条（供奉/备战）是操作而非信仰，任何神系都要烧香淬炼，
+    //      压制它们会把跨阵营流派直接打死（实测对角线 36.9% → 54.5% 的差距全在这里）。
+    //   2. 神战不是通用词条，它的本命是新大陆；把它当通用会让"单核破顶"
+    //      在锁定任意阵营时都能凑齐（实测非对角 90.8%）。
+    // 因此裁决定为：**锁定是加权器，不是筛选器**。
+    //   它只提高本命词条密度，不决定你能走哪条路；
+    //   阵营差异由机制层（专属词条效果 / 双子共鸣 / 阵营被动）承担，不由掉率承担。
+    faction_lock: (
+        required: true,
+        pick_count: 1,                    // 局外天赋可解锁到 2
+        weight_primary: 3.0,
+        weight_ally: 1.5,
+        weight_other: 0.4,
+        // 通用词条：永不压制。它们是"操作"，不是"信仰"
+        universal_tags: ["offering", "preparation"],
+        lock_common: false,
+        note: "锁定只影响密度，不影响可走性。阵营差异必须由机制层实现，不能指望掉率",
+    ),
+
+    // ══ 双子共鸣（两阵营配对，各 1 个）═════════════════════
+    dual_resonance: [
+        (id: "ritual_nature",  pair: ["Confucian", "Daoist"],   name: "礼法自然",
+         effect: "德望可 1:1 转为丹元，反之不可",           condition: "两阵营各 ≥2 神祇"),
+        (id: "karma_avatar",   pair: ["Buddhist", "Vedic"],     name: "轮回化身",
+         effect: "业力可兑换化身数，1 化身 = 200 业力",       condition: "两阵营各 ≥2 神祇"),
+        (id: "ragnarok",       pair: ["Aesir", "Jotunn"],       name: "诸神黄昏",
+         effect: "英灵复活时，给全体敌人叠 2 层霜蚀",         condition: "两阵营各 ≥2 神祇"),
+        (id: "harvest_faith",  pair: ["Vanir", "NewWorld"],     name: "丰饶布道",
+         effect: "丰饶增长的等级可按 50% 转为信众上限",       condition: "两阵营各 ≥2 神祇"),
+    ],
+
+    // ══ 对立共鸣（相克阵营同时上场）════════════════════════
+    // 不是禁用，而是"高风险高回报"：拿对立阵营会互相削弱基础值，但解锁一个强力效果
+    opposition: [
+        (pair: ["Confucian", "Jotunn"],   name: "秩序与混沌",
+         penalty: "双方基础属性 -15%",  gain: "德望每回合 +50%，霜蚀层上限 +5"),
+        (pair: ["Buddhist", "NewWorld"],  name: "出世与入世",
+         penalty: "双方等级获取 -20%", gain: "业力与信众可互换，比例 1:1"),
+        (pair: ["Daoist", "Aesir"],       name: "无为与战死",
+         penalty: "丹元上限 -30%",     gain: "英灵复活可直接消耗丹元，无需英灵位"),
+        (pair: ["Vedic", "Vanir"],        name: "多与少",
+         penalty: "化身属性 -10%",     gain: "每有 1 个化身，丰饶增长 +1 级/回合"),
+    ],
+
+    // ══ 流派 v2（8 套）════════════════════════════════════
+    // 每套必须能一句话说出"特征"和"死法"，说不出的不算流派
+    loadouts: [
+        (
+            id: "reincarnation_loop", name: "轮回倒转", topology: Chain,
+            pantheons: ["Buddhist", "Vedic"],
+            tags: ["epiphany","epiphany","epiphany","reincarnation","reincarnation","offering","preparation"],
+            feature: "触发链自身成环，全员滚级",
+            death: "缺任一轮转即断链，等级不涨",
+            form_room: [7, 9],
+        ),
+        (
+            id: "single_core", name: "单核破顶", topology: Star,
+            pantheons: ["NewWorld", "Aesir"],
+            tags: ["divine_war","divine_war","divine_war","offering","offering","sacrifice","preparation"],
+            feature: "全部触发灌给一个主神，单点撞 999",
+            death: "主神被斩即全盘崩",
+            form_room: [5, 6],
+        ),
+        (
+            id: "delay_ignite", name: "养猪延时", topology: Delay,
+            pantheons: ["Daoist"],
+            // v2.1：preparation×2 换成 alchemy×3，把通用占比从 80% 压到 40%
+            tags: ["alchemy","alchemy","alchemy","offering","offering"],
+            feature: "前期不消费，丹元一炉引爆",
+            death: "前期战力极低，连续精英房暴毙",
+            form_room: [8, 10],
+        ),
+        (
+            id: "rite_great_harmony", name: "礼序大同", topology: Position,
+            pantheons: ["Confucian"],
+            tags: ["rite","rite","rite","offering","offering","epiphany"],
+            feature: "阵型完整即滚雪球，德望到阈值全队升位",
+            death: "阵型被打乱，德望清零",
+            form_room: [5, 7],
+        ),
+        (
+            id: "einherjar_eternal", name: "英灵不灭", topology: Reuse,
+            pantheons: ["Aesir", "Jotunn"],
+            // v2.1：divine_war×2（新大陆，非本命 ×0.4）是唯一违规项——
+            // 跨阵营词条需求量 >1 会把流派打死（实测对角最低 34.2%）。改为 ×1。
+            tags: ["sacrifice","sacrifice","sacrifice","divine_war","preparation","preparation"],
+            feature: "主力反复阵亡再战，每次复活给全队加级",
+            death: "英灵位耗尽即无二次机会",
+            form_room: [4, 7],
+        ),
+        (
+            id: "avatar_myriad", name: "化身千相", topology: Split,
+            pantheons: ["Vedic"],
+            // v2.1：alchemy×1（道，跨阵营）换成 epiphany×3，避免被 ×0.4 压死
+            tags: ["epiphany","epiphany","epiphany","offering","offering","reincarnation"],
+            feature: "主神分裂化身，以数量压场",
+            death: "本体被斩首，化身全灭",
+            form_room: [5, 7],
+        ),
+        (
+            id: "frost_inversion", name: "霜蚀逆流", topology: Inversion,
+            pantheons: ["Jotunn"],
+            tags: ["frostbite","frostbite","frostbite","divine_war","preparation"],
+            feature: "不升自己，靠削敌人打赢",
+            death: "遇免疫/净化型敌人完全失效",
+            form_room: [3, 5],
+        ),
+        (
+            id: "sermon_conversion", name: "归化布道", topology: Conversion,
+            pantheons: ["NewWorld"],
+            tags: ["sermon","sermon","divine_war","divine_war","offering"],
+            feature: "击杀转化敌方单位，越打人越多",
+            death: "敌人等级过高无法归化，全程空转",
+            form_room: [6, 8],
+        ),
+    ],
+
+    // ══ 掉落权重 v2.1（11 词条，每行合计 100）══════════════
+    // 阵营专属词条只在"该阵营参与锁定"时才进池；下表为全量基准权重，
+    // 实际权重 = 基准 × faction_lock 倍率
+    drop_weights: {
+        "battle": (epiphany: 13, offering: 11, divine_war: 13, sacrifice: 7,  reincarnation: 6, preparation: 9,  rite: 11, alchemy: 8,  frostbite: 9,  sermon: 6,  growth: 7),
+        "elite":  (epiphany: 9,  offering: 9,  divine_war: 9,  sacrifice: 13, reincarnation: 11, preparation: 9,  rite: 9,  alchemy: 9,  frostbite: 7,  sermon: 6,  growth: 9),
+        "event":  (epiphany: 9,  offering: 9,  divine_war: 9,  sacrifice: 9,  reincarnation: 7,  preparation: 11, rite: 9,  alchemy: 9,  frostbite: 9,  sermon: 9,  growth: 10),
+        "shop":   (epiphany: 9,  offering: 11, divine_war: 9,  sacrifice: 7,  reincarnation: 7,  preparation: 11, rite: 11, alchemy: 11, frostbite: 7,  sermon: 7,  growth: 10),
+    },
+
+    // ══ 掉落节奏（v2.1 定案，据 tools/sim2 扫描）════════════
+    // 「成型率太高」才是真问题，不是池稀释。拨杆是掉落次数，不是权重。
+    //   8 次/4 选 1 → 对角均值 55.6%，非对角 18.6%（偏难，玩家常凑不齐）
+    //  11 次/3 选 1 → 对角均值 71.0%，非对角 25.9%（推荐）
+    //  14 次/4 选 1 → 对角均值 90.2%，非对角 63.8%（构筑不再是决策）
+    drop_pacing: (
+        count: 11,                     // 单局词条掉落次数（15 房里 11 次给词条）
+        draft: 3,                      // 每次三选一（原为四选一，实测过于宽松）
+        note: "改任一项都必须重跑 tools/sim2，成型率会整档漂移",
+    ),
+
+    // ══ 反制型阵营对 Boss 的硬上限 ═════════════════════════
+    // 没有这三条，霜蚀/布道会在 Boss 战直接秒杀，8 阵营平衡无从谈起
+    boss_resistance: [
+        (pantheon: "Jotunn",   rule: "Boss 霜蚀层上限 5（普通敌人 10/15），霜封只减 15% 属性"),
+        (pantheon: "NewWorld", rule: "Boss 不可被归化；对 Boss 的布道转为「信众上限 +1」"),
+        (pantheon: "Vanir",    rule: "Boss 战强制进入凛冬，丰饶增长减半"),
+    ],
+
+    // ══ 房前侦察（PvE 与 PvP 自走棋的根本差异）═════════════
+    // 万象棋能靠"看对手阵容"做克制；本作房间随机，玩家看不到下一房敌人。
+    // 不做侦察，8 阵营的克制关系就是空转门。
+    scouting: (
+        required: true,
+        rule: "门选择时显示下一房的敌人阵营标签（不显示具体数值）",
+        source: "Aesir/海姆达尔可额外显示 1 步之后的房间",
+        cost: 0,
+        note: "这是把 PvP 的「预判对手」改造成 PvE 的「预判房间」，是阵营克制成立的前提",
+    ),
+)

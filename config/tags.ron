@@ -1,0 +1,201 @@
+// config/tags.ron
+// 【v1 · 已归档】六词条 + 神系软矩阵 + 三流派装配
+//
+// ⚠️ 实现请勿以此文件为准。v2 已迁移至 config/factions.ron：
+//    神系 6 → 8（Norse 拆为 Aesir / Vanir / Jotunn）
+//    词条 6 → 10（新增 礼序 / 丹成 / 霜蚀 / 布道）
+//    流派 3 → 8，并新增阵营锁定与房前侦察
+//    本文件保留用于 v1 回滚（rollback_trigger 的唯一落地路径）。
+//
+// 对应文档：docs/03-等级与词条.md（v1）、docs/10-阵营与流派.md（v2）
+// 约束：词条每神祇上限 2（Lv100 解锁第 2 槽）；链深上限 8；每词条每波只触发 1 次
+
+(
+    schema_version: 1,
+
+    // ── 词条定义 ────────────────────────────────────────────
+    tags: [
+        (
+            id: "epiphany",
+            name: "显圣",
+            axis: Level,                  // Level | Gear
+            phase: Summon,                // Shop | Prepare | BattleStart | Summon | Death | OnEpiphany
+            trigger: ChainEpiphany,
+            base_value: 1,                // +1 级
+            native: Vedic,                // 本命神系
+            native_mult: 1.25,
+            max_stack: 2,
+            break_cond: NoValidTarget,
+            fallback: SelfLevelUp(1),
+            desc: "登场/被召唤时触发目标神祇的显圣效果，给链上目标 +1 级",
+        ),
+        (
+            id: "offering",
+            name: "供奉",
+            axis: Level,
+            phase: Prepare,
+            trigger: GrantLevel(2),
+            base_value: 2,
+            native: Confucian,
+            native_mult: 1.25,
+            max_stack: 2,
+            break_cond: TargetAtMaxLevel,
+            fallback: ConvertToFaith(1.0),
+            desc: "整备阶段指定目标 +2 级",
+        ),
+        (
+            id: "divine_war",
+            name: "神战",
+            axis: Level,
+            phase: BattleStart,
+            trigger: ChainDivineWar,
+            base_value: 2,
+            native: NewWorld,
+            native_mult: 1.25,
+            max_stack: 2,
+            break_cond: BattleEndedRound1,
+            fallback: None,
+            desc: "战斗开始触发全体神战反应，每个反应 +2 级",
+        ),
+        (
+            id: "sacrifice",
+            name: "献祭",
+            axis: Level,
+            phase: Death,
+            trigger: GrantLevelToCore(4),
+            base_value: 4,
+            native: Norse,
+            native_mult: 1.25,
+            max_stack: 1,                 // 唯一上限为 1 的词条
+            break_cond: NotKilled,
+            fallback: None,
+            desc: "该神祇阵亡时，主神永久 +4 级",
+        ),
+        (
+            id: "reincarnation",
+            name: "轮转",
+            axis: Level,
+            phase: OnEpiphany,
+            trigger: RetriggerEpiphany,
+            base_value: 1,                // 链深 +1
+            native: Buddhist,
+            native_mult: 1.25,
+            max_stack: 2,
+            break_cond: ChainDepthExceeded(8),
+            fallback: None,
+            desc: "显圣触发时再触发一次显圣（链式核心）",
+        ),
+        (
+            id: "preparation",
+            name: "备战",
+            axis: Gear,                   // 装备轴，必须先于等级轴结算
+            phase: Shop,
+            trigger: RefineArtifact,
+            base_value: 1,                // 品质 +1
+            native: Daoist,
+            native_mult: 1.25,
+            max_stack: 2,
+            break_cond: ArtifactPoolEmpty,
+            fallback: SpawnShard,
+            desc: "刷牌阶段淬炼 1 件神器，方向由玩家指定（ForgeDir 无默认值）",
+        ),
+    ],
+
+    // ── 结算顺序（不可调换）──────────────────────────────────
+    // 装备先行，等级后算：装备放大等级收益，反过来会打折
+    resolve_order: [
+        "preparation",                    // 轴 1：装备
+        "offering",                       // 轴 2：等级
+        "divine_war",
+        "epiphany",
+        "reincarnation",
+        "sacrifice",
+    ],
+
+    // ── 神系软矩阵（倍率，非禁用）───────────────────────────
+    // 0.75 表示"不该做"，不禁止；硬禁用会让构筑空间过窄
+    pantheon_matrix: {
+        "Confucian": (epiphany: 1.00, offering: 1.25, divine_war: 1.00, sacrifice: 0.75, reincarnation: 1.00, preparation: 1.00),
+        "Buddhist":  (epiphany: 1.00, offering: 1.00, divine_war: 0.75, sacrifice: 1.00, reincarnation: 1.25, preparation: 1.00),
+        "Daoist":    (epiphany: 1.00, offering: 1.00, divine_war: 1.00, sacrifice: 1.00, reincarnation: 1.00, preparation: 1.25),
+        "Norse":     (epiphany: 1.00, offering: 1.00, divine_war: 1.00, sacrifice: 1.25, reincarnation: 1.00, preparation: 1.00),
+        "Vedic":     (epiphany: 1.25, offering: 1.00, divine_war: 1.00, sacrifice: 1.00, reincarnation: 1.00, preparation: 1.00),
+        "NewWorld":  (epiphany: 1.00, offering: 1.00, divine_war: 1.25, sacrifice: 1.00, reincarnation: 1.00, preparation: 1.00),
+    },
+
+    // ── 三流派装配 ─────────────────────────────────────────
+    // 拓扑：Chain=链式闭环 / Star=星型集中 / Delay=延迟引爆
+    loadouts: [
+        (
+            id: "three_way_reversal",
+            name: "三分倒转",
+            topology: Chain,
+            tags: ["epiphany", "epiphany", "epiphany", "offering", "reincarnation", "reincarnation", "preparation"],
+            total: 7,                       // 需 7 槽 = 6 神祇 + 1 个 Lv100 解锁
+            critical_chain: ["epiphany", "reincarnation"],
+            break_condition: "缺任一环即断，等级不涨",
+            strength: "触发次数 × 链深",
+            weakness: "成型晚（幕二初），成型前最弱",
+            expected_form_room: [7, 8],
+        ),
+        (
+            id: "great_river_single_core",
+            name: "大河韩信",
+            topology: Star,
+            tags: ["offering", "offering", "divine_war", "divine_war", "divine_war", "sacrifice", "preparation"],
+            total: 7,
+            critical_chain: ["divine_war"],
+            break_condition: "主神被秒即崩",
+            strength: "触发频率全部集中到一点，单核破 999",
+            weakness: "其余单位等级低",
+            expected_form_room: [5, 6],
+        ),
+        (
+            id: "pig_farming",
+            name: "养猪流",
+            topology: Delay,
+            tags: ["epiphany", "offering", "divine_war", "preparation", "preparation"],
+            total: 5,
+            critical_chain: ["preparation"],
+            break_condition: "前期暴毙",
+            strength: "后期一次性买断 300 级",
+            weakness: "前期几乎无战力",
+            expected_form_room: [6, 6],
+        ),
+    ],
+
+    // ── 掉落权重（百分比，每行合计 100）─────────────────────
+    drop_weights: {
+        "battle": (epiphany: 30, offering: 20, divine_war: 30, sacrifice: 10, reincarnation: 5,  preparation: 5),
+        "elite":  (epiphany: 15, offering: 15, divine_war: 15, sacrifice: 20, reincarnation: 25, preparation: 10),
+        "event":  (epiphany: 20, offering: 20, divine_war: 20, sacrifice: 20, reincarnation: 10, preparation: 10),
+        "shop":   (epiphany: 20, offering: 20, divine_war: 20, sacrifice: 15, reincarnation: 15, preparation: 10),
+    },
+
+    // ── 保底规则 ───────────────────────────────────────────
+    // 没有这条，三分倒转会从"运营流派"退化成"看脸流派"
+    guarantees: [
+        (
+            id: "reincarnation_pity",
+            condition: HasTagCount("epiphany", 2),
+            trigger_room: 6,              // 第 2 个精英房
+            grant: "reincarnation",
+            count: 1,
+        ),
+        (
+            id: "no_duplicate_shop",
+            condition: Always,
+            applies_to: ShopCandidates,
+            rule: NoDuplicateTagId,
+        ),
+    ],
+
+    // ── 安全阀（代码常量，不从配置读）──────────────────────
+    safety: (
+        max_chain_depth: 8,               // 超过即截断，防栈溢出
+        per_wave_once: true,              // 同词条每波只触发 1 次
+        max_prepare_slots: 2,             // 同时生效的备战位上限
+        max_tag_slots_base: 1,            // 每神祇初始槽
+        max_tag_slots_at_lv100: 2,        // Lv100 解锁
+    ),
+)

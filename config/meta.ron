@@ -1,0 +1,130 @@
+// config/meta.ron
+// 局外天赋树（32 节点）+ 十枚符文
+// 对应文档：docs/05-经济与局外成长.md
+//
+// ★ 设计铁律：effect 只允许枚举型，禁止出现任何 Float 数值字段。
+//   出现 "atk_bonus: 0.10" 这类字段 = 直接打回。
+//   Rust 侧 MetaEffect 枚举不实现 Deserialize<f32>，从类型层面堵死。
+
+(
+    schema_version: 1,
+
+    // ── 天赋树 ─────────────────────────────────────────────
+    // 四支 × 8 层，价格 40/80/140/220/320/450/600/800
+    // 满解锁 4 × 2650 = 10600 神格 ≈ 42 局
+    branches: [
+        // ── A · 神系（扩大可选范围）─────────────────────────
+        (
+            id: "pantheon",
+            name: "神系",
+            desc: "扩大可选神祇与神系的范围",
+            nodes: [
+                (id: "A1", name: "多神入席 I",    cost: 40,  effect: GrantInitialCandidate(1)),
+                (id: "A2", name: "神系通晓 I",    cost: 80,  effect: UnlockPantheonSlot(2)),
+                (id: "A3", name: "多神入席 II",   cost: 140, effect: GrantInitialCandidate(1)),
+                (id: "A4", name: "神谕扩展",      cost: 220, effect: GrantOracleCandidate(1)),
+                (id: "A5", name: "神系通晓 II",   cost: 320, effect: UnlockPantheonSlot(3)),
+                (id: "A6", name: "本命共鸣",      cost: 450, effect: GrantRandomGodNativeTag),
+                (id: "A7", name: "神系通晓 III",  cost: 600, effect: UnlockPantheonSlot(4)),
+                (id: "A8", name: "万神殿",        cost: 800, effect: GrantInitialCandidate(2)),
+            ],
+        ),
+
+        // ── B · 阵图（扩大战场规则）─────────────────────────
+        (
+            id: "formation",
+            name: "阵图",
+            desc: "扩大阵位与图腾规则",
+            nodes: [
+                (id: "B1", name: "图腾共鸣 I",   cost: 40,  effect: GrantTotemCell(1)),
+                (id: "B2", name: "阵位扩展 I",   cost: 80,  effect: GrantDeploySlot(1)),
+                (id: "B3", name: "图腾共鸣 II",  cost: 140, effect: GrantTotemCell(1)),
+                (id: "B4", name: "自由布阵",     cost: 220, effect: UnlockMidRowPlacement),
+                (id: "B5", name: "阵位扩展 II",  cost: 320, effect: GrantDeploySlot(1)),
+                (id: "B6", name: "图腾重铸",     cost: 450, effect: GrantTotemReroll(1)),
+                (id: "B7", name: "阵位扩展 III", cost: 600, effect: GrantDeploySlot(1)),
+                (id: "B8", name: "九宫圆满",     cost: 800, effect: UnlockTotemPantheonChoice),
+            ],
+        ),
+
+        // ── C · 仪轨（扩大容错与开局条件）───────────────────
+        (
+            id: "ritual",
+            name: "仪轨",
+            desc: "扩大容错与开局条件",
+            nodes: [
+                (id: "C1", name: "起香",       cost: 40,  effect: GrantInitialFaith(2000)),
+                (id: "C2", name: "神谕重掷 I", cost: 80,  effect: GrantReroll(1)),
+                (id: "C3", name: "丰祀",       cost: 140, effect: GrantInitialFaith(2000)),
+                (id: "C4", name: "不灭 I",     cost: 220, effect: GrantFlame(1)),
+                (id: "C5", name: "神谕重掷 II",cost: 320, effect: GrantReroll(1)),
+                (id: "C6", name: "献祭余烬",   cost: 450, effect: GrantAltarExtraTag(1)),
+                (id: "C7", name: "不灭 II",    cost: 600, effect: GrantFlame(1)),
+                (id: "C8", name: "轮回",       cost: 800, effect: GrantGearInheritance(1)),
+            ],
+        ),
+
+        // ── D · 遗物（符文槽）──────────────────────────────
+        (
+            id: "relic",
+            name: "遗物",
+            desc: "解锁符文槽与符文池",
+            nodes: [
+                (id: "D1", name: "符文槽 I",   cost: 40,  effect: GrantRuneSlot(1)),
+                (id: "D2", name: "符文池 I",   cost: 80,  effect: UnlockRuneCount(4)),
+                (id: "D3", name: "符文槽 II",  cost: 140, effect: GrantRuneSlot(1)),
+                (id: "D4", name: "符文池 II",  cost: 220, effect: UnlockRuneCount(4)),
+                (id: "D5", name: "符文重铸",   cost: 320, effect: GrantRuneSwapInRun(1)),
+                (id: "D6", name: "符文槽 III", cost: 450, effect: GrantRuneSlot(1)),
+                (id: "D7", name: "符文池 III", cost: 600, effect: UnlockRuneCount(6)),
+                (id: "D8", name: "遗物共鸣",   cost: 800, effect: UnlockRuneResonance),
+            ],
+        ),
+    ],
+
+    // ── 十枚符文（全部为结构型效果）─────────────────────────
+    runes: [
+        (id: "rune_rebirth", name: "轮回符", pantheon: Buddhist,
+         effect: GrantExtraTagToGod(1), desc: "开局 1 个神祇额外带 1 个词条"),
+        (id: "rune_forge",   name: "铸炉符", pantheon: Daoist,
+         effect: GrantGearAtStart(1),   desc: "开局获得 1 件随机 T1 成装"),
+        (id: "rune_totem",   name: "图腾符", pantheon: NewWorld,
+         effect: GrantTotemCell(1),     desc: "第 1 幕图腾格 +1"),
+        (id: "rune_altar",   name: "献祭符", pantheon: Norse,
+         effect: GrantAltarUse(1),      desc: "献祭房可执行 2 次/局"),
+        (id: "rune_oracle",  name: "神谕符", pantheon: Vedic,
+         effect: GrantOracleCandidate(1), desc: "第 1 幕神谕房候选 +1"),
+        (id: "rune_banner",  name: "兵符",   pantheon: Confucian,
+         effect: GrantDeploySlot(1),    desc: "第 1 幕上阵上限 +1"),
+        (id: "rune_vault",   name: "仓储符", pantheon: Daoist,
+         effect: GrantForgeStones(300), desc: "开局淬炼石 +300"),
+        (id: "rune_star",    name: "星图符", pantheon: Vedic,
+         effect: GrantGateCandidate(1), desc: "每次门选择多 1 个候选"),
+        (id: "rune_silence", name: "寂静符", pantheon: Buddhist,
+         effect: GrantPrepSeconds(10),  desc: "整备时间 +10 秒"),
+        (id: "rune_blood",   name: "血誓符", pantheon: Norse,
+         effect: TradeFlameForLevel(flame: 1, level: 100),
+         desc: "神火 -1，但开局 1 个神祇直接 100 级"),
+    ],
+
+    // ── 解锁节奏 ───────────────────────────────────────────
+    pacing: (
+        total_cost: 10600,
+        avg_essence_per_run: 250,
+        expected_runs_to_full: 42,
+        note: "Roguelite 常规区间 30-50 局。低于 25 局说明天赋太便宜，内容撑不住",
+    ),
+
+    // ── 禁止项（CI 扫描）───────────────────────────────────
+    forbidden_effects: [
+        "任何 stat_mult / stat_bonus 类字段",
+        "任何百分比属性加成（如 atk_pct、hp_pct）",
+        "任何直接提升战力的效果",
+        "每日首胜 / 连续登录奖励",
+    ],
+    allowed_effect_kinds: [
+        "GrantXxx(数量)",        // 增加数量：候选、槽位、次数、资源
+        "UnlockXxx",             // 解锁规则或能力
+        "TradeXxxForYyy(...)",   // 资源互换（唯一允许的"代价"型）
+    ],
+)

@@ -1,0 +1,126 @@
+// config/economy.ron
+// 三货币投放与回收
+// 对应文档：docs/05-经济与局外成长.md
+// 铁律：三种货币无交叉购买。任意货币只能买一类东西，否则出现套利。
+
+(
+    schema_version: 1,
+
+    currencies: [
+        (
+            id: "faith",
+            name: "香火",
+            scope: InRun,
+            sole_use: "只买等级（按比例分配给神祇）",
+            reset_on_run_end: true,
+            cross_purchase_allowed: false,
+        ),
+        (
+            id: "forge_stone",
+            name: "淬炼石",
+            scope: InRun,
+            sole_use: "只买装备升阶",
+            reset_on_run_end: true,
+            cross_purchase_allowed: false,
+        ),
+        (
+            id: "essence",
+            name: "神格",
+            scope: Meta,
+            sole_use: "只买局外天赋与符文",
+            reset_on_run_end: false,
+            cross_purchase_allowed: false,
+        ),
+    ],
+
+    // ── 香火 ───────────────────────────────────────────────
+    faith: (
+        // 第 k 波 = 500 + 100 × (k-1)
+        wave_formula: (base: 500, per_wave: 100),
+        wave_total_range: [9000, 13500],   // 18-27 波
+        room_rewards: (
+            battle: 500,
+            elite: 800,
+            boss: 1500,
+        ),
+        run_total: 58500,
+        // 与 grades.ron 的 300 级累计需求 58305 锚定
+        anchor_note: "单局香火 ≈ 300 级的累计需求。这是【钱的上限】",
+        sink: (
+            level_up: "按 faith_split 自动分配，不消耗整备点",
+            overflow_to_forge: 20,          // 全员满级时 20:1 转淬炼石
+        ),
+        does_not_buy: [Tag, God, Gear],     // 这些只花整备点
+    ),
+
+    // ── 淬炼石 ─────────────────────────────────────────────
+    forge_stone: (
+        room_rewards: (
+            elite: 350,
+            boss: 150,
+            event_option: 150,
+        ),
+        run_total: 1800,
+        // 对照 equipment.ron 的 T5 累计 1500
+        budget_note: "1800 卡在【养满一件 T5 = 1500】与【铺三件 T3 = 600】之间，这是装备层取舍的来源",
+        sink: (
+            tier_up: [50, 150, 400, 900],   // T1→T2, T2→T3, T3→T4, T4→T5
+        ),
+    ),
+
+    // ── 神格 ───────────────────────────────────────────────
+    essence: (
+        // 结算公式：房间数×8 + 精英数×15 + Boss数×40 + 通关100
+        per_room: 8,
+        per_elite: 15,
+        per_boss: 40,
+        clear_bonus: 100,
+
+        examples: [
+            (progress: "第 1 房陨落",   essence: 8),
+            (progress: "幕一通关",      essence: 95),
+            (progress: "幕二通关",      essence: 190),
+            (progress: "全通",          essence: 385),
+        ],
+
+        modifiers: (
+            altar_room: 2.0,               // 献祭房当次结算 ×2
+            ascension: [1.0, 1.5, 2.0, 2.8, 3.8, 5.0],
+            first_clear_per_ascension: 200, // 一次性，不重复
+        ),
+
+        // 明确不设的项目
+        forbidden_sources: [
+            "每日首胜",
+            "连续登录",
+            "限时活动",
+        ],
+        forbidden_reason: "会把 Roguelite 变成打卡游戏",
+    ),
+
+    // ── 商店（只花整备点，不花货币）─────────────────────────
+    shop: (
+        candidates: 3,
+        cost: "1 PrepPoint（含刷新）",
+        does_not_cost_faith: true,
+        no_duplicate_tag_id: true,         // 同一次刷新内词条不重复
+        reroll: "整备点购买时自动刷新",
+    ),
+
+    // ── 整备点（唯一动作货币）───────────────────────────────
+    prep_point: (
+        per_turn: 1,
+        accumulates: false,
+        exception: "装备升阶与等级提升不消耗整备点？—— 装备升阶【消耗】，等级提升【不消耗】",
+        note: "等级提升不消耗整备点的理由：它不改变阵容结构，只是数值推进",
+    ),
+
+    // ── 经济自检（CI 断言）─────────────────────────────────
+    assertions: [
+        (id: "no_cross_purchase", check: "任意货币的 sink 与另一货币的 sink 无交集"),
+        (id: "faith_anchored_to_lv300", check: "|run_total - xp_cumulative(300)| < 3000"),
+        (id: "stone_anchored_to_t5", check: "t5_cumulative <= forge_stone.run_total <= t5_cumulative * 1.27"),
+        (id: "essence_only_permanent", check: "currencies 中 scope=Meta 的条目数 == 1"),
+        (id: "no_daily_rewards", check: "forbidden_sources 未出现在任何 faucet 中"),
+    ],
+)

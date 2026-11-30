@@ -1,0 +1,431 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>万神黄昏 · 数值速查</title>
+<style>
+  :root{
+    --bg:#0f1115; --surface:#171a21; --surface2:#1e222b; --border:#2a2f3a;
+    --text:#e6e8ec; --muted:#8b93a3; --dim:#5d6472;
+    --accent:#c9a227; --accent-dim:#8a6f1a;
+    --red:#d9534f; --green:#4a8f5f; --blue:#4a7fb5; --purple:#8b6bb1;
+    --mono:ui-monospace,"Cascadia Code","Consolas","SF Mono",monospace;
+  }
+  @media (prefers-color-scheme: light){
+    :root{
+      --bg:#f6f5f2; --surface:#ffffff; --surface2:#faf9f6; --border:#e0ddd6;
+      --text:#1d1f24; --muted:#6b7280; --dim:#9aa1ad;
+      --accent:#8a6f1a; --accent-dim:#c9a227;
+      --red:#b3443f; --green:#3d7550; --blue:#3a6591; --purple:#6f5090;
+    }
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{
+    background:var(--bg); color:var(--text);
+    font-family:system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;
+    font-size:14px; line-height:1.6; padding:32px 20px 80px;
+  }
+  .wrap{max-width:1180px;margin:0 auto}
+  header{border-bottom:2px solid var(--accent);padding-bottom:16px;margin-bottom:28px}
+  h1{font-size:22px;font-weight:600;letter-spacing:.04em}
+  h1 span{color:var(--accent)}
+  .sub{color:var(--muted);font-size:13px;margin-top:6px}
+  h2{font-size:15px;font-weight:600;margin:32px 0 12px;padding-left:10px;
+     border-left:3px solid var(--accent);letter-spacing:.03em}
+  .note{color:var(--muted);font-size:12.5px;margin:8px 0 12px}
+
+  .grid{display:grid;gap:14px}
+  .g2{grid-template-columns:repeat(auto-fit,minmax(320px,1fr))}
+  .g3{grid-template-columns:repeat(auto-fit,minmax(230px,1fr))}
+
+  .card{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:16px}
+  .card h3{font-size:12px;font-weight:600;color:var(--muted);letter-spacing:.08em;
+           text-transform:uppercase;margin-bottom:10px}
+
+  pre{font-family:var(--mono);font-size:12.5px;line-height:1.75;color:var(--text);
+      background:var(--surface2);border:1px solid var(--border);border-radius:6px;
+      padding:12px 14px;overflow-x:auto}
+  pre .k{color:var(--accent)}
+  pre .c{color:var(--dim)}
+
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th{text-align:left;font-weight:600;color:var(--muted);font-size:11.5px;
+     letter-spacing:.06em;text-transform:uppercase;
+     padding:8px 10px;border-bottom:1px solid var(--border);white-space:nowrap}
+  td{padding:7px 10px;border-bottom:1px solid var(--border);font-variant-numeric:tabular-nums}
+  tr:last-child td{border-bottom:none}
+  tbody tr:hover{background:var(--surface2)}
+  td.num{font-family:var(--mono);text-align:right;font-size:12.5px}
+  th.num{text-align:right}
+  .mono{font-family:var(--mono);font-size:12.5px}
+  .hi{color:var(--accent);font-weight:600}
+  .ok{color:var(--green)}
+  .bad{color:var(--red)}
+  .warn{color:#c98a27}
+
+  .pill{display:inline-block;font-size:11px;padding:1px 7px;border-radius:10px;
+        border:1px solid var(--border);color:var(--muted);font-family:var(--mono)}
+
+  /* 计算器 */
+  .calc{background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:18px}
+  .row{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-bottom:14px}
+  .row label{font-size:12.5px;color:var(--muted);min-width:78px}
+  input[type=range]{flex:1;min-width:160px;accent-color:var(--accent)}
+  select,input[type=number]{
+    background:var(--surface);color:var(--text);border:1px solid var(--border);
+    border-radius:5px;padding:5px 9px;font-family:var(--mono);font-size:13px;
+  }
+  .val{font-family:var(--mono);font-size:15px;color:var(--accent);font-weight:600;
+       min-width:62px;text-align:right}
+  .result{display:flex;gap:24px;flex-wrap:wrap;align-items:baseline;
+          padding-top:14px;border-top:1px solid var(--border)}
+  .result .big{font-family:var(--mono);font-size:34px;font-weight:600;color:var(--accent);line-height:1}
+  .result .lbl{font-size:11.5px;color:var(--muted);letter-spacing:.06em}
+  .verdict{font-size:13px;margin-left:auto;text-align:right}
+  .verdict b{font-family:var(--mono)}
+
+  /* 矩阵热力 */
+  .mx td{text-align:center;font-family:var(--mono);font-size:12px}
+  .mx th:first-child{text-align:left}
+  .v100{background:color-mix(in srgb,var(--border) 45%,transparent);color:var(--muted)}
+  .v125{background:color-mix(in srgb,var(--accent) 26%,transparent);color:var(--text);font-weight:600}
+  .v075{background:color-mix(in srgb,var(--red) 18%,transparent);color:var(--text)}
+
+  /* 迷你曲线 */
+  .curve{background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:10px}
+  svg{display:block;width:100%;height:auto}
+
+  footer{margin-top:48px;padding-top:16px;border-top:1px solid var(--border);
+         color:var(--dim);font-size:12px}
+  code{font-family:var(--mono);font-size:12px;background:var(--surface2);
+       padding:1px 5px;border-radius:3px;border:1px solid var(--border)}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <h1>万神黄昏 <span>/</span> 数值速查</h1>
+  <div class="sub">Twilight of Pantheons · 单页速查 · 与 <code>config/*.ron</code> 同步 · 改动后跑 <code>python tools/verify_config.py</code></div>
+</header>
+
+<h2>1 · 核心公式</h2>
+<div class="grid g2">
+  <div class="card">
+    <h3>战力</h3>
+    <pre><span class="k">PV</span>        = 100 × LvMult(L) × SynergyMult + GearPV
+
+<span class="k">LvMult(L)</span> = 1
+          + 0.006 × (min(L, 99) − 1)
+          + 0.014 × clamp(L − 99,  0, 200)
+          + 0.025 × clamp(L − 299, 0, 200)
+          + 0.036 × clamp(L − 499, 0, 499)
+
+<span class="k">GearPV</span>    = Σ 单件当量  <span class="c">T1=50 T2=65 T3=88 T4=120 T5=170</span>
+<span class="k">SynergyMult</span> = 1.00 + 0.15×图腾格 + 共鸣/词条</pre>
+  </div>
+  <div class="card">
+    <h3>等级与战斗</h3>
+    <pre><span class="k">XP(L)</span>     = 15 + 1.2 × L
+<span class="k">累计(L)</span>   = 15(L−1) + 0.6L(L−1)
+
+<span class="k">MIT</span>       = EDEF / (EDEF + 300)     <span class="c">封顶 0.75</span>
+<span class="k">EDEF</span>      = DEF × (1 − PEN)
+<span class="k">DMG</span>       = ATK × (1 − MIT) × CRIT × SKILL × SUPP
+<span class="k">CRIT</span>      = 计数制：每 ceil(100/CR%) 次攻击中第 1 次
+<span class="k">SUPP</span>      = 3.0（目标等级 &lt; 自身 50%），Boss 免疫
+
+<span class="k">ATB</span>      += AS × 60 × dt，满 100 出手
+<span class="c">战斗层禁止任何随机数</span></pre>
+  </div>
+</div>
+
+<h2>2 · 战力计算器</h2>
+<div class="calc">
+  <div class="row">
+    <label>等级</label>
+    <input type="range" id="lv" min="1" max="999" value="400">
+    <span class="val" id="lvOut">400</span>
+  </div>
+  <div class="row">
+    <label>装备阶</label>
+    <select id="tier">
+      <option value="150">3×T1</option>
+      <option value="195">3×T2</option>
+      <option value="264" selected>3×T3</option>
+      <option value="360">3×T4</option>
+      <option value="510">3×T5</option>
+    </select>
+    <label style="min-width:auto">图腾/共鸣</label>
+    <select id="syn">
+      <option value="1.00">无（1.00）</option>
+      <option value="1.15">1 格图腾（1.15）</option>
+      <option value="1.20" selected>2 格图腾（1.20）</option>
+      <option value="1.30">图腾 + 共鸣（1.30）</option>
+    </select>
+  </div>
+  <div class="result">
+    <div>
+      <div class="lbl">当前战力 PV</div>
+      <div class="big" id="pv">—</div>
+    </div>
+    <div>
+      <div class="lbl">等级倍率</div>
+      <div class="big" id="mult" style="font-size:22px">—</div>
+    </div>
+    <div class="verdict" id="verdict">—</div>
+  </div>
+</div>
+<p class="note">判定基准：每房需求 = 敌人 PV × 1.15。计算器显示"能推进到第几房"。</p>
+
+<h2>3 · 十五房配平</h2>
+<div class="card" style="padding:6px 4px">
+<table>
+  <thead><tr>
+    <th>房</th><th>幕</th><th>类型</th>
+    <th class="num">E(n)</th><th class="num">系数</th>
+    <th class="num">敌人 PV</th><th class="num">需求 PV</th><th>通关参考配置</th>
+  </tr></thead>
+  <tbody id="rooms"></tbody>
+</table>
+</div>
+
+<h2>4 · 等级倍率曲线</h2>
+<div class="grid g2">
+  <div class="curve">
+    <svg viewBox="0 0 560 240" id="chart" role="img" aria-label="等级倍率曲线"></svg>
+  </div>
+  <div class="card">
+    <h3>锚点</h3>
+    <table>
+      <thead><tr><th>等级</th><th class="num">倍率</th><th class="num">相对 100 级</th><th>意义</th></tr></thead>
+      <tbody>
+        <tr><td>100</td><td class="num">1.61×</td><td class="num">1.00</td><td>解锁第 2 词条槽</td></tr>
+        <tr><td>200</td><td class="num">2.99×</td><td class="num">1.86</td><td>被动光环</td></tr>
+        <tr><td>300</td><td class="num hi">4.42×</td><td class="num">2.75</td><td class="hi">钱的上限（单局香火封顶）</td></tr>
+        <tr><td>500</td><td class="num">9.43×</td><td class="num">5.86</td><td>免死一次</td></tr>
+        <tr><td>700</td><td class="num">16.59×</td><td class="num">10.33</td><td>终局 Boss 通关线</td></tr>
+        <tr><td>999</td><td class="num hi">27.39×</td><td class="num">17.02</td><td class="hi">机制的上限</td></tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<h2>5 · 词条与神系软矩阵</h2>
+<div class="grid g2">
+  <div class="card" style="padding:6px 4px">
+    <table class="mx">
+      <thead><tr>
+        <th>词条</th><th>儒</th><th>释</th><th>道</th><th>北欧</th><th>印度</th><th>新大陆</th>
+      </tr></thead>
+      <tbody>
+        <tr><td>显圣</td><td class="v100">1.00</td><td class="v100">1.00</td><td class="v100">1.00</td><td class="v100">1.00</td><td class="v125">1.25</td><td class="v100">1.00</td></tr>
+        <tr><td>供奉</td><td class="v125">1.25</td><td class="v100">1.00</td><td class="v100">1.00</td><td class="v100">1.00</td><td class="v100">1.00</td><td class="v100">1.00</td></tr>
+        <tr><td>神战</td><td class="v100">1.00</td><td class="v075">0.75</td><td class="v100">1.00</td><td class="v100">1.00</td><td class="v100">1.00</td><td class="v125">1.25</td></tr>
+        <tr><td>献祭</td><td class="v075">0.75</td><td class="v100">1.00</td><td class="v100">1.00</td><td class="v125">1.25</td><td class="v100">1.00</td><td class="v100">1.00</td></tr>
+        <tr><td>轮转</td><td class="v100">1.00</td><td class="v125">1.25</td><td class="v100">1.00</td><td class="v100">1.00</td><td class="v100">1.00</td><td class="v100">1.00</td></tr>
+        <tr><td>备战</td><td class="v100">1.00</td><td class="v100">1.00</td><td class="v125">1.25</td><td class="v100">1.00</td><td class="v100">1.00</td><td class="v100">1.00</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="card">
+    <h3>三流派拓扑</h3>
+    <table>
+      <thead><tr><th>流派</th><th>拓扑</th><th class="num">牌数</th><th class="num">成型</th><th>断链点</th></tr></thead>
+      <tbody>
+        <tr><td>三分倒转</td><td>链式闭环</td><td class="num">7</td><td class="num">房 7–8</td><td>缺轮转即断</td></tr>
+        <tr><td>大河韩信</td><td>星型集中</td><td class="num">7</td><td class="num">房 5–6</td><td>主神被秒即崩</td></tr>
+        <tr><td>养猪流</td><td>延迟引爆</td><td class="num">5</td><td class="num">房 6</td><td>前期暴毙</td></tr>
+      </tbody>
+    </table>
+    <p class="note" style="margin-top:10px">词条槽：每神祇初始 1 个，<b>100 级解锁第 2 个</b>。上阵 6 人 → 6~12 槽。</p>
+  </div>
+</div>
+
+<h2>6 · 装备 T1–T5</h2>
+<div class="grid g2">
+  <div class="card" style="padding:6px 4px">
+    <table>
+      <thead><tr>
+        <th>阶</th><th class="num">属性倍率</th><th class="num">特效倍率</th>
+        <th class="num">升阶消耗</th><th class="num">累计</th><th class="num">单件 PV</th><th>解锁</th>
+      </tr></thead>
+      <tbody>
+        <tr><td>T1</td><td class="num">1.00</td><td class="num">1.00</td><td class="num">—</td><td class="num">—</td><td class="num">50</td><td>铸造即得</td></tr>
+        <tr><td>T2</td><td class="num">1.30</td><td class="num">1.10</td><td class="num">50</td><td class="num">50</td><td class="num">65</td><td>—</td></tr>
+        <tr><td>T3</td><td class="num">1.75</td><td class="num">1.25</td><td class="num">150</td><td class="num">200</td><td class="num">88</td><td>特效强化</td></tr>
+        <tr><td>T4</td><td class="num">2.40</td><td class="num">1.45</td><td class="num">400</td><td class="num">600</td><td class="num">120</td><td>第二特效</td></tr>
+        <tr><td>T5</td><td class="num hi">3.40</td><td class="num">1.80</td><td class="num">900</td><td class="num hi">1500</td><td class="num hi">170</td><td>神器觉醒</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="card">
+    <h3>单局预算：1500 – 1800 淬炼石</h3>
+    <table>
+      <thead><tr><th>策略</th><th>配置</th><th class="num">花费</th><th class="num">三件 PV</th></tr></thead>
+      <tbody>
+        <tr><td>集中</td><td>1×T5 + 2×T1</td><td class="num">1500</td><td class="num">270</td></tr>
+        <tr><td>均衡</td><td>3×T3</td><td class="num">600</td><td class="num">264</td></tr>
+        <tr><td class="hi">主副</td><td>T4 + T3 + T2</td><td class="num">850</td><td class="num">273</td></tr>
+        <tr><td>深化</td><td>T4 + T4 + T3</td><td class="num">1400</td><td class="num">328</td></tr>
+        <tr><td class="bad">极限</td><td>T5 + T4 + T1</td><td class="num bad">2100</td><td class="num">—</td></tr>
+      </tbody>
+    </table>
+    <p class="note" style="margin-top:10px">"极限"策略预算不足，<b>刻意不可达</b>——否则装备层没有取舍。</p>
+  </div>
+</div>
+
+<h2>7 · 三条不可动的红线</h2>
+<div class="grid g3">
+  <div class="card">
+    <h3>P1 决策稀缺</h3>
+    <p style="font-size:13px;color:var(--muted)">每回合只有 <b class="hi">1 个整备点</b>，五选一。不用即作废，不累积。给 2 点就会从自走棋滑向微操 RPG。</p>
+  </div>
+  <div class="card">
+    <h3>P5 局外不越权</h3>
+    <p style="font-size:13px;color:var(--muted)">天赋树 <b class="hi">零数值加成</b>，只解锁候选数、槽位、重 roll、符文。出现"攻击 +10%"即破坏 Roguelite 公平开局。</p>
+  </div>
+  <div class="card">
+    <h3>裁决 C 无双乘区</h3>
+    <p style="font-size:13px;color:var(--muted)">战力 = 基础 × <b>等级倍率（乘法）</b> + <b>装备固定值（加法）</b>。两个乘区同时存在，第 500 级就崩。</p>
+  </div>
+</div>
+
+<footer>
+  数据源：<code>config/tags.ron</code> · <code>equipment.ron</code> · <code>grades.ron</code> · <code>rooms.ron</code> · <code>enemies.ron</code> · <code>economy.ron</code> · <code>meta.ron</code><br>
+  完整设计见 <code>docs/00–08</code>。证据等级 <b>L0</b>：本页所有数字为可测试的设计假设，非已验证结论。
+</footer>
+
+</div>
+
+<script>
+const ROOMS = [
+  [1,1,"战斗",100,1.0,100,115,"Lv100 + 3×T1"],
+  [2,1,"战斗",119,1.0,119,137,"Lv110 + 3×T1"],
+  [3,1,"精英",142,1.4,198,228,"Lv130 + 3×T2"],
+  [4,1,"非战斗",169,0,0,0,"—"],
+  [5,1,"BOSS",201,1.5,301,346,"Lv150 + 3×T2"],
+  [6,2,"战斗",240,1.0,240,276,"Lv200 + 3×T2"],
+  [7,2,"战斗",286,1.0,286,329,"Lv230 + 3×T3"],
+  [8,2,"精英",340,1.4,476,547,"Lv300 + 3×T3"],
+  [9,2,"非战斗",405,0,0,0,"—"],
+  [10,2,"BOSS",481,1.5,722,830,"Lv400 + 3×T3"],
+  [11,3,"战斗",560,1.0,560,644,"Lv450 + 3×T3"],
+  [12,3,"战斗",666,1.0,666,766,"Lv500 + 3×T4"],
+  [13,3,"精英",793,1.4,1110,1277,"Lv550 + 3×T4"],
+  [14,3,"非战斗",944,0,0,0,"—"],
+  [15,3,"BOSS",1123,1.5,1685,1938,"Lv700 + 3×T4"]
+];
+
+function levelMult(lv){
+  let m = 1;
+  m += 0.006 * (Math.min(lv,99) - 1);
+  m += 0.014 * Math.max(0, Math.min(lv - 99, 200));
+  m += 0.025 * Math.max(0, Math.min(lv - 299, 200));
+  m += 0.036 * Math.max(0, Math.min(lv - 499, 499));
+  return m;
+}
+
+// ── 房间表 ──
+const tbody = document.getElementById("rooms");
+tbody.innerHTML = ROOMS.map(r => {
+  const isBoss = r[2] === "BOSS", isElite = r[2] === "精英", skip = r[5] === 0;
+  const cls = isBoss ? " style='background:color-mix(in srgb,var(--red) 10%,transparent)'"
+            : isElite ? " style='background:color-mix(in srgb,var(--purple) 8%,transparent)'" : "";
+  return `<tr${cls}>
+    <td class="mono">${r[0]}</td>
+    <td class="mono" style="color:var(--muted)">${r[1]}</td>
+    <td>${isBoss ? '<b class="bad">BOSS</b>' : isElite ? '<b style="color:var(--purple)">精英</b>' : r[2]}</td>
+    <td class="num">${skip ? "—" : r[3]}</td>
+    <td class="num" style="color:var(--muted)">${skip ? "—" : "×"+r[4].toFixed(1)}</td>
+    <td class="num">${skip ? "—" : r[5]}</td>
+    <td class="num" style="color:${isBoss?'var(--red)':'var(--text)'}">${skip ? "—" : "<b>"+r[6]+"</b>"}</td>
+    <td style="color:var(--muted);font-size:12px">${r[7]}</td>
+  </tr>`;
+}).join("");
+
+// ── 计算器 ──
+const $lv = document.getElementById("lv"), $tier = document.getElementById("tier"),
+      $syn = document.getElementById("syn"), $pv = document.getElementById("pv"),
+      $mult = document.getElementById("mult"), $verdict = document.getElementById("verdict"),
+      $lvOut = document.getElementById("lvOut");
+
+function update(){
+  const lv = +$lv.value, gear = +$tier.value, syn = +$syn.value;
+  const m = levelMult(lv);
+  const pv = 100 * m * syn + gear;
+  $lvOut.textContent = lv;
+  $pv.textContent = Math.round(pv);
+  $mult.textContent = m.toFixed(2) + "×";
+
+  const cleared = ROOMS.filter(r => r[6] > 0 && r[6] <= pv);
+  const last = cleared.length ? cleared[cleared.length-1][0] : 0;
+  const next = ROOMS.find(r => r[6] > pv && r[6] > 0);
+
+  let txt;
+  if (last === 0) txt = '<span class="bad">无法通过第 1 房</span>';
+  else if (!next) txt = '<span class="ok"><b>可通关全部 15 房</b></span>';
+  else txt = `可通过到 <b class="hi">房 ${last}</b><br><span style="color:var(--muted);font-size:12px">下一关（房 ${next[0]}）还需 <b>${Math.ceil(next[6]-pv)}</b> PV</span>`;
+  $verdict.innerHTML = txt;
+}
+[$lv, $tier, $syn].forEach(el => el.addEventListener("input", update));
+update();
+
+// ── 曲线 ──
+(function(){
+  const W = 560, H = 240, P = {l:44, r:14, t:14, b:28};
+  const iw = W - P.l - P.r, ih = H - P.t - P.b;
+  const maxY = 28, maxX = 1000;
+  const px = lv => P.l + (lv / maxX) * iw;
+  const py = v => P.t + ih - (v / maxY) * ih;
+
+  let d = "";
+  for (let lv = 1; lv <= 999; lv += 3){
+    const v = levelMult(lv);
+    d += (d ? "L" : "M") + px(lv).toFixed(1) + "," + py(v).toFixed(1);
+  }
+
+  const marks = [
+    [100,"1.61"], [200,"2.99"], [300,"4.42"],
+    [500,"9.43"], [700,"16.59"], [999,"27.39"]
+  ];
+
+  let grid = "";
+  for (let v = 0; v <= 28; v += 7){
+    grid += `<line x1="${P.l}" y1="${py(v)}" x2="${W-P.r}" y2="${py(v)}"
+             stroke="var(--border)" stroke-width="1"/>`;
+    grid += `<text x="${P.l-8}" y="${py(v)+3.5}" text-anchor="end"
+             font-size="10" fill="var(--dim)" font-family="var(--mono)">${v}×</text>`;
+  }
+  let xlab = "";
+  [1,200,400,600,800,999].forEach(t => {
+    xlab += `<text x="${px(t)}" y="${H-8}" text-anchor="middle"
+             font-size="10" fill="var(--dim)" font-family="var(--mono)">${t}</text>`;
+  });
+  // 分段跳变竖线
+  let seg = "";
+  [100,300,500].forEach(lv => {
+    seg += `<line x1="${px(lv)}" y1="${P.t}" x2="${px(lv)}" y2="${P.t+ih}"
+            stroke="var(--accent)" stroke-width="1" stroke-dasharray="3 3" opacity=".45"/>`;
+  });
+  let dots = marks.map(([lv,lab]) =>
+    `<circle cx="${px(lv)}" cy="${py(levelMult(lv))}" r="3" fill="var(--accent)"/>
+     <text x="${px(lv)+6}" y="${py(levelMult(lv))-6}" font-size="9.5"
+           fill="var(--accent)" font-family="var(--mono)">${lab}×</text>`
+  ).join("");
+
+  document.getElementById("chart").innerHTML = `
+    <defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="var(--accent)" stop-opacity=".28"/>
+      <stop offset="100%" stop-color="var(--accent)" stop-opacity="0"/>
+    </linearGradient></defs>
+    ${grid}${seg}
+    <path d="${d}L${px(999)},${py(0)}L${px(1)},${py(0)}Z" fill="url(#g)"/>
+    <path d="${d}" fill="none" stroke="var(--accent)" stroke-width="2"
+          stroke-linejoin="round"/>
+    ${dots}${xlab}`;
+})();
+</script>
+</body>
+</html>

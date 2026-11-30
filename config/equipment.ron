@@ -1,0 +1,117 @@
+// config/equipment.ron
+// 6 基础件 → 定向铸造 → 20 成装 → T1-T5 淬炼
+// 对应文档：docs/04-装备系统.md
+// 约束：每神祇 3 槽不分类型；同名不叠加；铸造不可回退；同系共鸣需三件同神系
+
+(
+    schema_version: 1,
+
+    // ── 六种基础件 ─────────────────────────────────────────
+    materials: [
+        (id: "meteor",     name: "陨铁", stat: Atk,      base: 30,  forge_dirs: 4, drops: ["battle", "elite"]),
+        (id: "starsand",   name: "星砂", stat: Mag,      base: 30,  forge_dirs: 4, drops: ["battle", "event"]),
+        (id: "divinewood", name: "神木", stat: Hp,       base: 200, forge_dirs: 3, drops: ["elite", "shop"]),
+        (id: "frostiron",  name: "玄冰", stat: Def,      base: 20,  forge_dirs: 3, drops: ["battle", "shop"]),
+        (id: "thunder",    name: "雷髓", stat: CritRate, base: 5,   forge_dirs: 3, drops: ["elite", "event"]),
+        (id: "moonlight",  name: "月华", stat: Cdr,      base: 5,   forge_dirs: 3, drops: ["event", "shop"]),
+    ],
+
+    // ── 二十件成装 ─────────────────────────────────────────
+    // effect 中一切"概率"已改写为计数制（见 docs/02 §1）
+    gear: [
+        // 陨铁系（物理输出）
+        (id: "blade_pojun",   name: "破军", material: "meteor", stat: Atk, t1: 75, pantheon: Norse,
+         effect: "每 4 次攻击必暴击；暴伤 +50%", effect2: "每 3 次攻击必暴击", pv_t1: 50),
+        (id: "blade_shishen", name: "弑神", material: "meteor", stat: Atk, t1: 75, pantheon: Vedic,
+         effect: "对等级高于自身的目标伤害 +40%", effect2: "该加成提升至 +70%", pv_t1: 50),
+        (id: "blade_zhanye",  name: "斩业", material: "meteor", stat: Atk, t1: 75, pantheon: Buddhist,
+         effect: "对生命 <30% 目标必定击杀（无视防御）", effect2: "阈值提升至 45%", pv_t1: 50),
+        (id: "blade_zhuri",   name: "逐日", material: "meteor", stat: Atk, t1: 75, pantheon: NewWorld,
+         effect: "攻速 +40%；每 3 击追加 1 次 60% 伤害", effect2: "追加伤害提升至 100%", pv_t1: 50),
+
+        // 星砂系（法术输出）
+        (id: "tome_tianshu",  name: "天书", material: "starsand", stat: Mag, t1: 75, pantheon: Confucian,
+         effect: "技能伤害 +35%", effect2: "该加成提升至 +60%", pv_t1: 50),
+        (id: "tome_fentian",  name: "焚天", material: "starsand", stat: Mag, t1: 75, pantheon: Norse,
+         effect: "技能命中附加灼烧（3% 最大生命/回合，3 回合）", effect2: "灼烧可叠 2 层", pv_t1: 50),
+        (id: "tome_guanxing", name: "观星", material: "starsand", stat: Mag, t1: 75, pantheon: Daoist,
+         effect: "冷却 -30%", effect2: "冷却 -45%", pv_t1: 50),
+        (id: "tome_shehun",   name: "摄魂", material: "starsand", stat: Mag, t1: 75, pantheon: Buddhist,
+         effect: "法术吸血 25%", effect2: "法术吸血 40%", pv_t1: 50),
+
+        // 神木系（生存）
+        (id: "armor_busimu",      name: "不死木", material: "divinewood", stat: Hp, t1: 500, pantheon: Daoist,
+         effect: "每秒回复 2% 最大生命", effect2: "每秒回复 3.5%", pv_t1: 50),
+        (id: "armor_fanshang",    name: "反伤甲", material: "divinewood", stat: Hp, t1: 500, pantheon: Norse,
+         effect: "受击反弹 30% 伤害", effect2: "反弹 45%", pv_t1: 50),
+        (id: "armor_shengmingshu",name: "生命树", material: "divinewood", stat: Hp, t1: 500, pantheon: Vedic,
+         effect: "开局护盾 = 20% 最大生命；生命上限 +20%", effect2: "护盾提升至 35%", pv_t1: 50),
+
+        // 玄冰系（减伤）
+        (id: "guard_bingxin",  name: "冰心",   material: "frostiron", stat: Def, t1: 50, pantheon: Confucian,
+         effect: "减伤 15%；免疫首次控制", effect2: "减伤 22%", pv_t1: 50),
+        (id: "guard_xuanbing", name: "玄冰甲", material: "frostiron", stat: Def, t1: 50, pantheon: Norse,
+         effect: "每次受击使攻击者攻速 -30%（可叠 2 层）", effect2: "减速提升至 -45%", pv_t1: 50),
+        (id: "guard_jingbi",   name: "镜壁",   material: "frostiron", stat: Def, t1: 50, pantheon: Daoist,
+         effect: "反弹 40% 法术伤害", effect2: "反弹 60%", pv_t1: 50),
+
+        // 雷髓系（进攻节奏）
+        (id: "ring_leifa",  name: "雷罚", material: "thunder", stat: CritRate, t1: 12, pantheon: Vedic,
+         effect: "每次暴击使目标瘫痪 1 秒", effect2: "瘫痪 1.5 秒", pv_t1: 50),
+        (id: "ring_jifeng", name: "疾风", material: "thunder", stat: AtkSpeed, t1: 15, pantheon: NewWorld,
+         effect: "每 4 次受击免疫 1 次伤害", effect2: "每 3 次受击免疫 1 次", pv_t1: 50),
+        (id: "ring_pokong", name: "破空", material: "thunder", stat: Pen, t1: 30, pantheon: Buddhist,
+         effect: "无视 50% 防御", effect2: "无视 70% 防御", pv_t1: 50),
+
+        // 月华系（技能循环）
+        (id: "orb_yuelun",      name: "月轮",   material: "moonlight", stat: Cdr, t1: 10, pantheon: Daoist,
+         effect: "每 3 秒回蓝 30%（下个技能冷却 -30%）", effect2: "每 2 秒回蓝 30%", pv_t1: 50),
+        (id: "orb_jingshi",     name: "净世",   material: "moonlight", stat: Res, t1: 20, pantheon: Confucian,
+         effect: "免疫控制；每波净化 1 次负面", effect2: "净化 2 次", pv_t1: 50),
+        (id: "orb_lunhuijing",  name: "轮回镜", material: "moonlight", stat: Hp, t1: 300, pantheon: Buddhist,
+         effect: "免死 1 次，复活后 50% 血", effect2: "复活后 70% 血", pv_t1: 50),
+    ],
+
+    // ── 淬炼阶梯 ───────────────────────────────────────────
+    // cost 为"升到该阶"的消耗（非累计）
+    tiers: [
+        (tier: 1, stat_mult: 1.00, effect_mult: 1.00, cost: 0,    cumulative: 0,    unlock: "铸造即得"),
+        (tier: 2, stat_mult: 1.30, effect_mult: 1.10, cost: 50,   cumulative: 50,   unlock: ""),
+        (tier: 3, stat_mult: 1.75, effect_mult: 1.25, cost: 150,  cumulative: 200,  unlock: "特效强化一档"),
+        (tier: 4, stat_mult: 2.40, effect_mult: 1.45, cost: 400,  cumulative: 600,  unlock: "解锁第二特效（effect2）"),
+        (tier: 5, stat_mult: 3.40, effect_mult: 1.80, cost: 900,  cumulative: 1500, unlock: "神器觉醒（全屏特效）"),
+    ],
+
+    // ── 战力当量（PV）──────────────────────────────────────
+    // PV = 50 × stat_mult，取整
+    pv_by_tier: (t1: 50, t2: 65, t3: 88, t4: 120, t5: 170),
+
+    // ── 三槽规则 ───────────────────────────────────────────
+    slots: (
+        per_god: 3,
+        mixed_allowed: true,              // 不分武器/防具/功能
+        same_name_stacking: false,        // 同名不叠加
+        removable: true,                  // 可拆卸转移
+        forge_irreversible: true,         // 铸造不可回退
+    ),
+
+    // ── 同系共鸣（三件同神系）───────────────────────────────
+    resonance: {
+        "Confucian": "全队抗性 +10%",
+        "Buddhist":  "该神祇阵亡时，友方回复 20% 生命",
+        "Daoist":    "每回合回蓝 +20%",
+        "Norse":     "全队攻击 +15%",
+        "Vedic":     "技能伤害 +20%",
+        "NewWorld":  "香火获取 +20%",
+    },
+
+    // ── 神系适配加成 ───────────────────────────────────────
+    // 只作用于该件装备的固定值，不乘在总战力上
+    native_gear_bonus: 0.25,
+
+    // ── 单局预算参考 ───────────────────────────────────────
+    budget: (
+        forge_stones_per_run: [1500, 1800],
+        note: "T5 累计 1500 ⇒ 一局只能养满一件 T5，或铺三件 T3",
+    ),
+)

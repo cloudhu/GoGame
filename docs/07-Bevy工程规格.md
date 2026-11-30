@@ -1,0 +1,351 @@
+# 07 · Bevy 工程规格
+
+> 目标：让程序拿到本文就能起工程。API 以团队锁定的 Bevy 版本为准（0.15+），细节按实际 crate 版本调整。
+
+---
+
+## 1. 插件划分
+
+```
+TwilightPlugin (根)
+├── CorePlugin          State 机 / 时间 / 全局常量
+├── DataPlugin          .ron 加载 → Resource（启动时一次性）
+├── RunPlugin           单局生命周期、房间推进、神火
+├── BoardPlugin         九宫阵、图腾格、上阵
+├── GearPlugin          装备铸造、淬炼、共鸣
+├── TagPlugin           词条装配、触发链解析
+├── BattlePlugin        ATB、伤害、技能、胜负
+├── EconomyPlugin       香火 / 淬炼石 / 神格
+├── MetaPlugin          天赋树、符文、解锁
+├── UiPlugin            整备界面、战报
+├── VisualPlugin        3D 低模、Shader、特效
+└── SavePlugin          双存档分离、原子写
+```
+
+**每个 Plugin 只通过 Event / Resource 通信，不直接查询其他 Plugin 的组件。** 这条约束让 Vertical Slice 可以只装 4 个 Plugin 就跑。
+
+---
+
+## 2. 状态机
+
+```rust
+#[derive(States, Default, Clone, Eq, PartialEq, Hash, Debug)]
+enum AppState {
+    #[default] Boot,
+    Meta,        // 局外：天赋树、符文
+    Run,         // 单局
+}
+
+#[derive(SubStates, Default, Clone, Eq, PartialEq, Hash, Debug)]
+#[source(AppState = AppState::Run)]
+enum TurnPhase {
+    #[default] Shop,
+    Prepare,
+    Battle,
+    Settle,
+}
+
+#[derive(SubStates, Default, Clone, Eq, PartialEq, Hash, Debug)]
+#[source(AppState = AppState::Run)]
+enum RunFlow {
+    #[default] RoomSelect,   // 门选择
+    InRoom,                  // 房间内（TurnPhase 生效）
+    RunEnd,                  // 结算
+}
+```
+
+**`TurnPhase` 必须是 State 而不是 Resource 里的 enum 字段。** 用 State 才能用 `OnEnter` / `OnExit` 挂一次性系统，避免"每帧触发"的事故（04 §6 的备战淬炼就是这么踩坑的）。
+
+---
+
+## 3. 组件定义
+
+### 3.1 神祇
+
+```rust
+#[derive(Component)]
+struct God {
+    id: GodId,
+    pantheon: Pantheon,
+    rarity: Rarity,
+}
+
+#[derive(Component, Default)]
+struct GodLevel(u16);        // 1..=999
+
+impl GodLevel {
+    fn gain(&mut self, n: u16) { self.0 = (self.0 + n).min(999); }
+    fn mult(&self) -> f32 { level_mult(self.0) }
+}
+
+#[derive(Component)]
+struct Stats {
+    atk: f32, mag: f32, hp: f32, max_hp: f32,
+    def: f32, res: f32,
+    atk_speed: f32,       // 默认 0.80
+    crit_rate: f32,       // 计数制换算值
+    crit_dmg: f32,        // 默认 1.5
+    pen: f32, cdr: f32, heal_bonus: f32,
+}
+
+#[derive(Component)]
+struct BoardPos { row: u8, col: u8 }     // row/col ∈ 0..3
+
+#[derive(Component)]
+struct TagSlots(Vec<TagId>);             // 容量 1，Lv100 后 2
+
+#[derive(Component)]
+struct GearSlots([Option<Entity>; 3]);
+
+#[derive(Component)]
+struct TriggeredThisWave { mask: u16 }   // 每词条 1 bit，Settle 清空
+```
+
+### 3.2 战斗
+
+```rust
+#[derive(Component, Default)]
+struct Atb(f32);                          // 0..100
+
+#[derive(Component)]
+struct CritCounter { need: u32, count: u32 }
+
+#[derive(Component)]
+struct Skill { cd: f32, remaining: f32, rule: TargetRule }
+
+#[derive(Component)]
+struct Alive;                             // 死亡时移除
+```
+
+### 3.3 装备
+
+```rust
+#[derive(Component)]
+struct Gear {
+    material: Material,
+    forged_as: ForgeId,
+    tier: u8,          // 1..=5
+    refine: u32,
+    resonance: Option<Pantheon>,
+}
+```
+
+`refine` 与 `tier` 分开存（见 04 §7）——混成一个字段，单局回滚会计错账。
+
+---
+
+## 4. 资源定义
+
+```rust
+// ── 局内（单局结束即销毁）─────────────────────────
+#[derive(Resource, Default)]
+struct RunState {
+    room_index: u8,           // 1..=15
+    act: u8,                  // 1..=3
+    flame: u8,                // 神火，初始 3
+    faith: u32,               // 香火，清零
+    forge_stones: u32,        // 淬炼石，清零
+    prep_point: u8,           // 0 or 1
+    divine_uses: u8,          // 神力剩余次数（每遭遇 2）
+    faith_split: [u8; 4],     // 50/25/20/5
+    ascension: u8,            // 劫数
+}
+
+// ── 跨局（永久）─────────────────────────────────
+#[derive(Resource, Default)]
+struct MetaState {
+    essence: u32,             // 神格
+    talent_nodes: BTreeSet<TalentId>,
+    runes_owned: BTreeSet<RuneId>,
+    runes_equipped: Vec<RuneId>,
+    highest_ascension: u8,
+    stats: RunStats,
+}
+
+// ── 内容生成用 RNG（战斗层禁用）───────────────────
+#[derive(Resource)]
+struct ContentRng(ChaCha8Rng);
+```
+
+**`RunState` 与 `MetaState` 是两个独立 Resource，序列化到两个独立文件。** 单局回滚（重开、退出）只清 `RunState`。这是 Roguelite 最常见的数据事故来源。
+
+---
+
+## 5. RNG 边界（重要）
+
+| 层 | 允许 RNG | 说明 |
+|---|---|---|
+| 房间生成 | ✅ | 门候选、房间池抽取 |
+| 商店刷新 | ✅ | 3 个候选 |
+| 掉落 | ✅ | 权重表 |
+| 图腾格位置 | ✅ | 每房间 2 格 |
+| **战斗模拟** | ❌ **绝对禁止** | 暴击/闪避/触发全部是计数制 |
+| **等级/伤害结算** | ❌ | 确定性 |
+
+**CI 检查**：在 `BattlePlugin` 目录下搜索 `rand` / `random` / `thread_rng`，出现即 CI 失败。
+
+```rust
+// build.rs 或 CI 脚本
+// grep -rn "rand" src/battle/ && exit 1 || exit 0
+```
+
+---
+
+## 6. 系统调度
+
+```rust
+app.configure_sets(FixedUpdate, (
+    BattleInput,
+    AtbTick,
+    ActionSelect,
+    DamageCalc,
+    DamageApply,
+    DeathCheck,
+    TriggerResolve,
+).chain());
+```
+
+| Set | 职责 | 关键约束 |
+|---|---|---|
+| `AtbTick` | ATB 累加、判定出手者 | 同 ATB 值按行→列排序 |
+| `ActionSelect` | 目标选择（6 级优先级） | 全确定性 |
+| `DamageCalc` | 伤害公式 | 纯函数，可单测 |
+| `DamageApply` | 扣血、护盾、状态 | — |
+| `DeathCheck` | 移除 `Alive`，触发 `sacrifice` | — |
+| `TriggerResolve` | 触发链 BFS | `MAX_DEPTH=8`，每词条每波 1 次 |
+
+**全部在 `FixedUpdate`。** 渲染只在 `Update` 读快照，掉帧不影响战斗结果。
+
+### 6.1 备战淬炼的挂载点
+
+```rust
+app.add_systems(OnEnter(TurnPhase::Shop), resolve_prepare);
+
+fn resolve_prepare(
+    mut q: Query<(&GodLevel, &mut Gear, &ForgeDir), With<PrepareTag>>,
+    mut pool: ResMut<ArtifactPool>,
+) {
+    for (level, mut gear, dir) in q.iter_mut().take(2) {   // 上限 2 个备战位
+        let quality = 1 + level.0 / 100;
+        gear.refine += dir.0.quality_bonus(quality);
+    }
+}
+```
+
+**必须是 `OnEnter`，不能放在 `Update`。** 放 `Update` 里会每帧淬炼，装备瞬间拉满，T5 变成必达。
+
+**`ForgeDir` 必须由玩家输入**，不能给 `Default`。这是防挂机化的最后一道闸。
+
+---
+
+## 7. 数据加载
+
+```rust
+#[derive(Resource)]
+struct GameData {
+    tags: TagTable,          // config/tags.ron
+    gear: GearTable,         // config/equipment.ron
+    grades: GradeTable,      // config/grades.ron
+    rooms: RoomTable,        // config/rooms.ron
+    enemies: EnemyTable,     // config/enemies.ron
+    economy: EconomyTable,   // config/economy.ron
+    meta: MetaTable,         // config/meta.ron
+}
+
+fn load_data(mut commands: Commands, assets: Res<AssetServer>) {
+    commands.insert_resource(GameData {
+        tags:    assets.load("config/tags.ron"),
+        // ...
+    });
+}
+```
+
+**代码里不写死任何数值常数。** 只有 `MAX_DEPTH = 8` 这类安全阀可以是常量。
+
+---
+
+## 8. 存档
+
+```rust
+fn save_meta(meta: Res<MetaState>) {
+    let ron = ron::ser::to_string_pretty(&*meta, Default::default()).unwrap();
+    let tmp = "meta.ron.tmp";
+    std::fs::write(tmp, ron).unwrap();
+    std::fs::rename(tmp, "meta.ron").unwrap();     // 原子写
+}
+```
+
+| 文件 | 内容 | 丢失后果 |
+|---|---|---|
+| `meta.ron` | `MetaState` | 严重（玩家永久进度） |
+| `run.ron` | `RunState` | 轻微（只丢一局） |
+
+**保存时机**：房间结算后、陨落/通关时、元层购买后。**不要在战斗中每帧保存**。
+
+**原子写（tmp → rename）是必须的**：直接覆盖写入时崩溃会得到半截 JSON，玩家永久进度全毁。这是最容易忽略又最致命的一条。
+
+---
+
+## 9. 3D 与 Shader
+
+### 9.1 低模拼装
+
+| 部位 | 几何体 | 变化依据 |
+|---|---|---|
+| 躯干 | Cylinder | 神系决定高矮胖瘦 |
+| 头 | Sphere | — |
+| 冠 | Cone / Torus | 神系决定形状 |
+| 环（阵营标记） | Torus | 神系配色 |
+| 武器 | Box / Capsule | 词条决定 |
+
+全部用 **Instanced Mesh**，单场景 60+ 单位不掉帧。
+
+### 9.2 四组 Shader 参数
+
+```wgsl
+struct GodUniform {
+    rim_color: vec4<f32>,       // 神系主色
+    rim_intensity: f32,         // 升星阶跃：1.0 → 2.5 → 4.0
+    dissolve: f32,              // 献祭：0.0 → 1.0
+    dissolve_noise_scale: f32,
+    totem_glow: f32,            // 站在图腾格时
+    crush_overlay: f32,         // 999 神威：全屏后处理强度
+}
+```
+
+| 效果 | 触发 | 实现 |
+|---|---|---|
+| 升星阶跃 | 等级跨 100/200/300/500 阈值 | `rim_intensity` 阶跃 + `Transform::scale` 1.0→1.15→1.3 |
+| 献祭溶解 | 献祭词条触发 | `dissolve` 0→1 配合 noise 阈值裁切 + 边缘发光 |
+| 图腾光带 | 站在图腾格 | 地面 SDF 环，`smoothstep` 描边 |
+| 神威碾压 | 999 级击杀触发 | 全屏径向模糊 + 震屏 + `crush_overlay` |
+| 权柄光环 | 200 级解锁 | 环形 Mesh + 加法混合 |
+
+**Shader 参数必须从 `GodLevel` 派生，不能从 `tier` 派生**——两套等级（等级/装备阶）各管一层视觉，混用会让玩家看不懂"我现在强在哪"。
+
+---
+
+## 10. 性能预算
+
+| 项 | 目标 | 备注 |
+|---|---|---|
+| 单波单位数 | ≤ 24（12v12） | 超过需改抽象兵棋表现 |
+| `FixedUpdate` 单 tick | < 2ms | 触发链 BFS 是热点 |
+| 帧率 | 60 fps @ 1080p | 中端显卡 |
+| 内存 | < 800 MB | 低模 + 实例化 |
+| 启动加载 | < 3s | 7 个 .ron 一次性读 |
+
+**触发链 BFS 是最可能的热点**：一次链式爆发的深度 8、分叉 3，理论节点 3^8 = 6561。必须用 `Vec` 队列 + 去重，不能用递归。
+
+---
+
+## 11. 工程红线（PR 打回项）
+
+1. 战斗模块出现 `rand` → 打回
+2. `TurnPhase` 用 bool 而非 State → 打回
+3. `RunState` 与 `MetaState` 合并为一个 Resource → 打回
+4. 塔层出现 `stat *= 1.x` 的属性乘算（违反裁决 C）→ 打回
+5. 数值常数写死在 Rust 里 → 打回
+6. 存档非原子写 → 打回
+7. 触发链递归实现 → 打回
+8. 天赋 `effect` 出现 `Float` 字段 → 打回

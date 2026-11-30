@@ -1,0 +1,118 @@
+// config/enemies.ron
+// 敌人强度曲线、单位构成、三幕词条
+// 对应文档：docs/06-数值总表.md §3
+// 公式：E(n) = base_act × 1.19^(slot-1) × type_coeff
+// 玩家需求 = E(n) × 1.15
+
+(
+    schema_version: 1,
+
+    // ── 曲线参数 ───────────────────────────────────────────
+    curve: (
+        growth: 1.19,                     // 每幕内每个位次的增长倍率
+        player_headroom: 1.15,            // 玩家需求的余量
+        type_coeff: {
+            "battle": 1.0,
+            "elite": 1.4,
+            "boss": 1.5,
+        },
+    ),
+
+    // ── 逐房敌人战力（预计算，供策划直接查）─────────────────
+    // 单一数据源：改 curve 参数后必须重跑生成本表
+    rooms: [
+        (room: 1,  act: 1, slot: 1, type: "battle", base: 100,  coeff: 1.0, pv: 100,  need: 115),
+        (room: 2,  act: 1, slot: 2, type: "battle", base: 119,  coeff: 1.0, pv: 119,  need: 137),
+        (room: 3,  act: 1, slot: 3, type: "elite",  base: 142,  coeff: 1.4, pv: 198,  need: 228),
+        (room: 4,  act: 1, slot: 4, type: "none",   base: 169,  coeff: 0.0, pv: 0,    need: 0),
+        (room: 5,  act: 1, slot: 5, type: "boss",   base: 201,  coeff: 1.5, pv: 301,  need: 346),
+
+        (room: 6,  act: 2, slot: 1, type: "battle", base: 240,  coeff: 1.0, pv: 240,  need: 276),
+        (room: 7,  act: 2, slot: 2, type: "battle", base: 286,  coeff: 1.0, pv: 286,  need: 329),
+        (room: 8,  act: 2, slot: 3, type: "elite",  base: 340,  coeff: 1.4, pv: 476,  need: 547),
+        (room: 9,  act: 2, slot: 4, type: "none",   base: 405,  coeff: 0.0, pv: 0,    need: 0),
+        (room: 10, act: 2, slot: 5, type: "boss",   base: 481,  coeff: 1.5, pv: 722,  need: 830),
+
+        (room: 11, act: 3, slot: 1, type: "battle", base: 560,  coeff: 1.0, pv: 560,  need: 644),
+        (room: 12, act: 3, slot: 2, type: "battle", base: 666,  coeff: 1.0, pv: 666,  need: 766),
+        (room: 13, act: 3, slot: 3, type: "elite",  base: 793,  coeff: 1.4, pv: 1110, need: 1277),
+        (room: 14, act: 3, slot: 4, type: "none",   base: 944,  coeff: 0.0, pv: 0,    need: 0),
+        (room: 15, act: 3, slot: 5, type: "boss",   base: 1123, coeff: 1.5, pv: 1685, need: 1938),
+    ],
+
+    // ── 单位构成 ───────────────────────────────────────────
+    // 波内总 PV = 该房间的 pv；个体 PV = 总 PV / 单位数
+    composition: [
+        (type: "battle", act: 1, units: 4, layout: Even),
+        (type: "battle", act: 2, units: 5, layout: Even),
+        (type: "battle", act: 3, units: 6, layout: Even),
+
+        // 精英：1 主 + 2 卫
+        (type: "elite", act: 1, units: 3, layout: EliteLed(pct_main: 0.50, pct_escort: 0.25)),
+        (type: "elite", act: 2, units: 3, layout: EliteLed(pct_main: 0.50, pct_escort: 0.25)),
+        (type: "elite", act: 3, units: 3, layout: EliteLed(pct_main: 0.50, pct_escort: 0.25)),
+
+        // BOSS：1 Boss + 3 护卫，护卫占用我方攻击次数，让"击杀溢出"有价值
+        (type: "boss", act: 1, units: 4, layout: BossLed(pct_boss: 0.70, pct_guard: 0.10)),
+        (type: "boss", act: 2, units: 4, layout: BossLed(pct_boss: 0.70, pct_guard: 0.10)),
+        (type: "boss", act: 3, units: 4, layout: BossLed(pct_boss: 0.70, pct_guard: 0.10)),
+    ],
+
+    // ── 三幕敌人词条（赋予敌人行为特征，不改变数值）───────────
+    act_modifiers: [
+        (
+            act: 1,
+            name: "残响",
+            traits: [LowHp, NoHeal],
+            desc: "低血、无治疗，教学幕。让玩家先学会「站位决定生死」",
+        ),
+        (
+            act: 2,
+            name: "业障",
+            traits: [Healer, ShieldOnSpawn],
+            desc: "带治疗与开场护盾，逼迫玩家配置穿透与集火",
+        ),
+        (
+            act: 3,
+            name: "黄昏",
+            traits: [Reflect, ReviveOnce, AoE],
+            desc: "反弹、复活、群伤，专克单核流与纯肉盾",
+        ),
+    ],
+
+    // ── 三个 BOSS ──────────────────────────────────────────
+    bosses: [
+        (
+            room: 5,
+            name: "帷幕守卫",
+            pv: 301,
+            mechanic: "每 8 秒对前排造成 1 次沉默（2 秒）",
+            counter: "把技能型神祇放后排，或用冰心免疫首次控制",
+            teaches: "站位与免控的价值",
+        ),
+        (
+            room: 10,
+            name: "轮回之秤",
+            pv: 722,
+            mechanic: "每损失 25% 生命，召唤 2 个护卫（共 3 次）",
+            counter: "需要 AOE 或击杀溢出快速清场",
+            teaches: "清屏能力的重要性",
+        ),
+        (
+            room: 15,
+            name: "诸神黄昏 · 终局",
+            pv: 1685,
+            mechanic: "二阶段：玩家须主动献祭 1 个神祇换取全队等级 +80，否则 Boss 攻击 +100%",
+            counter: "这是主题的最终承载点——牺牲是唯一的路，不是可选项",
+            teaches: "P4（牺牲即资源）的收束",
+        ),
+    ],
+
+    // ── 超时判定 ───────────────────────────────────────────
+    timeout: (
+        seconds: 45,
+        resolution: CompareHpPercent,     // 剩余生命百分比高者胜
+        tie_result: Lose,                 // 相等判负（严格）
+        both_dead_result: Lose,
+    ),
+)

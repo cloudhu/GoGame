@@ -1,0 +1,180 @@
+// config/rooms.ron
+// 六类房间、15 房推进图、门候选项
+// 对应文档：docs/01-单局循环与房间.md
+// 结构原则：精英固定在位 3，BOSS 固定在位 5，保证敌人强度单调递增
+
+(
+    schema_version: 1,
+
+    // ── 六类房间 ───────────────────────────────────────────
+    room_types: [
+        (
+            id: "battle",
+            name: "战斗房",
+            waves: 3,
+            decision_type: None,
+            grants: [Faith, BasicGearForge],
+            reward: (faith: 500, forge_stones: 0, essence_mult: 1.0),
+            why_choose: "收益稳定、风险可控",
+            miss_out: "经济落后",
+        ),
+        (
+            id: "elite",
+            name: "精英房",
+            waves: 2,
+            decision_type: RiskPricing,
+            grants: [AdvancedGear, ForgeStones],
+            reward: (faith: 800, forge_stones: 350, essence_mult: 2.0),
+            why_choose: "打穿战力墙、拿质变件",
+            miss_out: "缺质变件",
+        ),
+        (
+            id: "event",
+            name: "事件房",
+            waves: 0,
+            decision_type: Narrative,
+            grants: [God, Tag, CursedGear],
+            reward: (faith: 0, forge_stones: 150, essence_mult: 1.0),
+            why_choose: "构筑分叉",
+            miss_out: "阵容单一",
+        ),
+        (
+            id: "shop",
+            name: "商店房",
+            waves: 0,
+            decision_type: Economy,
+            grants: [BuyWithPrepPoint],
+            reward: (faith: 0, forge_stones: 0, essence_mult: 0),
+            why_choose: "补短板、凑三合一",
+            miss_out: "凑不齐 3 张",
+        ),
+        (
+            id: "altar",
+            name: "献祭房",
+            waves: 0,
+            decision_type: SacrificePricing,
+            grants: [AltarSacrifice],
+            reward: (faith: 0, forge_stones: 0, essence_mult: 2.0),
+            why_choose: "全队等级 +50，长线投资",
+            miss_out: "局外进度慢",
+        ),
+        (
+            id: "oracle",
+            name: "神谕房",
+            waves: 0,
+            decision_type: RarePick,
+            grants: [GodChoice3],
+            reward: (faith: 0, forge_stones: 0, essence_mult: 0),
+            why_choose: "三选一强力神祇（必带本命词条）",
+            miss_out: "错过 C 位",
+        ),
+    ],
+
+    // ── 15 房推进图 ────────────────────────────────────────
+    // slot: 幕内位次 1..5；gate 表示该位为"门"（玩家二选一）
+    acts: [
+        (
+            act: 1,
+            base_power: 100,
+            slots: [
+                (slot: 1, fixed: "battle"),
+                (slot: 2, gate: ["battle", "event"]),
+                (slot: 3, fixed: "elite"),
+                (slot: 4, gate: ["shop", "altar"]),
+                (slot: 5, fixed: "boss"),
+            ],
+        ),
+        (
+            act: 2,
+            base_power: 240,
+            slots: [
+                (slot: 1, fixed: "battle"),
+                (slot: 2, gate: ["battle", "event"]),
+                (slot: 3, fixed: "elite"),
+                (slot: 4, gate: ["shop", "altar", "event"]),
+                (slot: 5, fixed: "boss"),
+            ],
+        ),
+        (
+            act: 3,
+            base_power: 560,
+            slots: [
+                (slot: 1, fixed: "battle"),
+                (slot: 2, gate: ["battle", "event"]),
+                (slot: 3, fixed: "elite"),
+                (slot: 4, gate: ["oracle", "shop"]),
+                (slot: 5, fixed: "boss"),
+            ],
+        ),
+    ],
+
+    // ── 不重复规则 ─────────────────────────────────────────
+    uniqueness: (
+        same_type_within_act: false,     // 同幕内同类房间不重复
+        altar_max_per_run: 2,
+        oracle_max_per_run: 1,
+        oracle_fixed_slot: (act: 3, slot: 4),
+    ),
+
+    // ── 整备点规则 ─────────────────────────────────────────
+    prep: (
+        points_per_turn: 1,
+        does_not_accumulate: true,        // 不用即作废，防止攒着一次性花
+        timeout_seconds: 20,
+        actions: [
+            (id: "buy",        cost: 1, note: "含刷新商店"),
+            (id: "move",       cost: 1, note: "移动 1 个单位"),
+            (id: "forge_dir",  cost: 1, note: "指定淬炼方向，无备战词条则不可选"),
+            (id: "tier_up",    cost: 1, note: "装备升阶 T→T+1"),
+            (id: "divine",     cost: 1, note: "释放神力"),
+        ],
+        divine_uses_per_encounter: 2,     // 跨波不重置
+    ),
+
+    // ── 神火（局内容错）────────────────────────────────────
+    flame: (
+        initial: 3,
+        cost_per_encounter_loss: 1,
+        on_zero: RunEnd,
+        retry_keeps_levels: true,         // 重打保留等级与装备
+        retry_keeps_gear: true,
+    ),
+
+    // ── 图腾格 ─────────────────────────────────────────────
+    totem: (
+        count_per_room: 2,
+        reroll_avoid_same_position: true,
+        pantheon_pool: "owned",           // 从本局已拥有的神系中抽
+        same_pantheon_bonus: 0.15,
+        no_penalty_on_mismatch: true,
+    ),
+
+    // ── 九宫阵位 ───────────────────────────────────────────
+    board: (
+        rows: 3,
+        cols: 3,
+        max_deployed: 6,
+        row_hit_weight: [3.0, 1.0, 0.5],  // 前/中/后，前排承伤是后排的 6 倍
+    ),
+
+    // ── 时间预算（用于 CI 断言）─────────────────────────────
+    time_budget: (
+        wave_seconds: 40,
+        wave_hard_cap: 45,
+        prep_seconds: 20,
+        room_interaction_seconds: 40,
+        gate_seconds: 10,
+        run_total_target: [20, 32],       // 分钟
+        waves_total_range: [18, 27],
+    ),
+
+    // ── 劫数（通关后难度阶梯）───────────────────────────────
+    ascension: [
+        (level: 0, enemy_mult: 1.00, rule: None,                          essence_mult: 1.0),
+        (level: 1, enemy_mult: 1.35, rule: EliteExtraWave,                essence_mult: 1.5),
+        (level: 2, enemy_mult: 1.70, rule: NoAltarRoom,                   essence_mult: 2.0),
+        (level: 3, enemy_mult: 2.10, rule: PrepPointHalved,               essence_mult: 2.8),
+        (level: 4, enemy_mult: 2.60, rule: FlameMinus1,                   essence_mult: 3.8),
+        (level: 5, enemy_mult: 3.20, rule: AllGodsStartAtLevel1,          essence_mult: 5.0),
+    ],
+)
