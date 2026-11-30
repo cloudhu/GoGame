@@ -26,6 +26,14 @@ use crate::data::GameData;
 /// 单格世界单位。与镜头距离配合，保证九宫占满视野但不溢出。
 pub const CELL: f32 = 2.2;
 
+/// 神像的基准缩放（**表现参数**）。
+///
+/// 由参考图的"角色高 / 格宽 ≈ 0.5"反推：原尺寸是 1.0，等于人跟格子一样高，
+/// 俯视时前后排会互相遮挡，站位就看不出来了。0.45 是叠了相机距离（11.4）之后的结果——
+/// 距离变远本身已经缩小了一次，这里再压一档让九格空地在俯视下同时可见，
+/// 同时保留等级带来的整体放大（×1.0 → ×1.35）的余地。
+pub const GOD_BASE_SCALE: f32 = 0.45;
+
 /// 上阵名单的三系（其余 5 个阵营待阵营选择系统落地后开放）。
 const ROSTER_PANTHEONS: [&str; 3] = ["Confucian", "Buddhist", "Daoist"];
 
@@ -125,7 +133,10 @@ impl Roster {
                 name: core.name.clone(),
                 pantheon: PantheonView::new(pantheon),
                 level: 1,
-                row: 0,
+                // 前排落在 row 1：row 0 是敌方阵列，row 2 是我方后排。
+                // 自走棋的惯例是"己方在近端、敌方在远端"，俯视时玩家的视线
+                // 从下往上推进，前排贴着敌人那一侧才符合直觉。
+                row: 1,
                 col: u8::try_from(col).expect("上阵名单不超过 3 列"),
             });
         }
@@ -165,7 +176,11 @@ impl BoardShape {
         }
     }
 
-    fn cell_center(&self, row: u8, col: u8) -> Vec3 {
+    /// 格心世界坐标。
+    ///
+    /// `pub`：战斗层要按 `BoardPos` 把敌方摆到同一套格心上，
+    /// 两套坐标系各算一次是"敌人偏移半格"这类 bug 的温床。
+    pub fn cell_center(&self, row: u8, col: u8) -> Vec3 {
         let half_col = (f32::from(self.cols) - 1.0) * 0.5;
         let half_row = (f32::from(self.rows) - 1.0) * 0.5;
         Vec3::new(
@@ -305,7 +320,9 @@ fn setup_board(
         let root = commands
             .spawn((
                 GodRoot { index },
-                Transform::from_translation(base),
+                // 初始就按基准缩放：`apply_level_visuals` 只在 `Roster` 变化时跑，
+                // 第一帧之前若不设，会闪一下"人跟格子一样高"的原尺寸。
+                Transform::from_translation(base).with_scale(Vec3::splat(GOD_BASE_SCALE)),
                 Visibility::default(),
             ))
             .id();
@@ -354,7 +371,7 @@ fn setup_board(
     // 选中环。Bevy 的 Torus 默认就平躺在 XZ 平面（轴沿 Y），
     // 不要再绕 X 轴转 90°——那样会把它立起来。
     commands.spawn((
-        Mesh3d(meshes.add(Torus::new(0.46, 0.58))),
+        Mesh3d(meshes.add(Torus::new(0.32, 0.42))),
         MeshMaterial3d(materials.add(StandardMaterial {
             base_color: Color::srgb(0.55, 0.85, 1.0),
             emissive: LinearRgba::rgb(0.35, 1.6, 2.6),
@@ -502,7 +519,7 @@ fn apply_level_visuals(
             continue;
         };
         let t = f32::from(god.level) / max_level;
-        transform.scale = Vec3::splat(1.0 + t * 0.35);
+        transform.scale = Vec3::splat(GOD_BASE_SCALE * (1.0 + t * 0.35));
         index_by_entity.insert(entity, root.index);
     }
 

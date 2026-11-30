@@ -395,6 +395,34 @@ impl Config {
                 "跨局货币应恰好 1 种，实际 {meta_count}"
             )));
         }
+
+        // 体力自检。这几条不是为了"防手滑"，而是三条会静默失效的语义：
+        // - start > max：上限形同虚设，UI 会显示"9/8"
+        // - per_turn == 0：回合推进后玩家永远动不了，但没有任何报错
+        // - max < start + per_turn：第一次恢复就被截断，"下回合 +N" 是假的
+        let st = &self.economy.stamina;
+        if st.start > st.max {
+            return Err(ConfigError::Validation(format!(
+                "体力起手 {} 超过上限 {}",
+                st.start, st.max
+            )));
+        }
+        if st.per_turn == 0 {
+            return Err(ConfigError::Validation(
+                "体力每回合恢复不能为 0（回合推进后会卡死）".to_string(),
+            ));
+        }
+        if st.max < st.start + st.per_turn {
+            return Err(ConfigError::Validation(format!(
+                "体力上限 {} 小于起手{} + 每回合{}，第一次恢复会被截断",
+                st.max, st.start, st.per_turn
+            )));
+        }
+        if st.card_cost == 0 || st.hand_slots == 0 {
+            return Err(ConfigError::Validation(
+                "体力卡牌费用与卡牌栏格数都必须大于 0".to_string(),
+            ));
+        }
         Ok(())
     }
 }

@@ -144,3 +144,37 @@ fn 装备阶梯与经济回收表一致() {
     assert_eq!(gear, c.economy.forge_stone.sink.tier_up);
     assert_eq!(c.equipment.pv_by_tier.t5, 170);
 }
+
+#[test]
+fn 体力参数自洽且能撑起一个回合() {
+    let c = config();
+    let st = &c.economy.stamina;
+
+    // 起手不能超过上限，否则 UI 会显示"9/8"这种不可能的数
+    assert!(st.start <= st.max, "起手 {} > 上限 {}", st.start, st.max);
+    // 上限必须容得下"起手 + 一次恢复"，否则"下回合 +N"第一次就被截断
+    assert!(
+        st.max >= st.start + st.per_turn,
+        "上限 {} 装不下起手{} + 每回合{}",
+        st.max,
+        st.start,
+        st.per_turn
+    );
+    // 起手至少要能买一张卡，否则第一回合商店是纯展示
+    assert!(
+        st.start >= st.card_cost,
+        "起手 {} 买不起第一张卡（{}/张）",
+        st.start,
+        st.card_cost
+    );
+    // 每回合恢复要够买一张，否则进度只能靠攒，节奏会断
+    assert!(
+        st.per_turn >= st.card_cost,
+        "每回合只恢复 {}，不够一张卡的 {}",
+        st.per_turn,
+        st.card_cost
+    );
+    // 卡牌栏格数与商店候选数是两件事，但都得为正
+    assert!(st.hand_slots > 0, "卡牌栏至少要有一格");
+    assert!(c.economy.shop.candidates > 0, "商店至少要有一个候选");
+}

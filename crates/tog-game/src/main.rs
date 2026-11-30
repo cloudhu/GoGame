@@ -18,11 +18,13 @@
 //!
 //! # 模块
 //! - [`board`]：九宫阵、神祇组装体、等级视觉、选择交互
+//! - [`cards`]：卡牌栏、卡牌商店、体力（回合内的数量决策）
 //! - [`data`]：配置加载与规则参数包
 //! - [`state`]：`AppState` + `TurnPhase` 双层状态机、战斗推进、战报缓冲
 //! - [`hud`]：把等级 / 倍率 / 档位 / 战报搬上屏幕
 
 mod board;
+mod cards;
 mod data;
 mod hud;
 mod state;
@@ -32,6 +34,7 @@ use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{Screenshot, save_to_disk};
 use board::BoardPlugin;
+use cards::CardPlugin;
 use data::GameData;
 use hud::HudPlugin;
 use state::FlowPlugin;
@@ -63,6 +66,7 @@ fn main() -> AppExit {
             BoardPlugin,
             FlowPlugin,
             HudPlugin,
+            CardPlugin,
             DevCapturePlugin,
         ))
         .add_systems(Startup, setup_camera)
@@ -171,8 +175,14 @@ fn smoke_check(data: Res<GameData>) {
 
 /// 相机与主光源。棋盘与神祇由 `BoardPlugin` 生成。
 ///
-/// 视角取 45° 俯视：既要看清前后排差异（站位是核心决策），
-/// 又要看到神像的高度变化（等级视觉）。
+/// # 视角的取舍
+/// 参考图（自走棋类）是 **50° 左右的俯角 + 50° 视场**：
+/// 俯角再低，前排会挡住后排，"站哪一格"这个核心决策就看不见了；
+/// 再高就接近正俯视，神像的高度和辉光全被压平，"等级变强"失去立体感。
+///
+/// 距离 8.6 世界单位是反推出来的：720 高的窗口在 50° 视场下，
+/// 每世界单位约 90 像素，于是 2.2 单位的格子约 198 像素、
+/// 缩小后的神像约 110 像素——比例与参考图一致（角色高 ≈ 半格宽）。
 fn setup_camera(mut commands: Commands) {
     // HDR + Bloom 是自发光"可见"的前提。
     // 没有这两项，StandardMaterial::emissive 只表现为表面变白，
@@ -182,12 +192,27 @@ fn setup_camera(mut commands: Commands) {
     // Bloom 移到了 bevy_post_process。
     commands.spawn((
         Camera3d::default(),
+        // 视场从默认 45° 放宽到 50°：参考图的透视感更强（远处小、近处大），
+        // 这靠的是"广角 + 贴近"，而不是把相机拉远。
+        Projection::Perspective(PerspectiveProjection {
+            fov: 50f32.to_radians(),
+            ..default()
+        }),
         Hdr,
         Bloom {
             intensity: 0.22,
             ..default()
         },
-        Transform::from_xyz(0.0, 7.2, 8.6).looking_at(Vec3::new(0.0, 0.8, 0.0), Vec3::Y),
+        // 相对取景中心：y +8.0 / z +7.9 → 俯角 45.3°，斜距 11.3。
+        //
+        // 这三个数是拿截图反推的：
+        // - 9.6 时棋盘占屏宽 74%，卡牌栏会压住第三排神像；
+        // - 11.4 时收到 46%，四周空出一大片纯背景，反而散。
+        // - 10.4 落在中间：棋盘约 55%，两侧露出的暗底刚好托住面板。
+        // 取景目标往前挪 1.2（+z 是靠近相机）让棋盘整体上移约 70px，
+        // 底部 190px 完整让给卡牌栏与战报——这一步是"取舍在哪落地"，
+        // 不是构图偏好：UI 压住棋子就等于藏起了站位信息。
+        Transform::from_xyz(0.0, 7.08, 7.23).looking_at(Vec3::new(0.0, 0.4, 0.6), Vec3::Y),
     ));
 
     commands.spawn((

@@ -7,6 +7,12 @@
 //!
 //! 图标、血条、动画都留到美术阶段——它们解决的是"好看"，不是"读得懂"。
 //!
+//! # 布局为什么全是绝对定位
+//! 参考图（`docs/17`）的 UI 是"浮在战场上"的：四角各挂一块，中间整块留给棋盘。
+//! 用 flex 布局会让面板互相挤压，棋盘的可视面积随文字长短变化——
+//! 而棋盘是这个游戏唯一需要盯的东西。绝对定位把"面板占哪儿"写死，
+//! 文字变长只会换行，不会把棋盘顶掉。
+//!
 //! # 字体
 //! Bevy 0.20 的文字走 Parley，`TextFont::font` 可以是**字体族名**而不是资源句柄。
 //! 所以中文不需要往仓库里塞字体文件：直接点名系统字体，由 Parley 的字体数据库解析。
@@ -24,16 +30,22 @@ use crate::state::{AppState, BattleLog, BattleSession, TurnPhase};
 const FONT_FAMILIES: &str = "Microsoft YaHei, SimHei, PingFang SC, Noto Sans CJK SC, sans-serif";
 
 /// 面板底色。半透明深色：既压住 3D 背景的辉光，又不至于把棋盘全挡住。
-const PANEL: Color = Color::srgba(0.03, 0.04, 0.07, 0.78);
+pub(crate) const PANEL: Color = Color::srgba(0.03, 0.04, 0.07, 0.78);
+
+/// 面板描边。比底色亮一档，勾出"这是一块面板"，但不抢视线。
+pub(crate) const LINE: Color = Color::srgba(0.55, 0.60, 0.78, 0.35);
 
 /// 正文色。
-const INK: Color = Color::srgb(0.86, 0.88, 0.93);
+pub(crate) const INK: Color = Color::srgb(0.86, 0.88, 0.93);
 
 /// 次要信息色。
-const INK_DIM: Color = Color::srgb(0.55, 0.60, 0.70);
+pub(crate) const INK_DIM: Color = Color::srgb(0.55, 0.60, 0.70);
 
-/// 强调色（选中的神名）。
-const INK_HOT: Color = Color::srgb(1.00, 0.82, 0.42);
+/// 强调色（选中的神名、体力）。
+pub(crate) const INK_HOT: Color = Color::srgb(1.00, 0.82, 0.42);
+
+/// 面板圆角。
+const RADIUS: f32 = 6.0;
 
 /// HUD 插件。
 pub struct HudPlugin;
@@ -45,43 +57,48 @@ impl Plugin for HudPlugin {
     }
 }
 
-/// HUD 的五个文本格子。
+/// HUD 的六个文本格子。
 ///
-/// 用一个枚举而不是五个 `#[derive(Component)]` 标记：Bevy 要求同帧写入的多个
-/// `Query<&mut Text>` 在类型上互斥（否则没法证明不冲突），五个标记就要写五条
-/// `Without<…>` 链。枚举 + 单查询没有这个问题，也和 `board.rs` 的 `GodPart` 同构。
+/// 用一个枚举而不是六个 `#[derive(Component)]` 标记：Bevy 要求同帧写入的多个
+/// `Query<&mut Text>` 在类型上互斥（否则没法证明不冲突），六个标记就要写六条
+/// `Without<…>` 链。枚举 + 单查询没有这个问题，也和 `board.rs` 的 `GodPart`、
+/// `cards.rs` 的 `CardUi` 同构。
 #[derive(Component, Clone, Copy, PartialEq, Eq, Debug)]
 enum HudSlot {
-    /// 顶部状态条。
+    /// 顶部主状态行。
     Status,
+    /// 顶部操作提示行。
+    Hint,
     /// 左侧卡片标题（神名，强调色）。
     Title,
     /// 左侧卡片正文。
     Card,
     /// 右侧全队一览。
     Roster,
-    /// 底部战报。
+    /// 左下战报。
     Log,
 }
 
 impl HudSlot {
-    /// 缓存下标。顺序固定为 状态 / 标题 / 正文 / 名单 / 战报，与 [`HudCache`] 对齐。
+    /// 缓存下标。顺序与 [`HudCache`] 对齐。
     fn index(self) -> usize {
         match self {
             Self::Status => 0,
-            Self::Title => 1,
-            Self::Card => 2,
-            Self::Roster => 3,
-            Self::Log => 4,
+            Self::Hint => 1,
+            Self::Title => 2,
+            Self::Card => 3,
+            Self::Roster => 4,
+            Self::Log => 5,
         }
     }
 }
 
 /// 上一帧写进 UI 的文本。内容没变就不写——重写会触发整段文本重排。
 #[derive(Resource, Default)]
-struct HudCache([String; 5]);
+struct HudCache([String; 6]);
 
-fn text_style(size: f32, color: Color) -> (TextFont, TextColor) {
+/// 文本样式。字号用 `FontSize::Px`，颜色单独给 `TextColor`。
+pub(crate) fn text_style(size: f32, color: Color) -> (TextFont, TextColor) {
     (
         // 必须用 `FontSource::families`（CSS 字体族列表）而不是 `with_family`：
         // 后者把整串当成**一个**族名，逗号分隔的列表会一个都匹配不上，
@@ -95,94 +112,124 @@ fn text_style(size: f32, color: Color) -> (TextFont, TextColor) {
     )
 }
 
-/// 一个带底色的面板节点。三个面板的边框/内边距走同一份默认值，改起来只改一处。
-fn panel(width: Option<f32>) -> (Node, BackgroundColor) {
+/// 水平锚点。
+///
+/// 面板宽度是固定的，但窗口不是：写死 `left: 1032` 在 1080 宽（DPI 缩放后）
+/// 会直接出右边界。左边的东西钉 `left`，右边的东西钉 `right`——
+/// 这是"面板贴着哪条边"的语义，而不是"面板在坐标系的哪个数上"。
+enum HAnchor {
+    /// 贴左边。
+    Left(f32),
+    /// 贴右边。
+    Right(f32),
+}
+
+/// 一块绝对定位的面板：底色 + 描边 + 圆角 + 内边距。
+fn panel_at(
+    x: HAnchor,
+    top: f32,
+    width: f32,
+    padding: f32,
+) -> (Node, BackgroundColor, BorderColor) {
+    let (left, right) = match x {
+        HAnchor::Left(v) => (Val::Px(v), Val::Auto),
+        HAnchor::Right(v) => (Val::Auto, Val::Px(v)),
+    };
     (
         Node {
-            width: width.map_or(Val::Percent(100.0), Val::Px),
-            padding: UiRect::all(Val::Px(12.0)),
+            position_type: PositionType::Absolute,
+            left,
+            right,
+            top: Val::Px(top),
+            width: Val::Px(width),
+            padding: UiRect::all(Val::Px(padding)),
             flex_direction: FlexDirection::Column,
-            row_gap: Val::Px(6.0),
+            row_gap: Val::Px(4.0),
+            border: UiRect::all(Val::Px(1.0)),
+            border_radius: BorderRadius::all(Val::Px(RADIUS)),
             ..default()
         },
         BackgroundColor(PANEL),
+        BorderColor::all(LINE),
     )
 }
 
 fn setup_hud(mut commands: Commands) {
-    // 根节点铺满窗口、不吃输入。`Pickable::IGNORE` 让 UI 不阻挡将来的拾取系统——
-    // 现在还没做拾取，但先把这条定死，免得以后排查"点不到棋盘"。
+    // ── 顶栏：整行铺满，左边标题+状态，右边战绩 ──
     commands
         .spawn((
             Node {
-                width: Val::Percent(100.0),
-                height: Val::Percent(100.0),
                 position_type: PositionType::Absolute,
-                padding: UiRect::all(Val::Px(14.0)),
+                left: Val::Px(12.0),
+                // 顶栏左右都钉住：宽度交给布局算，窗口多宽它就多宽。
+                right: Val::Px(12.0),
+                top: Val::Px(10.0),
+                padding: UiRect::new(Val::Px(12.0), Val::Px(12.0), Val::Px(8.0), Val::Px(8.0)),
                 flex_direction: FlexDirection::Column,
-                justify_content: JustifyContent::SpaceBetween,
+                row_gap: Val::Px(2.0),
+                border: UiRect::all(Val::Px(1.0)),
+                border_radius: BorderRadius::all(Val::Px(RADIUS)),
                 ..default()
             },
+            BackgroundColor(PANEL),
+            BorderColor::all(LINE),
             Pickable::IGNORE,
         ))
-        .with_children(|root| {
-            // ── 顶栏 ──
-            root.spawn(panel(None)).with_children(|bar| {
-                bar.spawn((
-                    Text::new("万神黄昏"),
-                    text_style(15.0, INK),
-                    HudSlot::Status,
-                ));
-            });
+        .with_children(|bar| {
+            bar.spawn((
+                Text::new("万神黄昏"),
+                text_style(14.0, INK),
+                HudSlot::Status,
+            ));
+            bar.spawn((Text::new(""), text_style(11.5, INK_DIM), HudSlot::Hint));
+        });
 
-            // ── 中段：左卡片 + 右名单 ──
-            root.spawn((
-                Node {
-                    flex_grow: 1.0,
-                    flex_direction: FlexDirection::Row,
-                    justify_content: JustifyContent::SpaceBetween,
-                    align_items: AlignItems::FlexStart,
-                    ..default()
-                },
-                Pickable::IGNORE,
-            ))
-            .with_children(|mid| {
-                mid.spawn(panel(Some(258.0))).with_children(|card| {
-                    card.spawn((Text::new("整备"), text_style(16.0, INK_HOT), HudSlot::Title));
-                    card.spawn((Text::new(""), text_style(13.0, INK), HudSlot::Card));
-                });
+    // ── 左侧：选中神祇详情 ──
+    commands
+        .spawn(panel_at(HAnchor::Left(12.0), 66.0, 236.0, 12.0))
+        .with_children(|card| {
+            card.spawn((Text::new("整备"), text_style(15.0, INK_HOT), HudSlot::Title));
+            card.spawn((Text::new(""), text_style(12.5, INK), HudSlot::Card));
+        });
 
-                mid.spawn(panel(Some(232.0))).with_children(|list| {
-                    list.spawn((Text::new("全队"), text_style(13.0, INK), HudSlot::Roster));
-                });
-            });
+    // ── 右侧：全队一览（参考图同侧，靠近棋盘右缘）──
+    commands
+        .spawn(panel_at(HAnchor::Right(12.0), 66.0, 236.0, 12.0))
+        .with_children(|list| {
+            list.spawn((Text::new("全队"), text_style(12.5, INK), HudSlot::Roster));
+        });
 
-            // ── 底栏：战报 ──
-            root.spawn((
-                Node {
-                    padding: UiRect::all(Val::Px(12.0)),
-                    min_height: Val::Px(96.0),
-                    ..default()
-                },
-                BackgroundColor(PANEL),
-            ))
-            .with_children(|log| {
-                log.spawn((Text::new("战报"), text_style(13.0, INK_DIM), HudSlot::Log));
-            });
+    // ── 左下：战报 ──
+    commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(12.0),
+                bottom: Val::Px(16.0),
+                width: Val::Px(372.0),
+                min_height: Val::Px(96.0),
+                padding: UiRect::all(Val::Px(10.0)),
+                border: UiRect::all(Val::Px(1.0)),
+                border_radius: BorderRadius::all(Val::Px(RADIUS)),
+                ..default()
+            },
+            BackgroundColor(PANEL),
+            BorderColor::all(LINE),
+            Pickable::IGNORE,
+        ))
+        .with_children(|log| {
+            log.spawn((Text::new("战报"), text_style(11.5, INK_DIM), HudSlot::Log));
         });
 
     commands.insert_resource(HudCache::default());
 }
 
-/// 每帧重建五个格子的文本，内容没变就不写。
+/// 每帧重建六个格子的文本，内容没变就不写。
 ///
-/// 为什么不拆成五个只在"数据变了"时才跑的系统：Bevy 的 `is_changed` 会在
+/// 为什么不拆成六个只在"数据变了"时才跑的系统：Bevy 的 `is_changed` 会在
 /// `ResMut` 被借用时置位，而"选中变化""日志追加""状态切换"的触发源分散在三个模块里，
-/// 与其维护五条脆弱的 run condition，不如比一次字符串——一帧五次比较，
+/// 与其维护六条脆弱的 run condition，不如比一次字符串——一帧六次比较，
 /// 比一次文本重排便宜得多。
-///
-/// 参数多是 Bevy 系统的常态：系统签名就是它声明的依赖，抽成 `SystemParam`
-/// 只会把参数藏到另一个结构体里，读者反而更难看出"这个系统读了哪些资源"。
 #[allow(clippy::too_many_arguments)]
 fn refresh_hud(
     data: Res<GameData>,
@@ -196,7 +243,7 @@ fn refresh_hud(
 ) {
     let rules = &data.rules;
 
-    // ① 顶栏
+    // ① 顶栏主行：阶段 + 当前战况
     let stage = match state.get() {
         AppState::Ready => "整备",
         AppState::Battle => match phase.as_ref().map(|p| *p.get()) {
@@ -209,7 +256,7 @@ fn refresh_hud(
     let mut status = format!("【{stage}】");
     if let Some(s) = &session {
         status.push_str(&format!(
-            "  房 {}  敌 {:.0}  我方 {:.0}  {:.1}s  血线 {:.0}%",
+            "   房 {}   敌 {:.0}   我方 {:.0}   {:.1}s   血线 {:.0}%",
             s.room,
             s.enemy_pv,
             s.player_pv,
@@ -217,9 +264,10 @@ fn refresh_hud(
             s.battle.hp_ratio(Side::Player) * 100.0
         ));
     } else {
-        status.push_str(&format!("  {} 胜 / {} 场", log.wins, log.fights));
+        status.push_str(&format!("   {} 胜 / {} 场", log.wins, log.fights));
     }
-    status.push_str("    空格 开战/继续    1-6 选神    +/- 调级    Tab 跳档位");
+
+    let hint = "空格 开战/继续    1-6 选神    +/- 调级    Tab 跳档位    B 商店    F 刷新    A 买卡";
 
     // ② 选中卡片：标题单独上强调色
     let (title, card) = roster.gods.get(roster.selected).map_or_else(
@@ -238,8 +286,8 @@ fn refresh_hud(
         // 用 ASCII 的 `>` 而不是 `▶`：后者会被系统按彩色 emoji 渲染，在深色面板上很刺眼。
         let mark = if i == roster.selected { ">" } else { " " };
         team.push_str(&format!(
-            "{mark} {:<4} Lv{:<3} ×{:<5.2} {}\n",
-            g.name,
+            "{mark} {} Lv{:<3} ×{:<5.2} {}\n",
+            pad_display(&g.name, 7),
             g.level,
             rules.level.mult(g.level),
             rules.grades.name(g.level)
@@ -257,7 +305,7 @@ fn refresh_hud(
         }
     }
 
-    let fresh = [status, title, card, team, lines];
+    let fresh = [status, hint.to_string(), title, card, team, lines];
     for (slot, mut text) in &mut texts {
         let i = slot.index();
         if cache.0[i] == fresh[i] {
@@ -266,6 +314,21 @@ fn refresh_hud(
         cache.0[i].clone_from(&fresh[i]);
         text.0 = fresh[i].clone();
     }
+}
+
+/// 按**显示宽度**补空格，而不是按字符数。
+///
+/// `format!("{:<7}")` 数的是 `char`，但界面上一个汉字占两列——
+/// 于是"孔子"（2 字 4 列）会被补成 7 列、"释迦牟尼"（4 字 8 列）一格不补，
+/// 名单就成锯齿。这里按 2 列/汉字算，超出宽度则不截断（宁可挤，不要吃掉名字）。
+fn pad_display(s: &str, width: usize) -> String {
+    let used: usize = s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum();
+    if used >= width {
+        return s.to_string();
+    }
+    let mut out = String::from(s);
+    out.push_str(&" ".repeat(width - used));
+    out
 }
 
 /// 选中神祇的详情卡。数字与档位名全部来自配置，这里只排版。

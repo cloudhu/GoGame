@@ -19,6 +19,8 @@ pub struct EconomyFile {
     pub shop: ShopCfg,
     /// 整备点。
     pub prep_point: PrepPointCfg,
+    /// 体力。
+    pub stamina: StaminaCfg,
 }
 
 /// 一种货币。
@@ -164,4 +166,21 @@ pub struct PrepPointCfg {
     pub per_turn: u8,
     /// 是否累积。
     pub accumulates: bool,
+}
+
+/// 体力：回合内的行动资源。
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct StaminaCfg {
+    /// 起手值。
+    pub start: u32,
+    /// 上限。
+    pub max: u32,
+    /// 每回合恢复。
+    pub per_turn: u32,
+    /// 买一张卡的费用。
+    pub card_cost: u32,
+    /// 刷新一次商店的费用。
+    pub reroll_cost: u32,
+    /// 卡牌栏格数。
+    pub hand_slots: u8,
 }

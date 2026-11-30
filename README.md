@@ -13,23 +13,38 @@
 ## 快速开始
 
 ```bash
-cargo run                          # 启动原型（3×3 棋盘 + 6 尊神祇 + HUD）
-cargo test --workspace             # 41 项单测（规则层 32 / 配置契约 9），0.00s
+cargo run                          # 启动原型（3×3 棋盘 + 6 尊神祇 + HUD + 卡牌商店）
+cargo test --workspace             # 48 项单测（规则 32 / 配置契约 10 / 卡牌交易 6），0.00s
 cargo run --release -p tog-sim     # 八流派千局模拟，约 40s，结论见 docs/14
 ```
 
-操作：数字 `1`–`6` 选择神祇 / `+` `-` 调整等级 ±50 / `Tab` 跳到下一质变节点 / `空格` 开战、继续。
+操作：
+
+| 键 | 作用 |
+|---|---|
+| `1`–`6` | 选择神祇 |
+| `+` / `-` | 调整等级 ±50 |
+| `Tab` | 跳到下一质变节点 |
+| `空格` | 开战 / 继续 |
+| `B` | 开关卡牌商店（也可点右下角按钮） |
+| `F` | 刷新商店候选（1 点体力） |
+| `A` | 买第一张买得起的卡（或直接点卡） |
 
 画面会自动按队伍战力挑一间 `need` 最接近的房——调高等级会真的换成更强的敌人。
+体力 8/12 起手，每打完一场（离开结算）恢复 3 点，上限 12。
 
 视觉验证（可复现）：
 
 ```bash
-TOG_CAPTURE="screenshots/board.png" cargo run                       # 基准画面
-TOG_DEMO_LEVELS=1 TOG_CAPTURE="screenshots/grades.png" cargo run    # 五质变对比
-TOG_CAPTURE_DELAY=3 TOG_DEMO_LEVELS=1 TOG_CAPTURE="screenshots/hud_ready.png" cargo run
-TOG_AUTOBATTLE=1 TOG_DEMO_LEVELS=1 TOG_CAPTURE="screenshots/hud_battle.png" cargo run
+TOG_DEMO_LEVELS=1 TOG_CAPTURE="screenshots/ui_ready.png" TOG_CAPTURE_DELAY=3.5 cargo run
+TOG_SHOP=1 TOG_CAPTURE="screenshots/ui_shop.png" TOG_CAPTURE_DELAY=3.5 cargo run
+TOG_DEMO_LEVELS=1 TOG_AUTOBATTLE=1 TOG_CAPTURE="screenshots/ui_battle.png" TOG_CAPTURE_DELAY=3.2 cargo run
+TOG_DEMO_LEVELS=1 TOG_AUTOBATTLE=1 TOG_AUTOFLOW=1 TOG_CAPTURE="screenshots/ui_round2.png" TOG_CAPTURE_DELAY=7 cargo run
 ```
+
+开发期开关：`TOG_DEMO_LEVELS`（摆到各质变节点）/ `TOG_CAPTURE` + `TOG_CAPTURE_DELAY`
+（延时截图，字体库建好前拍会拍到空面板）/ `TOG_AUTOBATTLE`（跳过整备直接开战）/
+`TOG_AUTOFLOW`（结算页停 2.5 秒自动回整备）/ `TOG_SHOP`（启动即展开商店）。
 
 ## 工程结构
 
@@ -37,7 +52,7 @@ TOG_AUTOBATTLE=1 TOG_DEMO_LEVELS=1 TOG_CAPTURE="screenshots/hud_battle.png" carg
 config/*.ron         数据（唯一真理源）
 crates/tog-config/   配置解析 + 跨文件校验 → 转成规则类型
 crates/tog-core/     规则真值层，零外部依赖（等级曲线、确定性战斗）
-crates/tog-game/     Bevy 表现层（棋盘、HUD、状态机、视觉、Bloom）
+crates/tog-game/     Bevy 表现层（棋盘、HUD、卡牌商店、状态机、视觉、Bloom）
 tools/sim/           八流派千局模拟器（workspace 成员，与实机共用同一份战斗代码）
 ```
 

@@ -18,7 +18,7 @@ use std::collections::VecDeque;
 use tog_core::PowerModel;
 use tog_core::combat::{Battle, BattleEvent, BattleResult, BoardPos, Side, Unit};
 
-use crate::board::{BoardShape, Roster};
+use crate::board::{BoardShape, GOD_BASE_SCALE, Roster};
 use crate::data::GameData;
 
 /// 单局的大阶段。
@@ -94,6 +94,21 @@ pub struct BattleSession {
     pub player_pv: f32,
 }
 
+/// 开发期自动流转：结算页停 2.5 秒后自动回到整备。
+///
+/// 为什么需要它：体力恢复挂在「离开结算」上，而"结算页停留"必须有人按空格。
+/// 没有这个开关，"打完一场 → 回整备 → 体力 +3 → 卡牌栏还在"这条闭环
+/// 只能靠人手验证，截图（这个环境里唯一的眼睛）拍不到。
+#[derive(Resource)]
+struct AutoFlow(Timer);
+
+impl Default for AutoFlow {
+    fn default() -> Self {
+        // 2.5 秒够看清战报，又不至于让截图等太久
+        Self(Timer::from_seconds(2.5, TimerMode::Once))
+    }
+}
+
 /// 流程插件。
 pub struct FlowPlugin;
 
@@ -102,13 +117,14 @@ impl Plugin for FlowPlugin {
         app.init_state::<AppState>()
             .add_sub_state::<TurnPhase>()
             .init_resource::<BattleLog>()
+            .init_resource::<AutoFlow>()
             .add_systems(OnEnter(AppState::Battle), begin_battle)
             .add_systems(OnEnter(TurnPhase::Resolved), settle_battle)
             .add_systems(OnExit(AppState::Battle), cleanup_battle)
             .add_systems(Update, advance_battle.run_if(in_state(TurnPhase::Running)))
             // 不挂 run_if：`in_state(A).or(in_state(B))` 需要一个组合子，
             // 而"在系统里查一次状态"的成本比维持两条运行条件更低、更难写错。
-            .add_systems(Update, flow_hotkeys)
+            .add_systems(Update, (flow_hotkeys, auto_advance))
             // 开发期直通：设了 `TOG_AUTOBATTLE` 就跳过整备直接开打。
             // 没有它，截图验证"战斗中的 HUD"就得靠人手按空格——自动化不了。
             .add_systems(Startup, autostart_battle);
@@ -139,11 +155,34 @@ fn flow_hotkeys(
     }
 }
 
+/// `TOG_AUTOFLOW`：结算页停留 2.5 秒后自动回整备。
+///
+/// 与 `TOG_AUTOBATTLE`（跳过整备直接开战）配套，两条一起用就是一个
+/// 无人值守的"整备 → 交战 → 结算 → 下一回合"循环，用来验证体力按回合恢复。
+fn auto_advance(
+    time: Res<Time>,
+    state: Res<State<AppState>>,
+    mut timer: ResMut<AutoFlow>,
+    mut next: ResMut<NextState<AppState>>,
+) {
+    if std::env::var("TOG_AUTOFLOW").is_err() {
+        return;
+    }
+    if *state.get() != AppState::Reward {
+        timer.0.reset();
+        return;
+    }
+    if timer.0.tick(time.delta()).just_finished() {
+        next.set(AppState::Ready);
+    }
+}
+
 /// 整备 → 交战：按队伍当前等级造一场与该战力匹配的战斗。
 ///
 /// **打法**：队伍战力 = `100 × 平均倍率 × 协同`，然后去 `enemies.ron` 里找
 /// `need` 最接近的房间。这样"调高等级"会真的换成更强的敌人，
 /// 而不是把同一个沙包越打越碎——后者看不出等级有什么用。
+#[allow(clippy::too_many_arguments)]
 fn begin_battle(
     mut commands: Commands,
     roster: Res<Roster>,
@@ -151,6 +190,8 @@ fn begin_battle(
     data: Res<GameData>,
     mut log: ResMut<BattleLog>,
     mut phase: ResMut<NextState<TurnPhase>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
     let rules = &data.rules;
     let mults: Vec<f32> = roster
@@ -202,18 +243,61 @@ fn begin_battle(
 
     // 敌方：三只，等级由自身 PV 反查，保证"神威碾压"按等级判定而不是另造字段。
     let enemy_pv = room.pv as f32;
-    let per = enemy_pv / 3.0;
-    for j in 0..3u8 {
+    let per = enemy_pv / ENEMY_SEATS.len() as f32;
+    let body = meshes.add(Cylinder::new(0.36, 1.3));
+    let head = meshes.add(Sphere::new(0.28));
+    // 敌方配色：低饱和的灰紫 + 暗红自发光。
+    // 第一版用了亮酒红，结果和儒系（0.78, 0.26, 0.22）在俯视下一眼分不出敌我——
+    // 敌我识别的第一信号是**饱和度**，不是色相：己方全是饱和色，敌方一律去色。
+    let body_mat = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.17, 0.15, 0.18),
+        // 自发光只做"暗红余烬"，不要真的发红：第一版给了 0.42，
+        // 在 Bloom 下比儒系的饱和红还亮，敌我识别彻底反了。
+        emissive: LinearRgba::rgb(0.07, 0.008, 0.015),
+        perceptual_roughness: 0.85,
+        ..default()
+    });
+    let head_mat = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.30, 0.28, 0.30),
+        perceptual_roughness: 0.90,
+        ..default()
+    });
+
+    for (j, (row, col)) in ENEMY_SEATS.iter().copied().enumerate() {
         let level = rules
             .level
             .level_for_mult(per / rules.base_stats.atk.max(1.0));
         units.push(Unit::new(
-            u32::from(j) + 100,
+            u32::try_from(j).unwrap_or(0) + 100,
             Side::Enemy,
             level,
             model.stats(per),
-            BoardPos::new(0, j.min(shape.cols.saturating_sub(1))),
+            BoardPos::new(row.min(shape.rows - 1), col.min(shape.cols - 1)),
         ));
+
+        // 敌方阵列。为什么必须在画面上：顶栏写着"敌 722"而棋盘上一片空旷，
+        // 玩家没有办法确认战斗真的发生了——数值可信度是 UI 的责任，不是日志的。
+        let base = shape.cell_center(row, col);
+        commands
+            .spawn((
+                EnemyView,
+                Transform::from_translation(base).with_scale(Vec3::splat(GOD_BASE_SCALE)),
+                Visibility::default(),
+            ))
+            .with_children(|root| {
+                // 不给敌方挂 `GodPart`：那是"质变发光"的锚点，
+                // 敌人没有等级视觉，挂上去只会让 `apply_level_visuals` 每帧多遍历两个实体。
+                root.spawn((
+                    Mesh3d(body.clone()),
+                    MeshMaterial3d(body_mat.clone()),
+                    Transform::from_xyz(0.0, 0.65, 0.0),
+                ));
+                root.spawn((
+                    Mesh3d(head.clone()),
+                    MeshMaterial3d(head_mat.clone()),
+                    Transform::from_xyz(0.0, 1.58, 0.0),
+                ));
+            });
     }
 
     log.push(format!(
@@ -243,7 +327,10 @@ fn begin_battle(
 }
 
 /// 玩家阵位：前排 3 + 后排 3。与 `board.rs` 的 `Roster` 顺序一致（先前排后后排）。
-const PLAYER_SEATS: [(u8, u8); 6] = [(0, 0), (0, 1), (0, 2), (2, 0), (2, 1), (2, 2)];
+const PLAYER_SEATS: [(u8, u8); 6] = [(1, 0), (1, 1), (1, 2), (2, 0), (2, 1), (2, 2)];
+
+/// 敌方阵位：棋盘远端（row 0）一排。
+const ENEMY_SEATS: [(u8, u8); 3] = [(0, 0), (0, 1), (0, 2)];
 
 /// 推进战斗。一个系统负责全部推进，保证确定性。
 fn advance_battle(
@@ -327,7 +414,17 @@ fn heaviest_hit(events: &[BattleEvent]) -> (u32, f32) {
     best
 }
 
-/// 离开战斗时把会话丢掉。留着会让"上一场"的数据混进下一场。
-fn cleanup_battle(mut commands: Commands) {
+/// 敌方模型标记。战斗结束就清掉，避免上一场的敌人留在棋盘上。
+#[derive(Component)]
+struct EnemyView;
+
+/// 离开战斗时把会话与敌方阵列一起清掉。
+///
+/// 只删资源不删实体会留下"幽灵敌人"：下一场开始时它们还杵在那儿，
+/// 玩家会以为敌人数量在累加。实体和状态必须同生同灭。
+fn cleanup_battle(mut commands: Commands, enemies: Query<Entity, With<EnemyView>>) {
+    for entity in &enemies {
+        commands.entity(entity).despawn();
+    }
     commands.remove_resource::<BattleSession>();
 }
