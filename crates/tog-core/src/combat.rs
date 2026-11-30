@@ -106,6 +106,11 @@ pub struct BattleRules {
     pub mitigation: Mitigation,
     /// 碾压参数。
     pub crushing: Crushing,
+    /// 是否记录战报。
+    ///
+    /// 实机开着（玩家要看"为什么输了"）；模拟器关掉——几十万场战斗，
+    /// 每次分配一个 `Vec<BattleEvent>` 是纯浪费，且没人读。
+    pub capture_log: bool,
 }
 
 /// 参数校验错误。配置写错要在加载期炸，不能等到战斗中算出 NaN。
@@ -332,6 +337,11 @@ pub struct Battle {
     pub units: Vec<Unit>,
     /// 已推进的逻辑帧数。
     pub tick: u32,
+    /// 已推进的累计秒数。
+    ///
+    /// 不能再用 `tick / tick_hz` 反推：模拟器会用更粗的 dt 跑（2Hz），
+    /// 那时"帧数"与"秒数"就不再是同一个东西，反过来会让 45 秒超时永远不触发。
+    pub elapsed: f32,
     /// 战报。
     pub log: Vec<BattleEvent>,
     /// 结果，`None` 表示未结束。
@@ -355,6 +365,7 @@ impl Battle {
         Self {
             units,
             tick: 0,
+            elapsed: 0.0,
             log: Vec::new(),
             result: None,
             rules,
@@ -452,6 +463,7 @@ impl Battle {
         }
 
         self.tick += 1;
+        self.elapsed += dt.max(0.0);
 
         // ① ATB 填充
         let tick_hz = self.rules.tick_hz;
@@ -523,24 +535,28 @@ impl Battle {
             }
             let hp_left = target.hp;
 
-            self.log.push(BattleEvent::Attack {
-                tick: self.tick,
-                attacker: self.units[idx].id,
-                target: self.units[target_idx].id,
-                damage: dmg,
-                crit,
-                crushed,
-                target_hp_left: hp_left,
-            });
+            if self.rules.capture_log {
+                self.log.push(BattleEvent::Attack {
+                    tick: self.tick,
+                    attacker: self.units[idx].id,
+                    target: self.units[target_idx].id,
+                    damage: dmg,
+                    crit,
+                    crushed,
+                    target_hp_left: hp_left,
+                });
+            }
 
             if killed {
                 let side = self.units[target_idx].side;
                 let id = self.units[target_idx].id;
-                self.log.push(BattleEvent::Death {
-                    tick: self.tick,
-                    unit: id,
-                    side,
-                });
+                if self.rules.capture_log {
+                    self.log.push(BattleEvent::Death {
+                        tick: self.tick,
+                        unit: id,
+                        side,
+                    });
+                }
             }
         }
 
@@ -555,8 +571,7 @@ impl Battle {
         }
 
         // ⑤ 超时按血量比例判（这是"加维度"的核心）
-        let elapsed = f64::from(self.tick) / f64::from(self.rules.tick_hz);
-        if elapsed >= f64::from(self.rules.timeout_secs) {
+        if self.elapsed >= self.rules.timeout_secs {
             let p = self.hp_sum(Side::Player) / self.max_hp_sum(Side::Player).max(1.0);
             let e = self.hp_sum(Side::Enemy) / self.max_hp_sum(Side::Enemy).max(1.0);
             // 只有真正数值相等才算平局。早先用 |p-e| < 0.02 判平局，
@@ -570,11 +585,13 @@ impl Battle {
             } else {
                 None
             };
-            self.log.push(BattleEvent::Timeout {
-                winner,
-                player_hp_ratio: p,
-                enemy_hp_ratio: e,
-            });
+            if self.rules.capture_log {
+                self.log.push(BattleEvent::Timeout {
+                    winner,
+                    player_hp_ratio: p,
+                    enemy_hp_ratio: e,
+                });
+            }
             self.result = Some(BattleResult::Timeout(winner));
             return true;
         }
@@ -629,6 +646,7 @@ mod tests {
                 level_ratio: 0.5,
                 damage_mult: 3.0,
             },
+            capture_log: true,
         }
     }
 

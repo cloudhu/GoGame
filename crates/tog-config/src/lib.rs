@@ -156,6 +156,7 @@ impl Config {
                 level_ratio: self.grades.crushing.level_threshold,
                 damage_mult: self.grades.crushing.damage_mult,
             },
+            capture_log: self.combat.capture_log,
         };
 
         let rules = Rules {

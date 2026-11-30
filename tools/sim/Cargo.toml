@@ -1,0 +1,23 @@
+[package]
+name = "tog-sim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "万神黄昏 · 八流派千局模拟器（经济层 + 真实血量战斗）"
+
+# 从「rustc 直编的单文件」升级为 workspace 成员：
+# 1) 公式不再抄一份——等级曲线、敌人表、装备当量全部来自 config/*.ron
+# 2) 战斗判定不再是 `PV >= need` 的布尔判定，而是调用实机同一个 `tog-core::Battle`
+# 3) `cargo run -p tog-sim --release` 一条命令可复现，CI 也能跑
+[[bin]]
+name = "tog-sim"
+path = "src/main.rs"
+
+[dependencies]
+tog-core = { path = "../../crates/tog-core" }
+tog-config = { path = "../../crates/tog-config" }
+
+[lints.rust]
+unsafe_code = "forbid"

@@ -14,6 +14,8 @@ pub struct CombatFile {
     pub mitigation: MitigationCfg,
     /// 1 级裸装基准属性。
     pub base_stats: BaseStatsCfg,
+    /// 是否记录战报。
+    pub capture_log: bool,
     /// 暴击策略。
     pub crit: CritCfg,
 }

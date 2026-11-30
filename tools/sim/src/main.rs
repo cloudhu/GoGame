@@ -16,50 +16,74 @@
 //      否则测出来的差异只是大小，不是结构（这是 v1 的根本缺陷）
 
 // ─────────────────────────────────────────────────────────────
-// 基础公式
+// 依赖与全局数据
+// ─────────────────────────────────────────────────────────────
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
+use tog_config::Config;
+use tog_config::enemies::LayoutCfg;
+use tog_core::PowerModel;
+use tog_core::Rules;
+use tog_core::combat::{Battle, BattleRules, BoardPos, Side, Unit};
+
+static CONFIG: OnceLock<Config> = OnceLock::new();
+static RULES: OnceLock<Rules> = OnceLock::new();
+
+/// 配置在 main 里一次性加载：模拟器的每一处公式都从这里取数，
+/// 不再保留"本地抄一份"的公式副本。
+fn init_config() -> Result<(), String> {
+    let dir = Config::default_dir();
+    let cfg = Config::load_dir(&dir).map_err(|e| format!("{}：{e}", dir.display()))?;
+    cfg.validate()
+        .map_err(|e| format!("{}：{e}", dir.display()))?;
+    let rules = cfg.rules().map_err(|e| format!("{}：{e}", dir.display()))?;
+    let _ = RULES.set(rules);
+    let _ = CONFIG.set(cfg);
+    Ok(())
+}
+
+fn config() -> &'static Config {
+    CONFIG
+        .get()
+        .expect("配置未初始化：main 开头要先 init_config()")
+}
+
+fn rules() -> &'static Rules {
+    RULES
+        .get()
+        .expect("规则未初始化：main 开头要先 init_config()")
+}
+
+// ─────────────────────────────────────────────────────────────
+// 基础公式（全部转发到 tog-core / config，本文件不再持有数值）
 // ─────────────────────────────────────────────────────────────
 
 /// 等级倍率。与 grades.ron 的 slope_segments 完全一致。
 /// 锚点：Lv100=1.61  Lv300=4.42  Lv500=9.43  Lv999=27.39
 fn level_mult(lv: u16) -> f64 {
-    let l = lv as f64;
-    let mut m = 1.0;
-    if l > 1.0 {
-        m += 0.006 * ((l.min(99.0)) - 1.0);
-    }
-    m += 0.014 * (l - 99.0).clamp(0.0, 200.0);
-    m += 0.025 * (l - 299.0).clamp(0.0, 200.0);
-    m += 0.036 * (l - 499.0).clamp(0.0, 499.0);
-    m
+    f64::from(rules().level.mult(lv))
 }
 
 /// 升到下一级所需 XP：15 + 1.2L
 fn xp_need(lv: u16) -> f64 {
-    15.0 + 1.2 * lv as f64
+    rules().xp.to_next(lv) as f64
 }
 
 /// 单件装备的战力当量
 fn gear_pv(tier: u8) -> f64 {
-    match tier {
-        1 => 50.0,
-        2 => 65.0,
-        3 => 88.0,
-        4 => 120.0,
-        5 => 170.0,
-        _ => 0.0,
-    }
+    f64::from(config().equipment.pv_by_tier.get(tier))
 }
 
 /// 升到该阶的累计淬炼石消耗
 fn tier_cumulative_cost(tier: u8) -> u32 {
-    match tier {
-        1 => 0,
-        2 => 50,
-        3 => 200,
-        4 => 600,
-        5 => 1500,
-        _ => 0,
-    }
+    config()
+        .equipment
+        .tiers
+        .iter()
+        .find(|t| t.tier == tier)
+        .map(|t| t.cumulative)
+        .unwrap_or(0)
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -75,14 +99,16 @@ enum RoomType {
 }
 
 impl RoomType {
-    fn coeff(self) -> f64 {
+    /// 与 `enemies.ron` / `rooms.ron` 一致的房型 id。
+    fn id(self) -> &'static str {
         match self {
-            RoomType::Battle => 1.0,
-            RoomType::Elite => 1.4,
-            RoomType::Boss => 1.5,
-            RoomType::NonCombat => 0.0,
+            RoomType::Battle => "battle",
+            RoomType::Elite => "elite",
+            RoomType::Boss => "boss",
+            RoomType::NonCombat => "none",
         }
     }
+
     fn waves(self) -> u8 {
         match self {
             RoomType::Battle => 3,
@@ -104,72 +130,39 @@ impl RoomType {
 struct RoomDef {
     id: u8,
     act: u8,
-    slot: u8,
     ty: RoomType,
-    base: f64,
+    /// 该房总战力，直接取 `enemies.ron` 的预计算表。
+    pv: f64,
+    /// 玩家过关所需战力（`pv × player_headroom`）。
+    need: f64,
 }
 
-fn room_table(enemy_exp: f64) -> Vec<RoomDef> {
-    let acts: [(u8, f64, [RoomType; 5]); 3] = [
-        (
-            1,
-            100.0,
-            [
-                RoomType::Battle,
-                RoomType::Battle,
-                RoomType::Elite,
-                RoomType::NonCombat,
-                RoomType::Boss,
-            ],
-        ),
-        (
-            2,
-            240.0,
-            [
-                RoomType::Battle,
-                RoomType::Battle,
-                RoomType::Elite,
-                RoomType::NonCombat,
-                RoomType::Boss,
-            ],
-        ),
-        (
-            3,
-            560.0,
-            [
-                RoomType::Battle,
-                RoomType::Battle,
-                RoomType::Elite,
-                RoomType::NonCombat,
-                RoomType::Boss,
-            ],
-        ),
-    ];
-    let mut out = Vec::with_capacity(15);
-    let mut id = 1u8;
-    for (act, base, slots) in acts {
-        for (i, ty) in slots.iter().enumerate() {
-            let slot = (i + 1) as u8;
-            let b = base * enemy_exp.powi(slot as i32 - 1);
-            out.push(RoomDef {
-                id,
-                act,
-                slot,
-                ty: *ty,
-                base: b,
-            });
-            id += 1;
-        }
-    }
-    out
+fn room_table() -> Vec<RoomDef> {
+    config()
+        .enemies
+        .rooms
+        .iter()
+        .map(|r| RoomDef {
+            id: r.room,
+            act: r.act,
+            ty: match r.kind.as_str() {
+                "elite" => RoomType::Elite,
+                "boss" => RoomType::Boss,
+                "none" => RoomType::NonCombat,
+                _ => RoomType::Battle,
+            },
+            pv: f64::from(r.pv),
+            need: f64::from(r.need),
+        })
+        .collect()
 }
 
 impl RoomDef {
     fn enemy_pv(&self) -> f64 {
-        self.base * self.ty.coeff()
+        self.pv
     }
     fn player_need(&self) -> f64 {
-        self.enemy_pv() * 1.15
+        self.need
     }
 }
 
@@ -248,13 +241,20 @@ impl Tag {
 
 /// 掉落权重 v2.1（factions.ron 的 drop_weights，每行合计 100）
 fn drop_weights(room: RoomType) -> [f64; 11] {
-    //            epi   of   dw  sac   re  prep rite alch froz serm grow
-    match room {
-        RoomType::Battle => [13.0, 11.0, 13.0, 7.0, 6.0, 9.0, 11.0, 8.0, 9.0, 6.0, 7.0],
-        RoomType::Elite => [9.0, 9.0, 9.0, 13.0, 11.0, 9.0, 9.0, 9.0, 7.0, 6.0, 9.0],
-        RoomType::NonCombat => [9.0, 9.0, 9.0, 9.0, 7.0, 11.0, 9.0, 9.0, 9.0, 9.0, 10.0],
-        RoomType::Boss => [0.0; 11],
+    // 顺序必须与 `Tag::idx()` 一致：权重表按 entries() 的固定顺序读。
+    let key = match room {
+        RoomType::Battle => "battle",
+        RoomType::Elite => "elite",
+        RoomType::NonCombat => "event",
+        // BOSS 不掉词条（模拟器与 docs/01 一致：BOSS 只给香火与装备）
+        RoomType::Boss => return [0.0; 11],
+    };
+    let table = config().factions.drop_weights.get(key);
+    let mut out = [0.0f64; 11];
+    for (i, (_, w)) in table.entries().iter().enumerate() {
+        out[i] = f64::from(*w);
     }
+    out
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -464,8 +464,6 @@ struct Params {
     /// 霜蚀：每层每波给全队的赠级（霜封汲取）。
     /// 设 0 则霜蚀是"纯零成长"打法——这是它当前只能活 12% 的原因
     frost_gain: f64,
-    /// 敌人曲线的位次指数（enemies.ron 的 1.19）。这是"双稳态"的嫌疑根因
-    enemy_exp: f64,
     /// 布道：每个信众的 PV 倍率
     convert_rate: f64,
     /// 布道：信众上限
@@ -478,7 +476,12 @@ struct Params {
     synergy: f64,
     /// 失败重打时敌人战力的折扣
     fail_retry_discount: f64,
-    /// 单局淬炼石预算
+    /// 单局淬炼石预算。
+    ///
+    /// 目前只在「香火与升级」的逐房结算里按房型 += 固定值，没有做单局总量限制，
+    /// 所以这个字段暂时不参与计算；保留是为了在 ⑩ 段做「预算封顶」实验时
+    /// 不必再改一遍结构体。
+    #[allow(dead_code)]
     stones_total: u32,
     /// 备战每回合提供的额外淬炼进度（折算成淬炼石）
     prep_stone_per_wave: u32,
@@ -486,7 +489,11 @@ struct Params {
     faith_mult: f64,
     /// 每次掉落的候选数量（3 = 三选一）
     draft_size: u8,
-    /// 单核权重：eff = avg + dev_w × (max − avg)
+    /// 单核权重：eff = avg + dev_w × (max − avg)。
+    ///
+    /// 默认已置 0：血量维度上线后，「单核」不再需要这个折算系数——
+    /// 强者的高等级本来就会在战斗里多打几下、多扛几下。
+    /// 留字段是为了能回放旧模型做对照。
     dev_w: f64,
     /// 主 C 满级后，溢出等级是否流向最低级队友（docs/09 提出的修法）
     redirect_overflow: bool,
@@ -495,6 +502,11 @@ struct Params {
     drops_battle: u8,
     drops_elite: u8,
     drops_noncombat: u8,
+
+    /// 战力探针：把队伍 PV 整体乘以该系数。
+    ///
+    /// 只服务「阶跃检查」——同一批局跑不同倍率，看胜率曲线是阶跃还是斜坡。
+    pv_probe: f64,
 
     /// 单局诊断输出
     trace: bool,
@@ -509,10 +521,14 @@ impl Default for Params {
             sac_gain: 4.0,
             trigger_points: 3,
             engine_scale: 1.0,
-            // ⓪ 段求解器产出：让八流派「终局 PV/需求」= 1.05
+            // ⓪ 段求解器产出：让八流派「终局 PV/需求」= 1.10（血量维度口径，docs/14 §2）
+            //
+            // 与旧布尔模型的两组值完全不同，原因不是引擎改了数值，而是标定的**被测量**改了：
+            // 旧模型测的是「PV ≥ 需求」，新模型测的是「真实扣血打完之后」的比值。
+            // 集中度高的流派（单核 1.41、化身 1.57）拿到更大的系数，是因为它们的等级
+            // 堆在主 C 身上，在血量维度里反而更容易被逐波磨死——标定要先把这块亏欠补平。
             calib: [
-                1.0625, 1.0056, 1.0156, 1.0139, // 轮回 单核 养猪 礼序
-                0.8750, 1.2857, 0.6000, 0.5250,  // 英灵 化身 霜蚀 归化
+                1.0998, 1.4084, 1.2136, 1.1803, 0.9585, 1.5714, 0.7714, 1.3124,
             ],
 
             stock_per_wave: 2.0,
@@ -526,7 +542,6 @@ impl Default for Params {
             frost_pv: 0.05,
             frost_cap: 5,
             frost_gain: 3.5,
-            enemy_exp: 1.19,
             convert_rate: 0.02,
             convert_max: 12.0,
             convert_per_wave: 2.0,
@@ -537,13 +552,14 @@ impl Default for Params {
             prep_stone_per_wave: 0,
             faith_mult: 2.5,
             draft_size: 3,
-            dev_w: 0.15,
+            dev_w: 0.0,
             redirect_overflow: true,
 
             drops_battle: 1,
             drops_elite: 2,
             drops_noncombat: 1,
 
+            pv_probe: 1.0,
             trace: false,
         }
     }
@@ -666,6 +682,12 @@ struct RunResult {
     /// 最后一波（无论胜负）的 PV / 需求。判"双稳态"的核心指标：
     /// 若八流派此值全在 0.4 以下或 1.6 以上，说明没有中间地带
     pv_ratio: f64,
+    /// 打过的波数
+    waves: u32,
+    /// 旧模型（PV ≥ 需求）判胜的波数
+    old_wins: u32,
+    /// 新模型（真实战斗）判胜的波数
+    new_wins: u32,
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -683,6 +705,177 @@ fn team_pv(gods: &[GodState; 6], gear: &[u8; 3], synergy: f64, dev_w: f64) -> f6
     let eff = avg + dev_w * (hi - avg);
     let gpv: f64 = gear.iter().map(|&t| gear_pv(t)).sum();
     100.0 * eff * synergy + gpv
+}
+
+// ─────────────────────────────────────────────────────────────
+// 战力 → 真实战斗（v3：血量维度）
+// ─────────────────────────────────────────────────────────────
+
+/// 模拟用的战斗粒度。
+///
+/// 实机是 60Hz（dt = 1/60s）；模拟用 0.5s 换取 30× 吞吐。
+/// 两者跑同一套公式，差异只来自行动条切分粒度——它影响"某一刻谁先出手"，
+/// 不影响"胜率随战力比是否连续"这个模拟要回答的问题。
+const SIM_DT: f32 = 0.5;
+
+/// 玩家阵位：前排 3 + 后排 3（与 `board.rs` 的上阵名单同构）。
+const PLAYER_POS: [(u8, u8); 6] = [(0, 0), (0, 1), (0, 2), (2, 0), (2, 1), (2, 2)];
+
+/// 一次战斗的双方输入。
+struct Combatants {
+    /// 每尊神的个人 PV（总量按等级倍率分摊，保留「单核集中」）
+    player_pv: [f64; 6],
+    /// 每尊神的等级（碾压判定用）
+    player_level: [u16; 6],
+    /// 敌方各单位 PV
+    enemy_pv: Vec<f64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BattleOutcome {
+    won: bool,
+    player_hp: f32,
+}
+
+/// 碾压倍率的运行时覆盖（0 = 不覆盖，直接用 `grades.ron` 的值）。
+///
+/// 为什么用原子量而不是给 `BattleRules` 加参数：碾压倍率是**配置**的一部分，
+/// 而 `battle_rules()` 被几十万次战斗调用，不该为了一次敏感度扫描把参数
+/// 一路透传下去。存 `f32` 的位模式而不是 `Ordering` 的 `AtomicF32`，
+/// 是因为 std 至今没有原子浮点。
+static CRUSH_MULT: AtomicU32 = AtomicU32::new(0);
+
+fn set_crush_mult(v: Option<f32>) {
+    let bits = v.map_or(0, f32::to_bits);
+    CRUSH_MULT.store(bits, Ordering::Relaxed);
+}
+
+fn battle_rules() -> BattleRules {
+    let mut r = rules().battle;
+    // 模拟器不读战报：几十万场战斗，日志分配是纯浪费。
+    r.capture_log = false;
+    let bits = CRUSH_MULT.load(Ordering::Relaxed);
+    if bits != 0 {
+        r.crushing.damage_mult = f32::from_bits(bits);
+    }
+    r
+}
+
+/// 敌方阵位：从最前排开始填，列优先用完再换行。
+fn enemy_pos(i: usize) -> (u8, u8) {
+    let row = u8::try_from(i / 3).unwrap_or(2);
+    let col = u8::try_from(i % 3).unwrap_or(2);
+    (row.min(2), col)
+}
+
+/// 按 `enemies.ron` 的构成把敌方总战力摊到各单位。
+fn enemy_split(kind: RoomType, act: u8, total: f64) -> Vec<f64> {
+    if kind == RoomType::NonCombat || total <= 0.0 {
+        return Vec::new();
+    }
+    let comp = config()
+        .enemies
+        .composition
+        .iter()
+        .find(|c| c.kind == kind.id() && c.act == act)
+        .or_else(|| {
+            config()
+                .enemies
+                .composition
+                .iter()
+                .find(|c| c.kind == kind.id())
+        });
+    let Some(comp) = comp else {
+        return vec![total];
+    };
+    let n = usize::from(comp.units).max(1);
+    match comp.layout {
+        LayoutCfg::Even => vec![total / n as f64; n],
+        LayoutCfg::EliteLed {
+            pct_main,
+            pct_escort,
+        } => {
+            let mut v = vec![total * pct_main];
+            v.extend(std::iter::repeat_n(total * pct_escort, n.saturating_sub(1)));
+            v
+        }
+        LayoutCfg::BossLed {
+            pct_boss,
+            pct_guard,
+        } => {
+            let mut v = vec![total * pct_boss];
+            v.extend(std::iter::repeat_n(total * pct_guard, n.saturating_sub(1)));
+            v
+        }
+    }
+}
+
+/// 打一场真实战斗，返回胜负与战后血线。
+fn resolve_battle(c: &Combatants) -> BattleOutcome {
+    let model = PowerModel::new(rules().base_stats);
+    let mut units = Vec::with_capacity(6 + c.enemy_pv.len());
+
+    for (i, pv) in c.player_pv.iter().enumerate() {
+        let (row, col) = PLAYER_POS[i.min(PLAYER_POS.len() - 1)];
+        units.push(Unit::new(
+            u32::try_from(i).unwrap_or(0) + 1,
+            Side::Player,
+            c.player_level[i],
+            model.stats(*pv as f32),
+            BoardPos::new(row, col),
+        ));
+    }
+
+    // 敌人等级由自身 PV 反查：这样「神威碾压」按等级判定，
+    // 不需要再给敌人发明一个只有模拟器认得的强度字段。
+    let atk_base = rules().base_stats.atk.max(1.0);
+    for (j, pv) in c.enemy_pv.iter().enumerate() {
+        let pv32 = *pv as f32;
+        let level = rules().level.level_for_mult(pv32 / atk_base);
+        let (row, col) = enemy_pos(j);
+        units.push(Unit::new(
+            u32::try_from(j).unwrap_or(0) + 100,
+            Side::Enemy,
+            level,
+            model.stats(pv32),
+            BoardPos::new(row, col),
+        ));
+    }
+
+    let mut battle = Battle::new(units, battle_rules());
+    // 不用 run_to_end：它按 1/tick_hz 推进。模拟器用 SIM_DT 粗粒度推进，
+    // 同一套公式、同一套超时（引擎按累计秒数判），只是"帧"更粗。
+    let max_steps = (rules().battle.timeout_secs / SIM_DT) as u32 + 4;
+    while battle.result.is_none() && battle.tick < max_steps {
+        battle.step(SIM_DT);
+    }
+    BattleOutcome {
+        won: battle.player_won(),
+        player_hp: battle.hp_ratio(Side::Player),
+    }
+}
+
+/// 队伍 PV 按等级倍率分摊到个人——「单核流」在这里变成真的一个高等级单位，
+/// 而不是一个折算系数。
+fn build_combatants(
+    gods: &[GodState; 6],
+    team_pv: f64,
+    enemy_total: f64,
+    room: &RoomDef,
+) -> Combatants {
+    let mults: Vec<f64> = gods.iter().map(|g| level_mult(g.lv)).collect();
+    let sum: f64 = mults.iter().sum::<f64>().max(1e-9);
+    let mut player_pv = [0.0f64; 6];
+    let mut player_level = [1u16; 6];
+    for i in 0..6 {
+        player_pv[i] = team_pv * mults[i] / sum;
+        player_level[i] = gods[i].lv;
+    }
+    Combatants {
+        player_pv,
+        player_level,
+        enemy_pv: enemy_split(room.ty, room.act, enemy_total),
+    }
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -784,7 +977,8 @@ fn apply_engine(
                     fs.revives += 1;
                 }
             }
-            let dw = (cnt(Tag::DivineWar) * p.trigger_points as f64 * p.dw_gain * s * 0.5).round() as u32;
+            let dw = (cnt(Tag::DivineWar) * p.trigger_points as f64 * p.dw_gain * s * 0.5).round()
+                as u32;
             grant_main(gods, dw, fs);
         }
         // 乘法在「单位数量」：化身增加参战单位，PV 乘区（等级略低）
@@ -842,7 +1036,7 @@ fn apply_engine(
 // ─────────────────────────────────────────────────────────────
 
 fn simulate(p: &Params, lo: &Loadout, rng: &mut Rng) -> RunResult {
-    let rooms = room_table(p.enemy_exp);
+    let rooms = room_table();
     let mut gods = [GodState::new(); 6];
     let mut tags: Vec<Tag> = Vec::new();
     let mut gear = [1u8; 3];
@@ -853,9 +1047,14 @@ fn simulate(p: &Params, lo: &Loadout, rng: &mut Rng) -> RunResult {
     let mut wave_no = 0u32;
     let mut formed_room: Option<u8> = None;
     let needed: usize = lo.quota.iter().map(|&x| x as usize).sum();
-    let mut failed_at: Option<u8>;
+    let failed_at: Option<u8>;
     let mut fs = FactionState::default();
     let mut last_ratio = 0.0f64;
+    // 两种判定的逐波计数：旧模型（PV >= 需求）与新模型（真实战斗）。
+    // 它们跑在同一批随机种子、同一批掉落上，差异只来自判定方式。
+    let mut waves_tested = 0u32;
+    let mut old_wins = 0u32;
+    let mut new_wins = 0u32;
 
     for room in &rooms {
         if room.ty == RoomType::NonCombat {
@@ -883,41 +1082,80 @@ fn simulate(p: &Params, lo: &Loadout, rng: &mut Rng) -> RunResult {
             }
             // ② 分香火 → 等级
             total_faith += faith_pool;
-            for i in 0..6 {
-                let share = faith_pool * lo.faith_split[i];
-                gods[i].add_xp(share);
+            for (i, god) in gods.iter_mut().enumerate() {
+                god.add_xp(faith_pool * lo.faith_split[i]);
             }
             faith_pool = 0.0;
             // ③ 流派引擎
             apply_engine(&mut gods, &tags, lo, p, &mut fs, rng, room.act);
-            // ④ 战斗判定
+            // ④ 战斗判定（真实扣血，不再是 PV 与需求比大小）
             let pv_base = team_pv(&gods, &gear, p.synergy, p.dev_w);
             let pv_mult = 1.0 + p.avatar_pv * fs.avatars as f64;
             let freeze = 1.0 - p.frost_pv * fs.frost as f64;
-            let need = room.player_need() * (1.0 - p.fail_retry_discount.min(0.5)) * freeze;
-            let mut pv = pv_base * pv_mult;
+            // 失败重打折扣与霜蚀削的是**敌人**，所以乘在敌方而不是乘在"需求"上。
+            let enemy_scale = (1.0 - p.fail_retry_discount.min(0.5)) * freeze;
+            let need = room.player_need() * enemy_scale;
+            let mut pv = pv_base * pv_mult * p.pv_probe;
             if fs.converts > 0.0 {
                 pv += need * p.convert_rate * fs.converts;
             }
             last_ratio = if need > 0.0 { pv / need } else { 0.0 };
+            let old_win = pv >= need;
+
+            let combat = build_combatants(&gods, pv, room.enemy_pv() * enemy_scale, room);
+            let outcome = resolve_battle(&combat);
+            waves_tested += 1;
+            if old_win {
+                old_wins += 1;
+            }
+            if outcome.won {
+                new_wins += 1;
+            }
+
             if p.trace {
                 let avg = gods.iter().map(|g| g.lv as f64).sum::<f64>() / 6.0;
                 let hi = gods.iter().map(|g| g.lv).max().unwrap();
                 println!(
-                    "  房{:>2} {:<4} 波{} | 香火 {:>8.0} | 全队LV {:>5.1} (最高 {:>3}) | 词条 {:>2} | 装 T{}T{}T{} | 化身{} 霜蚀{} 信众{:.0} 丹元{:.0} | PV {:>8.1} / 需求 {:>7.1} {}",
-                    room.id, room.ty.label(), w + 1,
-                    total_faith, avg, hi, tags.len(),
-                    gear[0], gear[1], gear[2],
-                    fs.avatars, fs.frost, fs.converts, fs.stock,
-                    pv, need,
-                    if pv >= need { "胜" } else { "败 <<<" }
+                    "  房{:>2} {:<4} 波{} | 香火 {:>8.0} | 全队LV {:>5.1} (最高 {:>3}) | 词条 {:>2} | 装 T{}T{}T{} | 化身{} 霜蚀{} 信众{:.0} 丹元{:.0} | PV {:>8.1} / 需求 {:>7.1} | 血线 {:>3.0}% | 旧{} 新{}",
+                    room.id,
+                    room.ty.label(),
+                    w + 1,
+                    total_faith,
+                    avg,
+                    hi,
+                    tags.len(),
+                    gear[0],
+                    gear[1],
+                    gear[2],
+                    fs.avatars,
+                    fs.frost,
+                    fs.converts,
+                    fs.stock,
+                    pv,
+                    need,
+                    outcome.player_hp * 100.0,
+                    if old_win { "胜" } else { "败" },
+                    if outcome.won { "胜" } else { "败 <<<" }
                 );
             }
-            if pv < need {
+            if !outcome.won {
                 flame = flame.saturating_sub(1);
                 if flame == 0 {
                     failed_at = Some(room.id);
-                    return finish(room, false, &gods, &tags, needed, formed_room, &gear, failed_at, &fs, lo, last_ratio);
+                    return finish(
+                        room,
+                        false,
+                        &gods,
+                        &tags,
+                        needed,
+                        formed_room,
+                        &gear,
+                        failed_at,
+                        &fs,
+                        lo,
+                        last_ratio,
+                        (waves_tested, old_wins, new_wins),
+                    );
                 }
                 room_failed = true;
                 break;
@@ -926,7 +1164,20 @@ fn simulate(p: &Params, lo: &Loadout, rng: &mut Rng) -> RunResult {
 
         if room_failed {
             failed_at = Some(room.id);
-            return finish(room, false, &gods, &tags, needed, formed_room, &gear, failed_at, &fs, lo, last_ratio);
+            return finish(
+                room,
+                false,
+                &gods,
+                &tags,
+                needed,
+                formed_room,
+                &gear,
+                failed_at,
+                &fs,
+                lo,
+                last_ratio,
+                (waves_tested, old_wins, new_wins),
+            );
         }
 
         // ⑤ 房间奖励
@@ -952,7 +1203,20 @@ fn simulate(p: &Params, lo: &Loadout, rng: &mut Rng) -> RunResult {
         check_formed(&tags, lo, room.id, &mut formed_room);
     }
 
-    finish(&rooms[14], true, &gods, &tags, needed, formed_room, &gear, None, &fs, lo, last_ratio)
+    finish(
+        &rooms[14],
+        true,
+        &gods,
+        &tags,
+        needed,
+        formed_room,
+        &gear,
+        None,
+        &fs,
+        lo,
+        last_ratio,
+        (waves_tested, old_wins, new_wins),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -968,6 +1232,7 @@ fn finish(
     fs: &FactionState,
     lo: &Loadout,
     pv_ratio: f64,
+    tally: (u32, u32, u32),
 ) -> RunResult {
     let avg = gods.iter().map(|g| g.lv as f64).sum::<f64>() / 6.0;
     let max_tier = *gear.iter().max().unwrap();
@@ -997,6 +1262,9 @@ fn finish(
         frost: fs.frost,
         converts: fs.converts,
         pv_ratio,
+        waves: tally.0,
+        old_wins: tally.1,
+        new_wins: tally.2,
     }
 }
 
@@ -1054,7 +1322,7 @@ fn draft_tag(tags: &mut Vec<Tag>, lo: &Loadout, room: RoomType, p: &Params, rng:
         if gap <= 0 {
             continue;
         }
-        if best.map_or(true, |(_, g)| gap > g) {
+        if best.is_none_or(|(_, g)| gap > g) {
             best = Some((cand, gap));
         }
     }
@@ -1067,9 +1335,10 @@ fn check_formed(tags: &[Tag], lo: &Loadout, room: u8, formed_room: &mut Option<u
     if formed_room.is_some() {
         return;
     }
-    let full = TAG_ALL.iter().enumerate().all(|(i, &t)| {
-        tags.iter().filter(|&&x| x == t).count() as u8 >= lo.quota[i]
-    });
+    let full = TAG_ALL
+        .iter()
+        .enumerate()
+        .all(|(i, &t)| tags.iter().filter(|&&x| x == t).count() as u8 >= lo.quota[i]);
     if full {
         *formed_room = Some(room);
     }
@@ -1128,6 +1397,9 @@ struct Stats {
     frost_sum: f64,
     converts_sum: f64,
     pv_ratio_sum: f64,
+    waves_sum: u64,
+    old_win_sum: u64,
+    new_win_sum: u64,
     fail_hist: std::collections::BTreeMap<u8, u32>,
 }
 
@@ -1170,6 +1442,27 @@ impl Stats {
         self.frost_sum += r.frost as f64;
         self.converts_sum += r.converts;
         self.pv_ratio_sum += r.pv_ratio;
+        self.waves_sum += u64::from(r.waves);
+        self.old_win_sum += u64::from(r.old_wins);
+        self.new_win_sum += u64::from(r.new_wins);
+    }
+
+    /// 旧模型（布尔判定）的逐波胜率
+    fn old_win_rate(&self) -> f64 {
+        if self.waves_sum == 0 {
+            0.0
+        } else {
+            100.0 * self.old_win_sum as f64 / self.waves_sum as f64
+        }
+    }
+
+    /// 新模型（真实战斗）的逐波胜率
+    fn new_win_rate(&self) -> f64 {
+        if self.waves_sum == 0 {
+            0.0
+        } else {
+            100.0 * self.new_win_sum as f64 / self.waves_sum as f64
+        }
     }
 
     fn pct(&self, n: u32) -> f64 {
@@ -1201,10 +1494,34 @@ impl Stats {
 // ─────────────────────────────────────────────────────────────
 
 const N_RUNS: u32 = 1000;
-/// 全局难度总闸的定案值（由 ⑥ 段扫描确定）
-const FINAL_SCALE: f64 = 0.92;
+/// 阶跃检查的每档局数（10 档 × 该值，总战斗数不大，可以给足样本）
+const PROBE_RUNS: u32 = 120;
+/// 全局难度总闸。
+///
+/// 旧布尔模型的定案值是 0.92。血量维度上线后由 ⑧ 段重扫，取 0.80：
+/// 这是中位通关率第一次落进 docs/12 §5 要求的「中等难度」（44.5%）。
+///
+/// **但这个数不能直接当可交付基线**。同一条扫描里，0.80 的极差是 100pp——
+/// 轮回 / 礼序 / 英灵 归零，单核 / 归化 仍是 100%。分布是双峰的，
+/// 总闸只能整体平移，压不平双峰（docs/14 §4）。
+/// 要变成可交付的配平，得先解决「集中度在血量维度是平方红利」这个结构问题，
+/// 而不是继续拧这个旋钮。
+const FINAL_SCALE: f64 = 0.80;
 
-/// 某流派在给定参数下的平均「终局 PV/需求」
+/// 标定口径：「八流派站在同一条起跑线」上，这条线定在哪里。
+///
+/// 旧布尔模型必须取 >1.0，因为判定是 `PV >= 需求` 的非黑即白；1.0 以下是必败区，
+/// 标定线只能贴在断崖边。血量维度里 1.0 是"势均力敌"的真实中点，
+/// 所以这个数由 ⓪a 段的实测裁决，而不是从旧模型继承。
+///
+/// **实测裁决结果：取 1.10**。八条线的通关率极差是
+/// 1.10 → 14pp、1.05 → 22pp、1.00 → 36pp、0.97 → 100pp、0.94 → 100pp。
+/// 越往难的一端走，极差越大——因为难度作用在"谁先死"上，而死的顺序由结构决定。
+/// 所以标定线的职责是**拉平差距**（取极差最小处），难度交给 `FINAL_SCALE` 调。
+/// 这个分工是模拟器存在的理由：一个旋钮管公平，另一个管难。
+const CALIB_TARGET: f64 = 1.10;
+
+/// 某流派在给定参数下的平均「终局 PV/需求」。
 fn mean_ratio(p: &Params, li: usize, n: u32, seed: u64) -> f64 {
     let los = loadouts();
     let mut sum = 0.0;
@@ -1215,16 +1532,22 @@ fn mean_ratio(p: &Params, li: usize, n: u32, seed: u64) -> f64 {
     sum / n as f64
 }
 
-/// 二分求解该流派的标定系数，使其 PV/需求 命中 target
-fn solve_calib(base: &Params, li: usize, target: f64) -> f64 {
+/// 二分求解标定系数，使该流派的「PV/需求」命中 `target_ratio`。
+///
+/// **为什么标定比值而不是通关率**：实测通关率对标定系数是阶跃的——
+/// 旧模型里同一流派在 calib=0.902 时 70%、0.895 时 0%，因为"某一波被打死"是吸收态，
+/// 一局的成败不随战力连续变化。用二阶量标定会得到随机的解。
+/// 比值是连续、确定的一阶量：它保证八流派站在同一条"数值"起跑线上，
+/// 而"同样的数值能不能赢"正是要测的结构差异，不能被标定抹平。
+fn solve_calib_to_ratio(base: &Params, li: usize, target_ratio: f64, iters: u32, n: u32) -> f64 {
     let mut lo = 0.10f64;
     let mut hi = 8.0f64;
-    for _ in 0..26 {
+    for _ in 0..iters {
         let mid = (lo + hi) / 2.0;
         let mut p = *base;
         p.calib[li] = mid;
-        let r = mean_ratio(&p, li, 400, 0x0C0C);
-        if r < target {
+        let r = mean_ratio(&p, li, n, 0x0C0C);
+        if r < target_ratio {
             lo = mid;
         } else {
             hi = mid;
@@ -1233,15 +1556,23 @@ fn solve_calib(base: &Params, li: usize, target: f64) -> f64 {
     (lo + hi) / 2.0
 }
 
+/// 一次解出全部八个流派的标定系数（低精度版，供 ⓪a 的标定线扫描用）。
+fn solve_all(base: &Params, target_ratio: f64, iters: u32, n: u32) -> [f64; 8] {
+    let mut out = [1.0f64; 8];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = solve_calib_to_ratio(base, i, target_ratio, iters, n);
+    }
+    out
+}
+
 fn run_suite(p: &Params, seed0: u64) -> Vec<(Loadout, Stats)> {
     let los = loadouts();
     let mut out = Vec::new();
     for (li, lo) in los.into_iter().enumerate() {
         let mut st = Stats::default();
         for i in 0..N_RUNS {
-            let mut rng = Rng::new(
-                seed0 ^ ((i as u64) << 17) ^ (li as u64 * 7919) ^ (i as u64 * 31),
-            );
+            let mut rng =
+                Rng::new(seed0 ^ ((i as u64) << 17) ^ (li as u64 * 7919) ^ (i as u64 * 31));
             let r = simulate(p, &lo, &mut rng);
             st.add(&r);
         }
@@ -1255,8 +1586,18 @@ fn print_suite(title: &str, p: &Params) {
     println!("{}", title);
     println!("{}", "─".repeat(126));
     println!(
-        "{:<12} {:>8} {:>9} {:>8} {:>7} {:>8} {:>8} {:>8} {:>9} {:>7}",
-        "流派", "幕一存活", "终局胜率", "成型率", "成型房", "成型后胜率", "全队LV", "PV/需求", "溢出浪费", "词条"
+        "{:<12} {:>8} {:>9} {:>8} {:>7} {:>8} {:>8} {:>8} {:>9} {:>7} {:>8}",
+        "流派",
+        "幕一存活",
+        "终局胜率",
+        "成型率",
+        "成型房",
+        "成型后胜率",
+        "全队LV",
+        "PV/需求",
+        "溢出浪费",
+        "词条",
+        "主C/均"
     );
     let suite = run_suite(p, 0x5EED_1234);
     let mut formed_rates = Vec::new();
@@ -1267,8 +1608,15 @@ fn print_suite(title: &str, p: &Params) {
         } else {
             0.0
         };
+        // 集中度：主 C 等级 / 全队均级。这个比值决定「神威碾压」的触发面——
+        // 敌人等级由自身 PV 反查，主 C 越突出，越容易对全场打出 ×3。
+        let conc = if st.lv_avg_sum > 0.0 {
+            st.lv_main_sum as f64 / st.lv_avg_sum
+        } else {
+            0.0
+        };
         println!(
-            "{:<12} {:>7.1}% {:>8.1}% {:>7.1}% {:>7.1} {:>7.1}% {:>8.0} {:>8.2} {:>8.1}% {:>7.2}",
+            "{:<12} {:>7.1}% {:>8.1}% {:>7.1}% {:>7.1} {:>7.1}% {:>8.0} {:>8.2} {:>8.1}% {:>7.2} {:>8.2}",
             lo.name,
             st.pct(st.act1_alive),
             st.pct(st.cleared),
@@ -1279,6 +1627,7 @@ fn print_suite(title: &str, p: &Params) {
             st.pv_ratio_sum / st.runs as f64,
             over_pct,
             st.tags_sum as f64 / st.runs as f64,
+            conc
         );
         formed_rates.push(st.pct(st.formed));
         formed_wins.push(st.formed_win_rate());
@@ -1287,7 +1636,7 @@ fn print_suite(title: &str, p: &Params) {
     // 卡关分布
     for (lo, st) in &suite {
         let mut top: Vec<(u8, u32)> = st.fail_hist.iter().map(|(&k, &v)| (k, v)).collect();
-        top.sort_by(|a, b| b.1.cmp(&a.1));
+        top.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
         top.truncate(3);
         let s: Vec<String> = top.iter().map(|(r, c)| format!("房{} {}", r, c)).collect();
         println!("  {:<10} 卡关 Top3: {}", lo.name, s.join(" / "));
@@ -1325,53 +1674,109 @@ fn pearson(xs: &[f64], ys: &[f64]) -> f64 {
 }
 
 fn main() {
-    println!("╔══════════════════════════════════════════════════════════════════════════════════════════════════════════╗");
-    println!("║  万神黄昏 · 八流派千局模拟（战斗层 v2）                                                                  ║");
+    if let Err(e) = init_config() {
+        eprintln!("✖ 配置加载失败：{e}");
+        std::process::exit(1);
+    }
     println!(
-        "║  每流派 {} 局 · 11 词条 / 8 引擎 · 公式与 config/*.ron 同口径                                              ║",
+        "╔══════════════════════════════════════════════════════════════════════════════════════════════════════════╗"
+    );
+    println!(
+        "║  万神黄昏 · 八流派千局模拟（战斗层 v2）                                                                  ║"
+    );
+    println!(
+        "║  每流派 {} 局 · 11 词条 / 8 引擎 · 数值来自 config/*.ron，战斗调用 tog-core::Battle                     ║",
         N_RUNS
     );
-    println!("╚══════════════════════════════════════════════════════════════════════════════════════════════════════════╝");
+    println!(
+        "╚══════════════════════════════════════════════════════════════════════════════════════════════════════════╝"
+    );
 
     // ⓪ 标定：先让八流派站在同一条战力起跑线上
     println!("\n{}", "═".repeat(126));
-    println!("⓪ 引擎标定（求解每流派的系数，使「终局 PV/需求」= 1.05）");
+    println!(
+        "⓪ 引擎标定（求解每流派系数，使「PV/需求」= {:.2}，标定线由 ⓪a 裁决）",
+        CALIB_TARGET
+    );
     println!("  目的：把「数值大小」这个干扰项消掉，剩下的差异才是「结构差异」");
+    println!("  注意：标定只拉平「数值」，不拉平「结果」。同样一条标定线上，");
+    println!(
+        "        真实战斗打出来的通关率会因结构（集中度/节奏/上限）而不同——那正是要测的东西。"
+    );
     println!("{}", "═".repeat(126));
     let raw = Params::default();
     let los_solve = loadouts();
+
+    // ⓪a 标定线本身怎么定
+    //
+    // 这一步是这一版最重要的方法修正。旧布尔模型里，「标定线」只能取 >1.0，
+    // 因为判定是 `PV >= 需求` 的非黑即白，1.0 以下一律败北——标定线就是断崖边，
+    // 取 1.05 纯粹是为了不站在悬崖上。
+    // 血量维度里 1.0 意味着"势均力敌"，是一个有意义的中点，不是悬崖。
+    // 所以"标定到 1.05"这个从旧模型继承来的口径必须重新裁决，
+    // 判据是：哪条线上的八流派分布最接近"中等难度 + 可配平"。
+    println!("\n{}", "═".repeat(126));
+    println!("⓪a 标定线裁决（八流派站在「PV/需求 = 多少」这条线上）");
+    println!("  判据：中位通关率越接近 45%、极差越小，这条线就越适合当配平基线。");
+    println!("{}", "═".repeat(126));
     println!(
-        "  {:<12} {:>10} {:>10} {:>12} {:>12}",
-        "流派", "原始比值", "标定系数", "标定后比值", "全队LV"
+        "  {:<10} {:>10} {:>14} {:>10}",
+        "标定线", "中位通关率", "通关率分布", "极差"
+    );
+    for t in [1.10f64, 1.05, 1.00, 0.97, 0.94] {
+        let cs = solve_all(&raw, t, 12, 160);
+        let mut v = Vec::new();
+        for (i, lo) in los_solve.iter().enumerate() {
+            let mut pp = raw;
+            pp.calib = cs;
+            let mut st = Stats::default();
+            for k in 0..200u32 {
+                let mut rng = Rng::new(0x0C0C ^ ((k as u64) << 17) ^ (i as u64 * 7919));
+                st.add(&simulate(&pp, lo, &mut rng));
+            }
+            v.push(st.pct(st.cleared));
+        }
+        let mut sorted = v.clone();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let med = (sorted[3] + sorted[4]) / 2.0;
+        let lo_v = sorted.iter().cloned().fold(f64::INFINITY, f64::min);
+        let hi_v = sorted.iter().cloned().fold(0.0f64, f64::max);
+        println!(
+            "  {:<10.2} {:>9.1}% {:>8.1}–{:>5.1}% {:>7.0}pp",
+            t,
+            med,
+            lo_v,
+            hi_v,
+            hi_v - lo_v
+        );
+    }
+
+    println!(
+        "\n  {:<12} {:>10} {:>10} {:>12} {:>12}",
+        "流派", "原始比值", "标定系数", "标定后比值", "标定线"
     );
     let mut calib = [1.0f64; 8];
     for (i, lo) in los_solve.iter().enumerate() {
-        let before = mean_ratio(&raw, i, 400, 0x0C0C);
-        let c = solve_calib(&raw, i, 1.05);
+        let before = mean_ratio(&raw, i, 200, 0x0C0C);
+        // 求解与复测必须用同一个样本量：120 与 200 的 pv_ratio 方差不同，
+        // 换样本量会让"求解结果"和"打印出来的比值"对不上（实测差 0.08）。
+        let c = solve_calib_to_ratio(&raw, i, CALIB_TARGET, 16, 200);
         calib[i] = c;
         let mut pp = raw;
         pp.calib[i] = c;
-        let after = mean_ratio(&pp, i, 400, 0x0C0C);
-        let mut st = Stats::default();
-        for k in 0..400u32 {
-            let mut rng = Rng::new(0x0C0C ^ ((k as u64) << 17) ^ (i as u64 * 7919));
-            st.add(&simulate(&pp, &los_solve[i], &mut rng));
-        }
+        let after = mean_ratio(&pp, i, 200, 0x0C0C);
         println!(
-            "  {:<12} {:>10.2} {:>10.3} {:>12.2} {:>12.0}",
-            lo.name,
-            before,
-            c,
-            after,
-            st.lv_avg_sum / st.runs as f64
+            "  {:<12} {:>10.2} {:>10.3} {:>12.2} {:>12.2}",
+            lo.name, before, c, after, CALIB_TARGET
         );
     }
     println!("\n  // 粘贴进 Params::default()：");
     println!("  calib: {:?},", calib);
 
-    let mut base = Params::default();
-    base.calib = calib;
-    // 定案难度总闸：⑥ 段扫描显示 0.92 时中位数 ≈ 50%
+    let base = Params {
+        calib,
+        ..Params::default()
+    };
     let final_p = {
         let mut p = base;
         p.engine_scale = FINAL_SCALE;
@@ -1396,11 +1801,13 @@ fn main() {
         let mut rng = Rng::new(0xDEAD_BEEF);
         let r = simulate(&p, &los_all[trace_idx], &mut rng);
         println!(
-            "  → {} / 卡在房 {} / 全队均级 {:.0} / 主C {} / 词条 {}/{} / 引擎发放 {} 级 / 溢出浪费 {} 级",
+            "  → {} / 卡在房 {}（第 {} 幕） / 全队均级 {:.0} / 主C {} / 锻器 T{} / 词条 {}/{} / 引擎发放 {} 级 / 溢出浪费 {} 级",
             if r.cleared { "通关" } else { "陨落" },
             r.reached_room,
+            r.reached_act,
             r.final_lv_avg,
             r.final_lv_main,
+            r.max_tier,
             r.tags_collected,
             r.tags_needed,
             r.granted,
@@ -1409,13 +1816,19 @@ fn main() {
     }
 
     // ① 基准
-    print_suite("② 八流派基准（三选一 / 掉落节奏 1-2-1 / 溢出重定向 ON / 霜蚀层上限 5）", &base);
+    print_suite(
+        "② 八流派基准（标定到 1.10 线 · engine_scale = 1.00 未加难度总闸 · 三选一 / 1-2-1 / 重定向 ON）",
+        &base,
+    );
 
     // ② 分离结构强度与成型概率
     println!("\n{}", "═".repeat(126));
     println!("③ 成型难度 vs 结构强度（回答 docs/11 §6 的 A/B 抉择）");
     println!("{}", "═".repeat(126));
-    println!("  {:<12} {:>9} {:>9} {:>10} {:>12}  判定", "流派", "成型率", "成型房", "成型后胜率", "期望胜率");
+    println!(
+        "  {:<12} {:>9} {:>9} {:>10} {:>12}  判定",
+        "流派", "成型率", "成型房", "成型后胜率", "期望胜率"
+    );
     let suite = run_suite(&final_p, 0x5EED_1234);
     let mut rows: Vec<(String, f64, f64, f64)> = Vec::new();
     for (lo, st) in &suite {
@@ -1427,26 +1840,89 @@ fn main() {
             st.avg_formed_room(),
             st.formed_win_rate(),
             expect,
-            if st.formed_win_rate() >= 50.0 { "成型即强" } else { "" }
+            if st.formed_win_rate() >= 50.0 {
+                "成型即强"
+            } else {
+                ""
+            }
         );
-        rows.push((lo.name.to_string(), st.pct(st.formed), st.avg_formed_room(), st.formed_win_rate()));
+        rows.push((
+            lo.name.to_string(),
+            st.pct(st.formed),
+            st.avg_formed_room(),
+            st.formed_win_rate(),
+        ));
     }
     {
         let f: Vec<f64> = rows.iter().map(|r| r.1).collect();
         let w: Vec<f64> = rows.iter().map(|r| r.3).collect();
         let fr: Vec<f64> = rows.iter().map(|r| r.2).collect();
         println!("\n  成型率 ↔ 成型后胜率        r = {:+.3}", pearson(&f, &w));
-        println!("  成型房（越晚越难）↔ 成型后胜率  r = {:+.3}", pearson(&fr, &w));
-        println!("  → r ≥ 0：成型越难，成型后越强 → 方差是风险回报，选方案 A（接受方差 + 风险补偿）");
+        println!(
+            "  成型房（越晚越难）↔ 成型后胜率  r = {:+.3}",
+            pearson(&fr, &w)
+        );
+        println!(
+            "  → r ≥ 0：成型越难，成型后越强 → 方差是风险回报，选方案 A（接受方差 + 风险补偿）"
+        );
         println!("  → r < 0：成型越难，成型后还更弱 → 方差是纯惩罚，选方案 B（拉平词条种类数）");
     }
 
-    // ④ 溢出重定向
+    // ④ 阶跃检查：同一批局，两种判定同时给出逐波胜率
     println!("\n{}", "═".repeat(126));
-    println!("④ 主 C 溢出重定向（docs/09 提出的修法：满级后多余触发流向最低级队友）");
+    println!("④ 阶跃检查（血量维度是否解决了 docs/12 §6 的阶跃）");
+    println!(
+        "  做法：把队伍 PV 整体乘以 0.50 … 1.10，同一批种子各跑 {} 局，",
+        PROBE_RUNS
+    );
+    println!("        同时统计「旧布尔判定 PV≥需求」与「新真实战斗」的逐波胜率，外加通关率。");
+    println!("  判读：逐波胜率若连续上升，说明单场战斗已可插值；");
+    println!("        但通关率（一局 15 房）才是玩家的体验单位——看 Δ 列有没有悬崖。");
     println!("{}", "═".repeat(126));
-    println!("  {:<12} {:>12} {:>12} {:>12} {:>12}", "流派", "OFF 胜率", "ON 胜率", "OFF 主C", "ON 主C");
-    for (lo, st_off) in run_suite(&{ let mut p = final_p; p.redirect_overflow = false; p }, 0xAA01).iter() {
+    println!(
+        "  {:<10} {:>11} {:>11} {:>11} {:>10}",
+        "PV 倍率", "逐波旧", "逐波新", "通关率", "Δ通关"
+    );
+    let mut prev_clear = 0.0f64;
+    for k in 0..=12 {
+        let scale = 0.50 + 0.05 * f64::from(k);
+        let mut p = base;
+        p.pv_probe = scale;
+        let mut st = Stats::default();
+        for i in 0..PROBE_RUNS {
+            let mut rng = Rng::new(0x51E9 ^ ((i as u64) << 17) ^ (trace_idx as u64 * 7919));
+            st.add(&simulate(&p, &los_all[trace_idx], &mut rng));
+        }
+        let clear = st.pct(st.cleared);
+        println!(
+            "  {:<10.2} {:>10.1}% {:>10.1}% {:>10.1}% {:>+9.1}",
+            scale,
+            st.old_win_rate(),
+            st.new_win_rate(),
+            clear,
+            clear - prev_clear
+        );
+        prev_clear = clear;
+    }
+
+    // ⑤ 溢出重定向
+    println!("\n{}", "═".repeat(126));
+    println!("⑤ 主 C 溢出重定向（docs/09 提出的修法：满级后多余触发流向最低级队友）");
+    println!("{}", "═".repeat(126));
+    println!(
+        "  {:<12} {:>12} {:>12} {:>12} {:>12}",
+        "流派", "OFF 胜率", "ON 胜率", "OFF 主C", "ON 主C"
+    );
+    for (lo, st_off) in run_suite(
+        &{
+            let mut p = final_p;
+            p.redirect_overflow = false;
+            p
+        },
+        0xAA01,
+    )
+    .iter()
+    {
         let mut p_on = final_p;
         p_on.redirect_overflow = true;
         let los = loadouts();
@@ -1469,17 +1945,23 @@ fn main() {
         );
     }
 
-    // ⑤ 霜蚀 Boss 上限（证红）
+    // ⑥ 霜蚀 Boss 上限（证红）
     println!("\n{}", "═".repeat(126));
-    println!("⑤ 霜蚀层上限（证红：上限 5 是不是必要的，还是过度设计）");
+    println!("⑥ 霜蚀层上限（证红：上限 5 是不是必要的，还是过度设计）");
     println!("{}", "═".repeat(126));
-    println!("  {:<14} {:>10} {:>10} {:>14}", "霜蚀上限", "霜蚀流胜率", "全队均级", "全流派最高胜率");
+    println!(
+        "  {:<14} {:>10} {:>10} {:>14}",
+        "霜蚀上限", "霜蚀流胜率", "全队均级", "全流派最高胜率"
+    );
     for cap in [3u8, 5, 8, 15] {
         let mut p = final_p;
         p.frost_cap = cap;
         let s = run_suite(&p, 0xBB02);
         let f = s.iter().find(|(l, _)| l.key == "frost_inversion").unwrap();
-        let best = s.iter().map(|(_, st)| st.pct(st.cleared)).fold(0.0f64, f64::max);
+        let best = s
+            .iter()
+            .map(|(_, st)| st.pct(st.cleared))
+            .fold(0.0f64, f64::max);
         println!(
             "  {:<14} {:>9.1}% {:>10.0} {:>13.1}%",
             format!("{} 层", cap),
@@ -1489,34 +1971,59 @@ fn main() {
         );
     }
 
-    // ⑧ 敌人曲线斜率：这是"双稳态"的嫌疑根因
+    // ⑦ 神威碾压倍率（证红）
     println!("\n{}", "═".repeat(126));
-    println!("⑧ 敌人曲线位次指数（enemies.ron 的 1.19）—— 胜率分布是连续还是开关？");
+    println!("⑦ 神威碾压倍率（证红：999 级的 ×3 是不是「两个流派恒 100%」的根因）");
+    println!(
+        "  背景：② 表里 单核 / 归化 恒 100%，且对 engine_scale 完全不敏感（⑧ 段八档都是 100%）。"
+    );
+    println!("        两者主C/均 分别为 1.79 / 2.36，是唯一两支主 C 摸到 999 的——");
+    println!(
+        "        碾压门槛是「目标等级 < 自身 50%」，999 级主 C 对全场敌人都成立，伤害直接 ×3。"
+    );
+    println!("  做法：只改这一个数，其余参数（含标定系数）全部不动，看通关率与极差怎么动。");
     println!("{}", "═".repeat(126));
-    println!("  {:<8} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10} {:>7}",
-        "指数", "轮回", "单核", "养猪", "礼序", "英灵", "化身", "霜蚀", "归化", "极差");
-    for exp in [1.19, 1.16, 1.13, 1.10, 1.07] {
-        let mut p = final_p;
-        p.enemy_exp = exp;
-        let s8 = run_suite(&p, 0xEE05);
-        let v: Vec<f64> = s8.iter().map(|(_, st)| st.pct(st.cleared)).collect();
-        let spread = v.iter().cloned().fold(0.0f64, f64::max) - v.iter().cloned().fold(100.0f64, f64::min);
-        print!("  {:<8.2}", exp);
-        for x in &v { print!("{:>9.1}%", x); }
-        println!("{:>7.0}pp", spread);
+    println!(
+        "  {:<10} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>9} {:>8}",
+        "碾压倍率",
+        "轮回",
+        "单核",
+        "养猪",
+        "礼序",
+        "英灵",
+        "化身",
+        "霜蚀",
+        "归化",
+        "中位数",
+        "极差"
+    );
+    for cm in [1.0f32, 1.5, 2.0, 2.5, 3.0] {
+        set_crush_mult(Some(cm));
+        let s = run_suite(&final_p, 0xCC03);
+        let v: Vec<f64> = s.iter().map(|(_, st)| st.pct(st.cleared)).collect();
+        let mut sorted = v.clone();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let med = (sorted[3] + sorted[4]) / 2.0;
+        print!("  {:<10.1}", cm);
+        for x in &v {
+            print!("{:>7.1}%", x);
+        }
+        println!("{:>8.1}%{:>7.0}pp", med, sorted[7] - sorted[0]);
     }
-    println!("  （极差小 = 八流派被拉平；极差大 = 斜率决定了谁生谁死，与流派无关）");
+    set_crush_mult(None);
 
-    // ⑥ 引擎倍率标定
+    // ⑧ 引擎倍率标定
     println!("\n{}", "═".repeat(126));
-    println!("⑥ 引擎倍率标定（改 engine_scale 一个数，八流派同比缩放，看是否能把中位数推到 45%）");
+    println!("⑧ 引擎倍率标定（改 engine_scale 一个数，八流派同比缩放，看是否能把中位数推到 45%）");
     println!("{}", "═".repeat(126));
     print!("  {:<10}", "倍率");
     for (lo, _) in run_suite(&base, 1).iter() {
         print!("{:>9}", lo.name.chars().take(4).collect::<String>());
     }
     println!("{:>9}{:>8}", "中位数", "极差");
-    for sc in [0.80, 0.85, 0.88, 0.90, 0.92, 0.95, 1.00, 1.10] {
+    for sc in [
+        0.70, 0.75, 0.78, 0.80, 0.82, 0.83, 0.84, 0.85, 0.88, 0.92, 1.00,
+    ] {
         let mut p = final_p;
         p.engine_scale = sc;
         let s = run_suite(&p, 0xCC03);
@@ -1532,11 +2039,14 @@ fn main() {
         println!("{:>8.1}%{:>7.0}pp", med, spread);
     }
 
-    // ⑦ dev_w 敏感度
+    // ⑨ dev_w 敏感度
     println!("\n{}", "═".repeat(126));
-    println!("⑦ 单核权重 dev_w 敏感度（eff = avg + dev_w × (max − avg)）——本模型最不可靠的假设");
+    println!("⑨ 单核权重 dev_w 敏感度（eff = avg + dev_w × (max − avg)）——本模型最不可靠的假设");
     println!("{}", "═".repeat(126));
-    println!("  {:<10} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9}", "dev_w", "轮回", "单核", "养猪", "礼序", "英灵", "化身", "霜蚀", "归化");
+    println!(
+        "  {:<10} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9}",
+        "dev_w", "轮回", "单核", "养猪", "礼序", "英灵", "化身", "霜蚀", "归化"
+    );
     for dw in [0.00, 0.10, 0.15, 0.25, 0.40] {
         let mut p = final_p;
         p.dev_w = dw;
@@ -1548,17 +2058,23 @@ fn main() {
         println!();
     }
 
-    // ⑨ 定案：把全局总闸调到中位数 ≈45%
+    // ⑩ 定案：把全局总闸调到中位数 ≈45%
     print_suite(
-        &format!("⑨ 定案参数（engine_scale = {:.2}）—— 这才是可交付的配平基线", FINAL_SCALE),
+        &format!(
+            "⑩ 定案参数（engine_scale = {:.2}）—— 这才是可交付的配平基线",
+            FINAL_SCALE
+        ),
         &final_p,
     );
 
-    // ⑩ 掉落节奏：与 tools/sim2 的「11 次掉落」对齐
+    // ⑪ 掉落节奏：与 tools/sim2 的「11 次掉落」对齐
     println!("\n{}", "═".repeat(126));
-    println!("⑩ 掉落节奏对成型率的影响（tools/sim2 定案 11 次掉落，本模拟器默认 15 次）");
+    println!("⑪ 掉落节奏对成型率的影响（tools/sim2 定案 11 次掉落，本模拟器默认 15 次）");
     println!("{}", "═".repeat(126));
-    println!("  {:<14} {:>8} {:>10} {:>10} {:>12}", "节奏(战斗/精英/杂)", "总掉落", "成型率均值", "成型房均值", "终局胜率均值");
+    println!(
+        "  {:<14} {:>8} {:>10} {:>10} {:>12}",
+        "节奏(战斗/精英/杂)", "总掉落", "成型率均值", "成型房均值", "终局胜率均值"
+    );
     for (b, e, n) in [(1u8, 2u8, 1u8), (1, 1, 1), (1, 2, 0), (1, 1, 0)] {
         let mut p = final_p;
         p.drops_battle = b;
@@ -1567,12 +2083,21 @@ fn main() {
         let total = 6 * b + 3 * e + 3 * n;
         let s10 = run_suite(&p, 0xFF06);
         let fr: f64 = s10.iter().map(|(_, st)| st.pct(st.formed)).sum::<f64>() / 8.0;
-        let fm: f64 = s10.iter().filter(|(_, st)| st.formed_count > 0)
-            .map(|(_, st)| st.avg_formed_room()).sum::<f64>()
+        let fm: f64 = s10
+            .iter()
+            .filter(|(_, st)| st.formed_count > 0)
+            .map(|(_, st)| st.avg_formed_room())
+            .sum::<f64>()
             / s10.iter().filter(|(_, st)| st.formed_count > 0).count() as f64;
         let wr: f64 = s10.iter().map(|(_, st)| st.pct(st.cleared)).sum::<f64>() / 8.0;
-        println!("  {:<14} {:>8} {:>9.1}% {:>10.1} {:>11.1}%",
-            format!("{}-{}-{}", b, e, n), total, fr, fm, wr);
+        println!(
+            "  {:<14} {:>8} {:>9.1}% {:>10.1} {:>11.1}%",
+            format!("{}-{}-{}", b, e, n),
+            total,
+            fr,
+            fm,
+            wr
+        );
     }
     println!("  → 若 1-2-1（15 次）与 sim2 的 11 次差距 >10pp，两份报告必须统一口径才能对比。");
 

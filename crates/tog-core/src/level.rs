@@ -156,6 +156,26 @@ impl LevelCurve {
         self.table[idx]
     }
 
+    /// 反查：倍率达到 `mult` 所需的等级（表上线性扫描，越界钳位）。
+    ///
+    /// 用途：把战力（PV）换算成敌人等级，让「神威碾压」在模拟里也能按等级判定，
+    /// 而不是另外发明一套"敌人强度"字段。
+    #[must_use]
+    pub fn level_for_mult(&self, mult: f32) -> u16 {
+        // 表单调递增，二分即可；1000 项线性扫描也够快，但二分更稳。
+        let mut lo = 0usize;
+        let mut hi = self.table.len() - 1;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.table[mid] < mult {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        self.range.min + lo as u16
+    }
+
     /// 曲线在 `level` 处的单级增幅（用于校验与报表）。
     #[must_use]
     pub fn step(&self, level: u16) -> f32 {

@@ -22,6 +22,7 @@
 //! - [`level`]：等级倍率分段、质变节点、XP 曲线
 //! - [`combat`]：确定性战斗（零随机、ATB 行动条、血量维度判定）
 //! - [`rules`]：把上述参数打成一个可注入的 [`Rules`]
+//! - [`power`]：战力（PV）与战斗属性的线性换算
 
 #![forbid(unsafe_code)]
 // 模块与公开类型均有文档；字段级 missing_docs 在原型阶段只会淹没真实警告，
@@ -29,6 +30,7 @@
 
 pub mod combat;
 pub mod level;
+pub mod power;
 pub mod rules;
 
 pub use combat::{
@@ -38,4 +40,5 @@ pub use combat::{
 pub use level::{
     CurveError, GradeGrant, GradeTier, Grades, LevelCurve, LevelRange, LevelSegment, XpCurve,
 };
+pub use power::PowerModel;
 pub use rules::Rules;

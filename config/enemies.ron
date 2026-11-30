@@ -53,9 +53,16 @@
         (type: "elite", act: 3, units: 3, layout: EliteLed(pct_main: 0.50, pct_escort: 0.25)),
 
         // BOSS：1 Boss + 3 护卫，护卫占用我方攻击次数，让"击杀溢出"有价值
-        (type: "boss", act: 1, units: 4, layout: BossLed(pct_boss: 0.70, pct_guard: 0.10)),
-        (type: "boss", act: 2, units: 4, layout: BossLed(pct_boss: 0.70, pct_guard: 0.10)),
-        (type: "boss", act: 3, units: 4, layout: BossLed(pct_boss: 0.70, pct_guard: 0.10)),
+        //
+        // 【2026-11-30 改：0.70 → 0.40】血量维度上线后用 tools/sim 实测：
+        //   pct_boss=0.70 意味着 BOSS 单体握着全波 70% 战力 ≈ 单兵的 2.8 倍；
+        //   在"PV>=need"的布尔判定里这只是一行数字，在真实扣血里它就是无敌——
+        //   八流派通关率全部被钉在 0~0.8%（见 docs/14）。
+        //   0.40 对应 1.6 倍单兵，与精英主怪（0.50×3=1.5 倍）同一量级，
+        //   这是 BOSS 该有的"压迫感"而不是"数值碾压"。
+        (type: "boss", act: 1, units: 4, layout: BossLed(pct_boss: 0.40, pct_guard: 0.20)),
+        (type: "boss", act: 2, units: 4, layout: BossLed(pct_boss: 0.40, pct_guard: 0.20)),
+        (type: "boss", act: 3, units: 4, layout: BossLed(pct_boss: 0.40, pct_guard: 0.20)),
     ],
 
     // ── 三幕敌人词条（赋予敌人行为特征，不改变数值）───────────
