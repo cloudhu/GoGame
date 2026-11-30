@@ -8,6 +8,9 @@
 *.py   text eol=lf
 *.html text eol=lf
 
+# Windows 批处理必须 CRLF：cmd.exe 对 LF-only 的标签/跳转解析不可靠
+*.bat  text eol=crlf
+
 # 二进制
 *.exe  binary
 *.png  binary
