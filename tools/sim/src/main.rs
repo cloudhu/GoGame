@@ -26,6 +26,7 @@ use tog_config::enemies::LayoutCfg;
 use tog_core::PowerModel;
 use tog_core::Rules;
 use tog_core::combat::{Battle, BattleRules, BoardPos, Side, Unit};
+use tog_core::pilot::PilotProgress;
 
 static CONFIG: OnceLock<Config> = OnceLock::new();
 static RULES: OnceLock<Rules> = OnceLock::new();
@@ -1928,6 +1929,361 @@ fn run_gap_scan(runs: u32) {
     );
 }
 
+// ─────────────────────────────────────────────────────────────
+// 棋手层：体力分配扫描（tog-sim pilot）
+// ─────────────────────────────────────────────────────────────
+//
+// 这一节只回答一个问题：**一局体力够不够同时买牌与买经验**。
+//
+// 它不跑战斗，也不生成阵容——因为「棋手等级」的全部作用（商店阶位门控、
+// 人口上限）都要等阵容/商店层才能生效。这里能测的是更窄的一件事：
+// 三条策略下，棋手分别在第几波到达几级，以及体力被谁花掉了。
+//
+// 这个窄问题的价值在于：`docs/16 §1.2` 的「到达波次」表是**手算**的。
+// 手算会漏掉溢出（升级后剩余经验）、漏掉体力上限（12）吃掉的攒钱，
+// 也会在不同口径之间悄悄换假设。跑一遍才知道表里有几个数是估算。
+
+/// 体力分配策略。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PilotPolicy {
+    /// 完全不投：体力全买牌（`docs/16 §1.2` 的「纯推进到达」列）。
+    Rush,
+    /// 适度投：Lv5 之前每波最多买 1 次经验，余钱买牌。
+    XpFirst,
+    /// 全投：能买就买经验，不设每波上限（理论上限，不是玩法建议）。
+    Max,
+}
+
+impl PilotPolicy {
+    const ALL: [Self; 3] = [Self::Rush, Self::XpFirst, Self::Max];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Rush => "纯推进",
+            Self::XpFirst => "经验优先",
+            Self::Max => "能买就买",
+        }
+    }
+}
+
+/// 一次模拟的读数。
+struct PilotRun {
+    /// `reached[lv]` = 第几波到达该级。0 表示开局即有（Lv1）。
+    reached: [Option<u32>; 7],
+    /// 买了几张牌。
+    cards: u32,
+    /// 买了几次经验。
+    buys: u32,
+    /// 结束时剩余体力。
+    left: i32,
+    /// 结束时等级。
+    level: u8,
+}
+
+/// 跑一条策略。`waves` 是该局的总波数（18 / 22 / 27 三档来自 docs/16 §1）。
+fn run_pilot(waves: u32, policy: PilotPolicy) -> PilotRun {
+    let st = &config().economy.stamina;
+    let pf = &config().pilot;
+    let curve: Vec<u32> = pf.levels.iter().map(|l| l.xp_to_next).collect();
+
+    let card_cost = i32::try_from(st.card_cost).unwrap_or(3);
+    let xp_cost = i32::try_from(st.xp_cost).unwrap_or(2);
+    let per_turn = i32::try_from(st.per_turn).unwrap_or(3);
+    let cap = i32::try_from(st.max).unwrap_or(12);
+
+    let mut prog = PilotProgress::new();
+    let mut reached: [Option<u32>; 7] = [None; 7];
+    reached[1] = Some(0);
+    let mut stamina = i32::try_from(st.start).unwrap_or(8);
+    let (mut cards, mut buys) = (0u32, 0u32);
+
+    for wave in 1..=waves {
+        // ① 每回合理财：+per_turn，受上限约束（超出的部分是真的丢了，
+        //    不是"存到上限后再存"——上限存在的意义就是让囤积有代价）。
+        stamina = (stamina + per_turn).min(cap);
+
+        // ② 保底经验（每波 +2），可能连升
+        for u in prog.add_xp(pf.xp_per_wave, &curve) {
+            reached[usize::from(u.level)] = Some(wave);
+        }
+
+        // ③ 策略决定的经验投入
+        match policy {
+            PilotPolicy::Rush => {}
+            PilotPolicy::XpFirst => {
+                // 每波最多 1 次：这就是文档里「买满」列的隐含假设。
+                // 它不设等级上限——一旦"买到 Lv5 就停"，Lv5→Lv6 会退回纯波次，
+                // 那条路要 9 波，与"买满"这个词给人的预期差了整整一倍。
+                if !prog.is_max() && stamina >= xp_cost {
+                    stamina -= xp_cost;
+                    buys += 1;
+                    for u in prog.add_xp(st.xp_per_buy, &curve) {
+                        reached[usize::from(u.level)] = Some(wave);
+                    }
+                }
+            }
+            PilotPolicy::Max => {
+                // 连买到买不动或满级。体力上限 12 允许一波花 6 次，
+                // 所以这一档能在一波之内连升两级——这正是它与上一档的差别。
+                while !prog.is_max() && stamina >= xp_cost {
+                    stamina -= xp_cost;
+                    buys += 1;
+                    for u in prog.add_xp(st.xp_per_buy, &curve) {
+                        reached[usize::from(u.level)] = Some(wave);
+                    }
+                }
+            }
+        }
+
+        // ④ 剩下的钱买牌（每张 card_cost）
+        while stamina >= card_cost {
+            stamina -= card_cost;
+            cards += 1;
+        }
+    }
+
+    PilotRun {
+        reached,
+        cards,
+        buys,
+        left: stamina,
+        level: prog.level(),
+    }
+}
+
+/// `docs/16 §1.2` 的手算表：`(等级, 纯推进波次, 买满波次)`。
+///
+/// 硬编码是刻意的。它是**外部对照**，不是从代码里推出来的——
+/// 若改成从同一份配置算，那就成了"自己和自己对账"，永远一致，永远没用。
+///
+/// 纯推进列是纯算术（累计需求 ÷ 每波经验），必须逐格相同；
+/// 买满列是**估算**（原文按"每波约 4 经验"手推），与精确模拟的差
+/// 正是这一节要暴露的东西，所以只显示不判定。
+const DOCS_ARRIVAL: [(usize, Option<u32>, Option<u32>); 5] = [
+    (2, Some(2), Some(1)),
+    (3, Some(5), Some(3)),
+    (4, Some(10), Some(6)),
+    (5, Some(16), Some(10)),
+    (6, Some(25), Some(14)),
+];
+
+fn fmt_wave(v: Option<u32>) -> String {
+    match v {
+        Some(0) => "起".to_string(),
+        Some(n) => n.to_string(),
+        None => "—".to_string(),
+    }
+}
+
+fn run_pilot_scan() {
+    let st = &config().economy.stamina;
+    let pf = &config().pilot;
+
+    println!("\n{}", "═".repeat(96));
+    println!("棋手层 · 体力分配扫描");
+    println!(
+        "  每波 +{} 体力（上限 {}）、+{} 经验；买牌 {} 体力、买经验 {} 体力 → {} 经验",
+        st.per_turn, st.max, pf.xp_per_wave, st.card_cost, st.xp_cost, st.xp_per_buy
+    );
+    println!(
+        "  起手 {} 体力。累计升级需求 {} 经验（= {} 波纯推进）",
+        st.start,
+        pf.xp_cumulative_to(pf.max_level()),
+        pf.xp_cumulative_to(pf.max_level()) / pf.xp_per_wave.max(1)
+    );
+    println!("  注意：本模型不含刷新。docs/16 §1.3 的 8 次刷新从「余额」列里扣。");
+    println!("{}", "═".repeat(96));
+
+    // ── ① 三档波数 × 三条策略 ─────────────────────────────
+    println!(
+        "\n  {:<6} {:<10} {:>4} {:>4} {:>4} {:>4} {:>4} | {:>5} {:>6} {:>5} {:>5}",
+        "波数", "策略", "Lv2", "Lv3", "Lv4", "Lv5", "Lv6", "买牌", "买经验", "余额", "终级"
+    );
+    let mut runs: Vec<(u32, PilotPolicy, PilotRun)> = Vec::new();
+    for waves in [18u32, 22, 27] {
+        for policy in PilotPolicy::ALL {
+            let r = run_pilot(waves, policy);
+            println!(
+                "  {:<6} {:<10} {:>4} {:>4} {:>4} {:>4} {:>4} | {:>5} {:>6} {:>5} {:>5}",
+                waves,
+                policy.label(),
+                fmt_wave(r.reached[2]),
+                fmt_wave(r.reached[3]),
+                fmt_wave(r.reached[4]),
+                fmt_wave(r.reached[5]),
+                fmt_wave(r.reached[6]),
+                r.cards,
+                r.buys,
+                r.left,
+                format!("Lv{}", r.level)
+            );
+            runs.push((waves, policy, r));
+        }
+        println!();
+    }
+
+    // ── ② 与 docs/16 §1.2 的手算表对账 ────────────────────
+    //
+    // 27 波是"上限局"，`docs/16 §1.2` 说纯推进在这一档刚好够 Lv6（需 25 波）。
+    // 22 波是"中位局"，18 波是"下限局"。用 27 波验纯推进、22 波验投入策略。
+    println!("  与 docs/16 §1.2 手算表对账（纯推进用 27 波上限局，投入用 22 波中位局）");
+    println!(
+        "  {:<6} {:>10} {:>10} {:>10} {:>10}  判定",
+        "等级", "文档·推进", "实测·推进", "文档·买满", "实测·投入"
+    );
+    let rush27 = &runs
+        .iter()
+        .find(|(w, p, _)| *w == 27 && *p == PilotPolicy::Rush)
+        .map(|(_, _, r)| r)
+        .unwrap();
+    let xp22 = &runs
+        .iter()
+        .find(|(w, p, _)| *w == 22 && *p == PilotPolicy::XpFirst)
+        .map(|(_, _, r)| r)
+        .unwrap();
+    let mut mismatch = 0u32;
+    for (lv, doc_rush, doc_buy) in DOCS_ARRIVAL {
+        let got_rush = rush27.reached[lv];
+        let got_buy = xp22.reached[lv];
+        // 纯推进必须逐格相同：它是纯算术，没有策略成分。
+        let ok = got_rush == doc_rush;
+        if !ok {
+            mismatch += 1;
+        }
+        // 买满列只报差值：文档那列是"每波约 4 经验"的估算，
+        // 与精确模拟必然有差；差多少才是要记录的信息。
+        let drift = match (doc_buy, got_buy) {
+            (Some(a), Some(b)) => format!("差 {} 波", i64::from(b) - i64::from(a)),
+            (Some(_), None) => "到不了".to_string(),
+            (None, Some(_)) => "文档说不可达".to_string(),
+            (None, None) => String::new(),
+        };
+        println!(
+            "  {:<6} {:>10} {:>10} {:>10} {:>10}  {}",
+            format!("Lv{lv}"),
+            fmt_wave(doc_rush),
+            fmt_wave(got_rush),
+            fmt_wave(doc_buy),
+            fmt_wave(got_buy),
+            if ok {
+                format!("✔ {drift}")
+            } else {
+                "✖ 纯推进不符".to_string()
+            }
+        );
+    }
+    if mismatch == 0 {
+        println!("\n  ✔ 纯推进五格全部一致：升级需求与每波 +2 的口径没漂。");
+        println!("    买满列的偏差是手算与精确模拟的差，已按实测改写 docs/16 §1.2。");
+    } else {
+        println!("\n  ✖ 有 {mismatch} 格与文档不符——文档或配置至少一处该改。");
+    }
+
+    // ── ③ 「买满」的两个口径 ──────────────────────────────
+    //
+    // 这是本轮扫描真正发现的东西：文档里"买满到达 Lv6 = 第 14 波"隐含了
+    // 「每回合最多买一次经验」这个从未写明的假设。若允许连买，同一个
+    // 22 波局能在第 10 波前后就满级——差 4 波，而 4 波 = 12 体力。
+    let max22 = &runs
+        .iter()
+        .find(|(w, p, _)| *w == 22 && *p == PilotPolicy::Max)
+        .map(|(_, _, r)| r)
+        .unwrap();
+    println!("\n  「买满」有两个口径，差在「一回合能买几次经验」：");
+    println!(
+        "    · 每回合最多 1 次 → Lv6 在第 {} 波（体力还买得起 {} 张牌）",
+        fmt_wave(xp22.reached[6]),
+        xp22.cards
+    );
+    println!(
+        "    · 能买就买       → Lv6 在第 {} 波（只买得起 {} 张牌）",
+        fmt_wave(max22.reached[6]),
+        max22.cards
+    );
+    println!("    两条路的体力账不同，但都受同一个上限 {} 约束。", st.max);
+
+    // ── ④ 体力账：74 是不是真的够 ─────────────────────────
+    let budget =
+        i32::try_from(st.start).unwrap_or(8) + i32::try_from(st.per_turn).unwrap_or(3) * 22;
+    let spend_cards =
+        i32::try_from(xp22.cards).unwrap_or(0) * i32::try_from(st.card_cost).unwrap_or(3);
+    let spend_xp = i32::try_from(xp22.buys).unwrap_or(0) * i32::try_from(st.xp_cost).unwrap_or(2);
+    println!("\n  体力账（22 波中位局，经验优先策略）：");
+    println!(
+        "    入账  {budget:>3}  = 起手 {} + {} × 22",
+        st.start, st.per_turn
+    );
+    println!(
+        "    买牌  {spend_cards:>3}  = {} 张 × {}",
+        xp22.cards, st.card_cost
+    );
+    println!(
+        "    经验  {spend_xp:>3}  = {} 次 × {}",
+        xp22.buys, st.xp_cost
+    );
+    let after_reroll = xp22.left - 8;
+    println!(
+        "    余额  {:>3}  → 扣掉 8 次刷新（docs/16 §1.3 的经验值）后剩 {after_reroll}{}",
+        xp22.left,
+        if after_reroll < 0 {
+            "：这档把体力吃干了，没有刷新余地——想刷新就得少买牌"
+        } else {
+            ""
+        }
+    );
+    println!(
+        "    合计  {} / {budget}（{}）",
+        spend_cards + spend_xp + xp22.left,
+        if spend_cards + spend_xp + xp22.left == budget {
+            "闭合"
+        } else {
+            "不闭合——体力的去向有遗漏"
+        }
+    );
+
+    // ── ⑤ 人口上限：等级给的上限对 6 格究竟意味着什么 ─────
+    println!("\n  人口上限随等级（棋盘固定 6 格）：");
+    print!("    ");
+    for lv in &pf.levels {
+        print!("Lv{}={}  ", lv.level, lv.deploy_cap);
+    }
+    println!();
+    println!("    含义：起手只能上 3 尊，Lv6 才铺满 6 格。");
+    println!("    即「多上一个人」这件事本身要花体力——这是铺开的成本，也是 I8 的另一半。");
+
+    // ── ⑥ 天赋池：现在有多少条真的会生效 ──────────────────
+    println!("\n  天赋池实装状态：");
+    for tier in tog_config::pilot::TalentTier::ALL {
+        let total = pf.pool_size(tier);
+        let live = pf
+            .talents
+            .items
+            .iter()
+            .filter(|t| t.tier == tier && t.status == tog_config::pilot::TalentStatus::Live)
+            .count();
+        let pick = pf.tier_rule(tier).map_or(0, |r| r.picks);
+        println!(
+            "    {}档：{total} 条（{live} 条已生效 / {} 条待实装），每次三选一抽 {} 张",
+            tier.name(),
+            total - live,
+            pick
+        );
+    }
+    let pending = pf.pending_talents();
+    if !pending.is_empty() {
+        println!("\n  待实装清单（抽到等于空过，界面必须显示）：");
+        for t in pending {
+            println!(
+                "    · {:<16} {} —— 等：{}",
+                t.id,
+                t.name,
+                t.needs.as_deref().unwrap_or("（未标注）")
+            );
+        }
+    }
+    println!("\n{}", "═".repeat(96));
+}
+
 fn main() {
     if let Err(e) = init_config() {
         eprintln!("✖ 配置加载失败：{e}");
@@ -1943,6 +2299,13 @@ fn main() {
             .and_then(|s| s.parse().ok())
             .unwrap_or(GAP_RUNS);
         run_gap_scan(runs);
+        return;
+    }
+    // 棋手层：只跑体力分配，不跑战斗，也不跑 ⓪–⑧ 流水线。
+    if let Some(arg) = std::env::args().nth(1)
+        && (arg == "pilot" || arg == "pilot-sim")
+    {
+        run_pilot_scan();
         return;
     }
     println!(

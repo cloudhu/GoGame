@@ -30,6 +30,7 @@ use crate::board::pantheon_color;
 use crate::data::GameData;
 use crate::deploy::Deploy;
 use crate::hud::{INK, INK_DIM, INK_HOT, LINE, PANEL, text_style};
+use crate::pilot::Pilot;
 use crate::state::AppState;
 use tog_config::combat::{DamageKindCfg, ProtoKeyCfg};
 
@@ -293,7 +294,16 @@ impl Plugin for CardPlugin {
         app.add_systems(PreStartup, init_cards)
             .init_resource::<UiSig>()
             .add_systems(Startup, setup_card_ui)
-            .add_systems(Update, (card_hotkeys, refresh_card_ui, tick_toast))
+            .add_systems(
+                Update,
+                (
+                    card_hotkeys,
+                    buy_pilot_xp,
+                    sync_roster_capacity,
+                    refresh_card_ui,
+                    tick_toast,
+                ),
+            )
             // 开战就收摊：战斗阶段按 A/F/B 不应该还在买卡
             .add_systems(OnEnter(AppState::Battle), |mut shop: ResMut<Shop>| {
                 shop.open = false;
@@ -388,6 +398,7 @@ fn init_cards(mut commands: Commands, data: Res<GameData>) {
         per_turn: cfg.per_turn,
         reroll_cost: cfg.reroll_cost,
     });
+    commands.insert_resource(Pilot::from_config(&data.config));
     commands.insert_resource(Toast::default());
 
     println!(
@@ -1122,6 +1133,8 @@ fn refresh_card_ui(
     hand: Res<Hand>,
     deploy: Res<Deploy>,
     stamina: Res<Stamina>,
+    pilot: Res<Pilot>,
+    data: Res<GameData>,
     toast: Res<Toast>,
     mut sig: ResMut<UiSig>,
     mut commands: Commands,
@@ -1188,7 +1201,18 @@ fn refresh_card_ui(
                     INK_HOT
                 },
             ),
-            CardUi::StaminaHint => (format!("下回合 +{}", stamina.per_turn), INK_DIM),
+            // 棋手等级放在这里而不是单独开一块面板：它和体力是同一笔预算，
+            // 分两块放会让玩家以为它们是两件事。
+            CardUi::StaminaHint => (
+                format!(
+                    "下回合 +{} · {} Lv{}（人口 {}）",
+                    stamina.per_turn,
+                    pilot.name(&data.config),
+                    pilot.level(),
+                    pilot.deploy_cap(&data.config)
+                ),
+                INK_DIM,
+            ),
             CardUi::Toast => (
                 if toast.ttl > 0.0 {
                     toast.text.clone()
@@ -1232,11 +1256,35 @@ fn tick_toast(time: Res<Time>, mut toast: ResMut<Toast>) {
 }
 
 /// 回合推进：离开结算 = 新回合开始，恢复体力。
-fn grant_stamina(mut stamina: ResMut<Stamina>, mut toast: ResMut<Toast>) {
+fn grant_stamina(
+    mut stamina: ResMut<Stamina>,
+    mut pilot: ResMut<Pilot>,
+    data: Res<GameData>,
+    mut toast: ResMut<Toast>,
+) {
     let before = stamina.current;
+    let level_before = pilot.level();
     stamina.current = (stamina.current + stamina.per_turn).min(stamina.max);
     let gained = stamina.current - before;
-    if gained > 0 {
+
+    // 棋手的保底经验与体力在**同一个入口**结算（`docs/16 §1.1` 的第一条轨）。
+    // 另开一个系统也能跑，但两处的时序迟早对不上，
+    // 而症状是"偶尔少 2 点经验"——这种偏差不会报错，只会让配平表慢慢失真。
+    let ups = pilot.add_xp(data.config.pilot.xp_per_wave, &data.config);
+
+    if let Some(up) = ups.last() {
+        toast.show(format!(
+            "棋手升到 Lv{}：人口上限 {} 人",
+            up.level,
+            pilot.deploy_cap(&data.config)
+        ));
+        println!(
+            "棋手：Lv{level_before} → Lv{}（+{} 经验），人口上限 {}",
+            up.level,
+            data.config.pilot.xp_per_wave,
+            pilot.deploy_cap(&data.config)
+        );
+    } else if gained > 0 {
         toast.show(format!("新回合：体力 +{gained}"));
         println!(
             "新回合：体力 {before} → {} / {}",
@@ -1244,6 +1292,74 @@ fn grant_stamina(mut stamina: ResMut<Stamina>, mut toast: ResMut<Toast>) {
         );
     } else {
         toast.show("新回合：体力已满");
+    }
+}
+
+/// 花体力买棋手经验（`E` 键）。
+///
+/// 这是"公共投资 vs 私兵"在操作层的落点：按一次 E 就少买一张牌。
+/// 所以提示里必须同时给出**代价与收益**，否则玩家会把升级当成免费的。
+fn buy_pilot_xp(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut stamina: ResMut<Stamina>,
+    mut pilot: ResMut<Pilot>,
+    data: Res<GameData>,
+    mut toast: ResMut<Toast>,
+) {
+    if !keys.just_pressed(KeyCode::KeyE) {
+        return;
+    }
+    let cfg = &data.config.economy.stamina;
+    if pilot.progress.is_max() {
+        toast.show("棋手已满级（Lv6）");
+        return;
+    }
+    if stamina.current < cfg.xp_cost {
+        toast.show(format!("体力不足：买经验要 {} 点", cfg.xp_cost));
+        return;
+    }
+    stamina.current -= cfg.xp_cost;
+    // 花掉的体力在提示里换算成"牌"：3 点一张，2 点一次经验。
+    // 不换算的话，玩家感觉不到"升一级 = 少买一张牌"。
+    let ups = pilot.add_xp(cfg.xp_per_buy, &data.config);
+    match ups.last() {
+        Some(up) => {
+            toast.show(format!(
+                "棋手 Lv{}（-{} 体力）：人口上限 {} 人",
+                up.level,
+                cfg.xp_cost,
+                pilot.deploy_cap(&data.config)
+            ));
+            println!(
+                "棋手升至 Lv{}：人口 {} / 商店 {} 阶",
+                up.level,
+                pilot.deploy_cap(&data.config),
+                pilot.tier_cap(&data.config)
+            );
+        }
+        None => {
+            let left = pilot.to_next(&data.config).unwrap_or(0);
+            toast.show(format!(
+                "棋手经验 +{}（-{} 体力），还差 {left}",
+                cfg.xp_per_buy, cfg.xp_cost
+            ));
+        }
+    }
+}
+
+/// 阵容容量跟着棋手等级走。
+///
+/// 只放大不缩小：已经站在场上的单位不能因为"等级算错了"被踢下去——
+/// 那会让玩家在战斗中凭空少一个人，而找不到原因。
+fn sync_roster_capacity(
+    mut roster: ResMut<crate::board::Roster>,
+    pilot: Res<Pilot>,
+    data: Res<GameData>,
+) {
+    let cap = usize::from(pilot.deploy_cap(&data.config));
+    if cap > roster.capacity {
+        roster.capacity = cap;
+        println!("人口上限提升到 {cap}（棋手 Lv{}）", pilot.level());
     }
 }
 

@@ -1,0 +1,419 @@
+// config/pilot.ron
+// 棋手：局内 1–6 级、天赋三选一、四个主动技
+// 对应文档：docs/16-棋手与商店.md §1–§3
+//
+// ── 这个文件解决什么 ───────────────────────────────────────
+//   docs/14 认定八流派 100pp 极差里约 32pp 来自"开局六尊神同质"：
+//   没有值得等的东西，于是最优解必然是"把资源全压一尊"。
+//   棋手等级是那条链的第一环：
+//     等级 ↑ → 商店阶位 ↑ → 更强的牌才进池 → 值得等 → 集中被推后
+//     等级 ↑ → 人口上限 ↑ → 铺开有回报 → "给谁"不再是唯一决策
+//
+// ── 三条不许破的约束（check_pilot 会拦）────────────────────
+//   一 · 每位棋手的改写必须成对：cost 全为负、gain 全为正，且两侧不碰同一维度。
+//        只有代价 = 难度选项；只有收益 = "更强"，不是"不同"。
+//   二 · 经验需求严格递增，累计恰好等于 50（= 25 波纯推进）。
+//        改一个数，"Lv6 纯推进不可达"这条设计就失效了。
+//   三 · 天赋数值型单条 ≤ 12%（银）/ 20%（金）；彩档不写数值。
+//        超过就盖过"等级 × 装备"两条主轴，玩家开始为天赋而不是为阵容做决策。
+//
+// ── 这里刻意不写的东西 ─────────────────────────────────────
+//   "1 体力 = 2 经验"的购买价**不在这里**，它在 economy.ron 的 stamina 段
+//   （`xp_cost: 2` / `xp_per_buy: 2`）。同一个价格写两处，迟早有一处忘记改，
+//   症状是"界面上写 2、扣的是 3"——比缺功能难查得多。
+//   这里只写那份配置推不出来的量：每个整备回合的保底经验。
+//
+// ── 关于 status ────────────────────────────────────────────
+//   天赋的 `status` 不是装饰，是**诚实标注**：
+//     Live    —— 效果里的每个数都有代码会读。当前的消费者是三个：
+//                PowerModel 的属性向量、economy 的体力/手牌/刷新价、
+//                tools/sim 的体力账（`tog-sim pilot`）。
+//     Pending —— 依赖的系统还没建，`needs` 必须写明依赖谁。
+//   这条区分的意义：`Pending` 的牌抽到手等于空过，界面必须把它显示出来；
+//   若混进 Live，玩家会拿着"技能 CD −15%"打一整局而没有技能。
+//   契约测试要求 Pending 必带非空 needs，且彩档不得标 Live
+//   （改规则必然动引擎骨架，没有一条能只靠现有代码成立）。
+
+(
+    schema_version: 1,
+
+    // ── 经验的第一条轨：波次推进（保底，人人有份）──────────
+    // 第二条轨是体力购买，价格在 economy.ron。
+    // 双轨的分工：推进决定下限（人人到得了 Lv5），购买决定上限（想 Lv6 要付 9 次）。
+    // 单轨的话，只靠购买 = 穷局锁死 Lv2；只靠推进 = 攒体力没有出口。
+    xp_per_wave: 2,
+
+    // ── 六级表 ───────────────────────────────────────────────
+    // `xp_to_next` 是**升到下一级**所需（Lv6 为 0，已满）。
+    // `deploy_cap` / `tier_cap` 是该级**达到后**的上限，所以 Lv1 就能看到值。
+    //
+    // tier_cap 与 docs/16 §4.3 的概率表必须对得上：
+    //   Lv1 只出 1–2 阶 → tier_cap 2；Lv2 起出 3 阶 → 3 …… Lv5 起出 6 阶 → 6。
+    //
+    // deploy_cap 从 3 起：起手只能上 3 尊，Lv2 到 4、Lv4 到 5、Lv6 到 6。
+    // 这是"铺开"的成本曲线——想多上一个人，必须先花体力把棋手抬上去。
+    levels: [
+        ( level: 1, xp_to_next: 4,  deploy_cap: 3, tier_cap: 2, talent_tier: None ),
+        ( level: 2, xp_to_next: 6,  deploy_cap: 4, tier_cap: 3, talent_tier: Some(Silver) ),
+        ( level: 3, xp_to_next: 9,  deploy_cap: 4, tier_cap: 4, talent_tier: Some(Silver) ),
+        ( level: 4, xp_to_next: 13, deploy_cap: 5, tier_cap: 5, talent_tier: Some(Gold) ),
+        ( level: 5, xp_to_next: 18, deploy_cap: 5, tier_cap: 6, talent_tier: Some(Gold) ),
+        ( level: 6, xp_to_next: 0,  deploy_cap: 6, tier_cap: 6, talent_tier: Some(Prism) ),
+    ],
+
+    // ── 四位棋手 ─────────────────────────────────────────────
+    // 每位改写一条开局条件：砍一条腿，换一条腿。
+    // `cost` 与 `gain` 是结构化效果，不是文本——这样才能断言"成对"，
+    // 而不是靠读者相信注释。
+    pilots: [
+        (
+            id: Ascetic,
+            name: "苦修者",
+            // 25 级的差距：香火砍三成换词条槽，等于"更少的总经验、更宽的分支"。
+            // 词条槽在第 100 级才解锁第 2 槽（docs/03 §4.1），所以起手 2 槽
+            // 是实打实的提前量，不是数值膨胀。
+            cost: [FaithPct(-30)],
+            gain: [TagsPerGod(1)],
+            desc: "香火 −30%，每神词条槽 +1（起手即 2 槽）",
+        ),
+        (
+            id: Priest,
+            name: "祭司",
+            // 人口 −1 换"现金流"：起手 +3 体力、每波 +1 体力。
+            // 这是唯一一位**削弱上限、增强兑现速度**的棋手——
+            // 它的强不在总产出，在于"永远不空过一回合"。
+            cost: [DeployCap(-1)],
+            gain: [StaminaStart(3), StaminaPerTurn(1)],
+            desc: "人口上限 −1，起手 +3 体力、每波 +1 体力",
+        ),
+        (
+            id: Wanderer,
+            name: "游方僧",
+            // 装备槽 −1 换机动。装备是纯数值（docs/17 §5），阵位是纯结构，
+            // 这条 trade 的性质是"用数值换位置"。
+            cost: [GearSlotsPerGod(-1)],
+            gain: [FreeSwapPerRoom(1)],
+            desc: "每神装备槽 −1，每房间可免费换位 1 次",
+        ),
+        (
+            id: Keeper,
+            name: "守炉人",
+            // 起手 −4 体力换"淬炼免费"。这是四条里唯一一条**前两回合更难**的：
+            // 起手 8−4 = 4 体力只够 1 张牌，代价立刻兑现，收益要等到第一次淬炼。
+            cost: [StaminaStart(-4)],
+            gain: [ReforgeFree],
+            desc: "起手 −4 体力，淬炼不消耗体力",
+        ),
+    ],
+
+    // ── 四个主动技 ───────────────────────────────────────────
+    // 统一价 1 体力（整备阶段可用），差别在**次数**与**效果形状**。
+    // `uses` 按每局计，不是每波——这几条都是"翻盘按钮"，不能每波按。
+    skills: [
+        (
+            id: BurnBody,
+            name: "燃身",
+            desc: "牺牲 1 名单位，全队 +25 级。每局 2 次",
+            charges: PerRun(2),
+            effect: SacrificeForLevels(sacrifice: 1, levels: 25),
+        ),
+        (
+            id: Prayer,
+            name: "祷告",
+            desc: "本波全体 ATB 立即 +40。每局 4 次",
+            // ATB 满值 100，+40 = 提前 40% 出手。给 4 次是因为它是"节奏"不是"爆发"。
+            charges: PerRun(4),
+            effect: PartyAtb(amount: 40),
+        ),
+        (
+            id: CloudStep,
+            name: "云游",
+            desc: "立即重排全部阵位，不消耗体力。每波 1 次",
+            // 次数用枚举而不是 `uses: 0` 加一个 `per_wave` 字段：
+            // 0 作为"无限"的哨兵总得靠注释解释，而注释不会被校验。
+            // `PerWave(1)` 与 `PerRun(2)` 在类型上就是两回事。
+            charges: PerWave(1),
+            effect: RearrangeAll,
+        ),
+        (
+            id: AddFuel,
+            name: "添薪",
+            desc: "免费将 1 件装备升 1 阶。每局 3 次",
+            charges: PerRun(3),
+            effect: UpgradeGearTier(count: 1),
+        ),
+    ],
+
+    // ── 天赋：三档三选一 ────────────────────────────────────
+    // 与局外天赋树的分工（docs/16 §2.1）：
+    //   局外 = 永久 + 只准结构型；局内 = 本局 + 允许数值型。
+    // 允许数值的理由是**排他性**：拿了物理 +10% 就拿不到法术 +10%，
+    // 排他性把数值变成了方向选择，而不是强度累加。
+    talents: (
+        // `picks` 是每次升级给的候选数；池子条数由 items 统计，不写第二遍。
+        // `max_pct` 只约束 `Stats` / `CritRateFlat` 两种数值型效果，
+        // 彩档写 None（= 不写数值，靠改规则取胜），而不是 `0`——
+        // 0 与"不限"在代码里长得一样，下一次改的人分不清。
+        tiers: [
+            ( tier: Silver, picks: 3, max_pct: Some(12) ),
+            ( tier: Gold,   picks: 3, max_pct: Some(20) ),
+            ( tier: Prism,  picks: 3, max_pct: None ),
+        ],
+
+        items: [
+            // ── 银档（10 条）────────────────────────────────
+            // 银档只碰单项，不碰规则。它的作用是"这一局往哪个方向走"，
+            // 所以十条里有四条是同一件事的不同腿（ATK/MAG/DEF/RES），
+            // 而它们互斥——这是排他性最直接的形态。
+            (
+                id: "silver_forge",
+                name: "淬火",
+                tier: Silver,
+                status: Live,
+                desc: "全队 ATK +10%",
+                effect: Stats(scope: All, stat: Atk, pct: 10),
+            ),
+            (
+                id: "silver_ritual",
+                name: "祝祷",
+                tier: Silver,
+                status: Live,
+                desc: "全队 MAG +10%",
+                effect: Stats(scope: All, stat: Mag, pct: 10),
+            ),
+            (
+                id: "silver_bulwark",
+                name: "壁垒",
+                tier: Silver,
+                status: Live,
+                desc: "全队 DEF +12%",
+                // 防御走的是 DEF/(DEF+300) 的凹函数，+12% 在 50 防时约值 +1.4pp 减免，
+                // 在 300 防时约值 +4pp。所以它的价值随等级**上升**，
+                // 是十条里唯一一条"越晚拿越强"的。
+                effect: Stats(scope: All, stat: Def, pct: 12),
+            ),
+            (
+                id: "silver_ward",
+                name: "结界",
+                tier: Silver,
+                status: Live,
+                desc: "全队 RES +12%",
+                effect: Stats(scope: All, stat: Res, pct: 12),
+            ),
+            (
+                id: "silver_haste",
+                name: "疾行",
+                tier: Silver,
+                status: Live,
+                desc: "全队攻速 +8%",
+                // 攻速是线性乘区：+8% 攻速 = +8% DPS，且同时加快技能循环。
+                // 单项上限 30%（docs/17 §6）就是为了不让它变成唯一正解。
+                effect: Stats(scope: All, stat: AtkSpeed, pct: 8),
+            ),
+            (
+                id: "silver_edge",
+                name: "锋锐",
+                tier: Silver,
+                status: Live,
+                desc: "全队暴击率 +8 个百分点",
+                // 暴击率是**绝对百分点**，不是百分比。计数制暴击（docs/02 §1）
+                // 里 +8pp 把周期从 100 次缩短到约 12.5 次，是质变不是量变，
+                // 所以它单独一种效果，不混进 Stats 的 pct 里。
+                effect: CritRateFlat(pp: 8),
+            ),
+            (
+                id: "silver_vigor",
+                name: "生机",
+                tier: Silver,
+                status: Live,
+                desc: "全队 HP +10%",
+                effect: Stats(scope: All, stat: Hp, pct: 10),
+            ),
+            (
+                id: "silver_tithe",
+                name: "什一税",
+                tier: Silver,
+                status: Live,
+                desc: "每波香火 +300",
+                // 300 是波次公式 `500 + 100×(k−1)` 的 60%（第 1 波）到 12%（第 26 波）：
+                // 早期值半张牌，后期只够抹个零。这条是"前期滚雪球"的天赋，
+                // 拿得越早越值——这是银档里唯一一条**有时效性**的。
+                effect: FaithPerWave(amount: 300),
+            ),
+            (
+                id: "silver_thrift",
+                name: "节用",
+                tier: Silver,
+                status: Live,
+                desc: "刷新费 −1 体力（最低 0）",
+                // 刷新价 1 → 0：等于"无限刷新"，但每次刷新仍要花掉一次点击与手牌位，
+                // 所以它不会变成免费抽卡机。契约测试要求下限为 0 而不是负数。
+                effect: RerollCost(delta: -1),
+            ),
+            (
+                id: "silver_slot",
+                name: "扩席",
+                tier: Silver,
+                status: Live,
+                desc: "手牌上限 +2",
+                // 8 → 10：上限必须能装下两回合的爆发（docs/05 的 hand_slots 论证）。
+                effect: HandSlots(delta: 2),
+            ),
+
+            // ── 金档（9 条）────────────────────────────────
+            // 金档开始带**条件或代价**。这是与银档的分水岭：
+            // 银档是"什么都好一点"，金档是"某件事好很多，但你要付别的"。
+            (
+                id: "gold_vanguard",
+                name: "先锋",
+                tier: Gold,
+                status: Live,
+                desc: "前排（行 2–3）单位 ATK +20%",
+                // 只给前排：逼玩家把输出压到会被打的位置。
+                // 若给全队，它就只是"银档锋锐的大号版"，档位失去意义。
+                effect: Stats(scope: Front, stat: Atk, pct: 20),
+            ),
+            (
+                id: "gold_backline",
+                name: "后阵",
+                tier: Gold,
+                status: Live,
+                desc: "后排（行 0–1）单位 MAG +20%",
+                // 与先锋同构但受限更狠：后排在敌人"选同列最前排"（combat.rs:420）
+                // 的规则下根本不挨打，所以这 20% 是纯收益。
+                // 代价是它只对法术腿生效——物理阵容拿了等于空牌。
+                effect: Stats(scope: Back, stat: Mag, pct: 20),
+            ),
+            (
+                id: "gold_resonance",
+                name: "共鸣",
+                tier: Gold,
+                status: Pending,
+                needs: Some("阵容层（需要真实的阵营构成；sim 的六个格位是匿名的，凑不出'同阵营 ≥3'）"),
+                desc: "同阵营 ≥3 时，该阵营单位全属性 +12%",
+                // "全属性"这里**只含 ATK/MAG/HP/DEF/RES 五项**，不含攻速与暴击。
+                // 理由：攻速是线性乘区，把它算进"全属性"会让这条在叠加时
+                // 冲破 docs/17 §6 的"攻速单件 ≤ +30%"。
+                effect: Resonance(min_count: 3, pct: 12),
+            ),
+            (
+                id: "gold_sacrifice",
+                name: "断腕",
+                tier: Gold,
+                status: Pending,
+                needs: Some("战斗层阵亡事件与波内属性快照（当前 combat.rs 只在局末汇总，不派发阵亡事件）"),
+                desc: "本波阵亡 1 名单位 → 存活单位 ATK +15%",
+                effect: OnDeathBuff(pct: 15, per_wave: 1),
+            ),
+            (
+                id: "gold_frost",
+                name: "霜附",
+                tier: Gold,
+                status: Pending,
+                needs: Some("命中事件与减速状态（当前 ATB 只有填充，没有减速修正）"),
+                desc: "攻击附带 5% 减速，可叠 3 层",
+                effect: OnHitSlow(pct: 5, max_stacks: 3),
+            ),
+            (
+                id: "gold_burn",
+                name: "灼印",
+                tier: Gold,
+                status: Pending,
+                needs: Some("暴击真伤结算（damage() 目前只有一次性伤害，没有独立于减免的伤害通道）"),
+                desc: "暴击附加目标最大生命 2% 真伤",
+                effect: OnCritTrueDamage(pct_of_max_hp: 2),
+            ),
+            (
+                id: "gold_echo",
+                name: "回响",
+                tier: Gold,
+                status: Pending,
+                needs: Some("技能系统（cdr 至今没有消费者，见 docs/17 §1）"),
+                desc: "技能 CD −15%",
+                // ⚠️ 这一条是 24 条里唯一**整条依赖一个尚未存在的系统**的。
+                // 留着而不是删掉，因为它标出了"技能系统落地后金档会变成 9 条"这件事；
+                // 若删掉，金档悄悄变成 8 条，将来做技能时不会有人想起补回来。
+                // 代价是：它现在是一张抽到就等于空过的牌，`status: Pending` 必须让界面显示出来。
+                effect: SkillCdr(pct: 15),
+            ),
+            (
+                id: "gold_hoard",
+                name: "囤积",
+                tier: Gold,
+                status: Live,
+                desc: "每波未花完的体力 50% 转入下波（上限 +4）",
+                // 惩罚"花光"：它把"每回合尽量花完"这个默认策略变成有代价的。
+                // 上限 +4 是为了不让它变成"无限存钱然后一次爆发"——
+                // 那会让所有前期决策失效。
+                effect: StaminaCarryOver(pct: 50, cap: 4),
+            ),
+            (
+                id: "gold_gamble",
+                name: "赌徒",
+                tier: Gold,
+                status: Pending,
+                needs: Some("商店刷新链（config/shop.ron 尚未存在，见 docs/18 §2）"),
+                desc: "商店必出 1 张高出当前 1 阶的牌，但价格 ×2",
+                // 风险定价：把"越阶"从不可能变成"很贵"。价格 ×2 = 6 体力 = 两张牌。
+                effect: OffTierOffer(tier_bonus: 1, price_pct: 200),
+            ),
+
+            // ── 彩档（5 条）────────────────────────────────
+            // 彩档是"这一局的故事"，不是"这一局的强度"。
+            // 5 条 × 3 选 1 = 每 4 局才重见一次，重复率低才有记忆点。
+            // 所以它们全部改写规则，且全部 `Pending`——改规则要改引擎的骨架。
+            (
+                id: "prism_twin",
+                name: "双生",
+                tier: Prism,
+                status: Pending,
+                needs: Some("单位复制与临时人口（Roster 目前一神一位，没有'本波临时单位'的概念）"),
+                desc: "每波开始复制场上等级最高的单位到最近空格（本波有效，不占人口）",
+                effect: CloneHighest,
+            ),
+            (
+                id: "prism_ascend",
+                name: "登神",
+                tier: Prism,
+                status: Pending,
+                needs: Some("波内等级快照（等级目前是单调累加，没有'本波临时加级'）"),
+                desc: "每波开始，等级最低的单位 +30 级",
+                effect: AscendLowest(levels: 30),
+            ),
+            (
+                id: "prism_chain",
+                name: "连环",
+                tier: Prism,
+                status: Pending,
+                needs: Some("阵亡钩子与即时行动（同 gold_sacrifice）"),
+                desc: "一个单位阵亡时，同列友方立即行动一次（ATB 充满）",
+                effect: ChainOnDeath,
+            ),
+            (
+                id: "prism_gate",
+                name: "天关",
+                tier: Prism,
+                status: Pending,
+                needs: Some("商店阶位门控（同上）"),
+                desc: "商店阶位上限 +1（可超棋手等级，最高 6 阶）",
+                effect: TierCapBonus(delta: 1),
+            ),
+            (
+                id: "prism_debt",
+                name: "赊账",
+                tier: Prism,
+                status: Pending,
+                needs: Some("局末结算扣减神火（结算公式见 docs/05 §4.2，尚无实现）"),
+                desc: "立即获得 20 体力，本局结束时每 5 点未还扣 1 神火",
+                // 唯一一条彩档里现在就能算的：它只碰体力与结算，不碰战斗。
+                // 20 体力 ≈ 6 张牌，代价是神火（局外货币）——
+                // 这是全套设计里**唯一**一处局内反向影响局外的地方，
+                // 所以它必须带惩罚，否则就成了"用局外货币换局内优势"的通道，
+                // 违反 docs/05 §1 铁律二（局内→局外单向且只走结算公式）。
+                // 标 Pending 是因为惩罚那一半要等结算层：现在拿得到 20 体力，
+                // 却扣不掉神火，等于白送——这种"半条"必须让界面看得见。
+                effect: BorrowStamina(amount: 20, penalty_per: 5),
+            ),
+        ],
+    ),
+)

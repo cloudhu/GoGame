@@ -252,10 +252,27 @@ impl Roster {
             START_SEATS.to_vec()
         };
 
+        // 人口上限 = min(棋盘格数, 棋手等级给的）。
+        //
+        // Lv1 是 3，与 `START_SEATS` 的三尊正好相等：**起手就满员**。
+        // 这不是巧合，是设计要的那个压力——想多上一尊，先花体力把棋手抬上去
+        // （`docs/16 §1.2` 的人口列）。原来的写法直接取棋盘格数（6），
+        // 等于说"开局就能上满"，棋手等级在游戏里无处落脚。
+        //
+        // 演示态（`TOG_DEMO_LEVELS`）放开到棋盘满格：那套开关是给截图用的，
+        // 要一次看到六个质变档位，不能只有三尊。
+        let pilot_lv = crate::pilot::demo_level().unwrap_or(1);
+        let board_max = usize::from(config.rooms.board.max_deployed);
+        let capacity = if demo {
+            board_max
+        } else {
+            usize::from(config.pilot.level(pilot_lv).deploy_cap).min(board_max)
+        };
+
         let mut roster = Self {
             gods: Vec::new(),
             selected: 0,
-            capacity: usize::from(config.rooms.board.max_deployed),
+            capacity,
             next_id: 0,
         };
         for ((name, pantheon, proto), (row, col)) in picks.into_iter().zip(seats) {

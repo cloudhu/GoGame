@@ -20,6 +20,7 @@
 //! 因为它们拨的是**资源的进出**，不是**属性的高低**。这两者的区别是：
 //! 属性高低在 `tog-core` 里会被战力换算放大，资源进出不会。
 
+use crate::pilot::{PilotId, SkillId, SkillVariant};
 use serde::Deserialize;
 
 /// 八个阵营。与 `factions.ron` 的 `pantheons[].id` 一一对应。
@@ -47,70 +48,9 @@ pub enum Pantheon {
     NewWorld,
 }
 
-/// 四位棋手（`docs/16 §3`）。
-///
-/// 棋手本身就是"局外解锁、局内 1–6 级"的那个实体，所以铭文挂在这里而不是挂在神祇上。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-pub enum PilotId {
-    /// 苦修者：香火 −30%，每神词条槽 +1。
-    Ascetic,
-    /// 祭司：人口 −1，起手 +3 体力、每波 +1 体力。
-    Priest,
-    /// 游方僧：装备槽 −1，每房间免费换位 1 次。
-    Wanderer,
-    /// 守炉人：起手 −4 体力，淬炼不耗体力。
-    Keeper,
-}
-
-impl PilotId {
-    /// 全部棋手。新增棋手必须同时改这里、`docs/16 §3` 与铭文表，
-    /// 校验会检查"每位棋手恰好 3 枚铭文"。
-    pub const ALL: [Self; 4] = [Self::Ascetic, Self::Priest, Self::Wanderer, Self::Keeper];
-
-    /// 该棋手的主动技。
-    ///
-    /// 铭文的第三层（`Signature`）必须改写**自己**的技能，不能借别人的。
-    /// 这条约束靠 [`MetaFile::check_inscriptions`] 强制。
-    #[must_use]
-    pub fn skill(self) -> SkillId {
-        match self {
-            Self::Ascetic => SkillId::BurnBody,
-            Self::Priest => SkillId::Prayer,
-            Self::Wanderer => SkillId::CloudStep,
-            Self::Keeper => SkillId::AddFuel,
-        }
-    }
-}
-
-/// 棋手的四个主动技（`docs/16 §3`）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-pub enum SkillId {
-    /// 苦修者·燃身：牺牲 1 名单位，全队 +25 级。
-    BurnBody,
-    /// 祭司·祷告：本波全体 ATB +40。
-    Prayer,
-    /// 游方僧·云游：立即重排全部阵位。
-    CloudStep,
-    /// 守炉人·添薪：免费把 1 件装备升 1 阶。
-    AddFuel,
-}
-
-/// 主动技的改写形态。
-///
-/// 四个变体是四种**不同性质**的改写，不是四个数值档：
-/// 换代价 / 换时机 / 换主被动 / 换集中度。一个棋手只拿一种，
-/// 所以"技能铭"之间不会互相叠加成公式。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
-pub enum SkillVariant {
-    /// 换代价：不再牺牲单位，收益减半（`BurnBody`）。
-    NoSacrifice,
-    /// 换时机：从"整备阶段手动"改为"开战瞬间自动"（`Prayer`）。
-    AtBattleStart,
-    /// 换主被动：从"玩家选时机"改为"结算后自动触发一次"（`CloudStep`）。
-    AutoOnSettle,
-    /// 换集中度：一次升 2 阶，但可用次数 3 → 1（`AddFuel`）。
-    TwinTier,
-}
+// `PilotId` / `SkillId` / `SkillVariant` 定义在 `pilot.rs`（见文件头部的 use）。
+// 它们曾经在这里，因为铭文先写完、棋手后写。但棋手才是"局内 1–6 级"的
+// 那个实体，铭文只是挂在它身上的商品——谁定义谁不该由写作顺序决定。
 
 /// 铭文的三层。每位棋手每层恰好一枚。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]

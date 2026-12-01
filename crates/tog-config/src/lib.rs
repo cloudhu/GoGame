@@ -12,7 +12,8 @@
 //! - 只有这里依赖 `serde` / `ron` / `thiserror`，依赖面最小
 //!
 //! # 加载哪些文件
-//! 8 个：`grades` / `combat` / `enemies` / `rooms` / `economy` / `equipment` / `factions` / `meta`。
+//! 9 个：`grades` / `combat` / `enemies` / `rooms` / `economy` / `equipment` /
+//! `factions` / `meta` / `pilot`。
 //! `tags.ron` 是 v1 归档（`factions.ron` 头部已声明以 v2 为准），仍然不加载。
 //!
 //! `meta.ron` 原本也不加载，理由曾是"局外系统，不装的配置不会有人误以为它生效了"。
@@ -29,6 +30,7 @@ pub mod equipment;
 pub mod factions;
 pub mod grades;
 pub mod meta;
+pub mod pilot;
 pub mod rooms;
 
 use serde::de::DeserializeOwned;
@@ -57,6 +59,8 @@ pub struct Config {
     pub factions: factions::FactionsFile,
     /// 局外：天赋树、符文、棋手铭文。
     pub meta: meta::MetaFile,
+    /// 棋手：1–6 级、天赋三选一、四个主动技。
+    pub pilot: pilot::PilotFile,
 }
 
 /// 配置错误。
@@ -93,7 +97,7 @@ pub enum ConfigError {
 }
 
 impl Config {
-    /// 从目录加载全部 8 个文件。
+    /// 从目录加载全部 9 个文件。
     ///
     /// # Errors
     /// 任一文件缺失、语法错误时返回 [`ConfigError`]。
@@ -107,6 +111,7 @@ impl Config {
             equipment: read_ron(dir, "equipment.ron")?,
             factions: read_ron(dir, "factions.ron")?,
             meta: read_ron(dir, "meta.ron")?,
+            pilot: read_ron(dir, "pilot.ron")?,
         })
     }
 
@@ -192,6 +197,323 @@ impl Config {
         self.check_factions()?;
         self.check_economy()?;
         self.check_meta()?;
+        self.check_pilot()?;
+        Ok(())
+    }
+
+    /// 棋手自检。
+    ///
+    /// 三段分开，是因为它们回答三个不同的问题：
+    /// 等级表（门槛合不合逻辑）、棋手改写（四条 trade 成不成对）、
+    /// 天赋池（三档的条数与数值上界对不对）。
+    fn check_pilot(&self) -> Result<(), ConfigError> {
+        self.check_pilot_levels()?;
+        self.check_pilot_trades()?;
+        self.check_pilot_talents()
+    }
+
+    /// 等级表：六级连续、需求递增、累计 50、两个上限单调。
+    ///
+    /// 累计 50 不是随便定的：它是「25 波纯推进」的另一种写法。
+    /// 若某个数被改动，`docs/16 §1.2` 那张"到达波次"表就整体失效，
+    /// 而那张表是"Lv6 纯推进不可达"这条设计的全部证据。
+    fn check_pilot_levels(&self) -> Result<(), ConfigError> {
+        use crate::pilot::TalentTier;
+        use std::collections::HashSet;
+
+        let p = &self.pilot;
+        if p.levels.len() != 6 {
+            return Err(ConfigError::Validation(format!(
+                "棋手应有 6 级，实际 {}",
+                p.levels.len()
+            )));
+        }
+        if p.xp_per_wave == 0 {
+            return Err(ConfigError::Validation(
+                "每波经验为 0：纯推进永远到不了任何等级".to_string(),
+            ));
+        }
+
+        let mut seen_tiers: HashSet<TalentTier> = HashSet::new();
+        for (i, lv) in p.levels.iter().enumerate() {
+            let expect = u8::try_from(i + 1).unwrap_or(0);
+            if lv.level != expect {
+                return Err(ConfigError::Validation(format!(
+                    "等级表第 {} 项写的是 Lv{}，应为 Lv{expect}：等级必须从 1 连续排到 6",
+                    i + 1,
+                    lv.level
+                )));
+            }
+            // 非满级必须给需求，且严格递增；满级必须为 0。
+            if lv.level < 6 {
+                if lv.xp_to_next == 0 {
+                    return Err(ConfigError::Validation(format!(
+                        "Lv{} 的升级需求为 0：经验购买会变成无限循环",
+                        lv.level
+                    )));
+                }
+                if let Some(prev) = i.checked_sub(1).map(|j| &p.levels[j])
+                    && lv.xp_to_next <= prev.xp_to_next
+                {
+                    return Err(ConfigError::Validation(format!(
+                        "Lv{} 需求 {} 不大于 Lv{} 的 {}：后期升级该更贵",
+                        lv.level, lv.xp_to_next, prev.level, prev.xp_to_next
+                    )));
+                }
+            } else if lv.xp_to_next != 0 {
+                return Err(ConfigError::Validation(format!(
+                    "满级（Lv6）的升级需求应为 0，实际 {}",
+                    lv.xp_to_next
+                )));
+            }
+            // 上限必须单调不减：等级不能越升越差。
+            if let Some(prev) = i.checked_sub(1).map(|j| &p.levels[j]) {
+                if lv.deploy_cap < prev.deploy_cap {
+                    return Err(ConfigError::Validation(format!(
+                        "Lv{} 的人口上限 {} 低于 Lv{} 的 {}",
+                        lv.level, lv.deploy_cap, prev.level, prev.deploy_cap
+                    )));
+                }
+                if lv.tier_cap < prev.tier_cap {
+                    return Err(ConfigError::Validation(format!(
+                        "Lv{} 的阶位上限 {} 低于 Lv{} 的 {}",
+                        lv.level, lv.tier_cap, prev.level, prev.tier_cap
+                    )));
+                }
+            }
+            // 6 格棋盘是硬约束（`docs/01`）。人口超过格数 = 有格位永远用不上。
+            if lv.deploy_cap > 6 {
+                return Err(ConfigError::Validation(format!(
+                    "Lv{} 的人口上限 {} 超过棋盘 6 格",
+                    lv.level, lv.deploy_cap
+                )));
+            }
+            if lv.tier_cap > 6 {
+                return Err(ConfigError::Validation(format!(
+                    "Lv{} 的阶位上限 {} 超过 6 阶",
+                    lv.level, lv.tier_cap
+                )));
+            }
+            if let Some(t) = lv.talent_tier {
+                seen_tiers.insert(t);
+            }
+        }
+
+        let total = p.xp_cumulative_to(p.max_level());
+        if total != 50 {
+            return Err(ConfigError::Validation(format!(
+                "Lv1→Lv6 累计需求 {total}，应为 50（= 25 波纯推进 × {}/波）；\
+                 改这个数会让 docs/16 §1.2 的到达波次表整体失效",
+                p.xp_per_wave
+            )));
+        }
+        // 起手与满级两端的值写死：它们是"最终能上几个人、能买到几阶"的答案，
+        // 中间怎么走可以调，两端不能悄悄漂移。
+        let first = &p.levels[0];
+        let last = &p.levels[p.levels.len() - 1];
+        if first.deploy_cap != 3 || last.deploy_cap != 6 {
+            return Err(ConfigError::Validation(format!(
+                "人口上限应从 3 到 6，实际 {} → {}",
+                first.deploy_cap, last.deploy_cap
+            )));
+        }
+        if first.tier_cap != 2 || last.tier_cap != 6 {
+            return Err(ConfigError::Validation(format!(
+                "阶位上限应从 2 到 6，实际 {} → {}（Lv1 只出 1–2 阶，见 docs/16 §4.3）",
+                first.tier_cap, last.tier_cap
+            )));
+        }
+
+        // 等级表给的档位与天赋表定义的档位必须一一对上：
+        // 一边有、一边没有，就等于"升到那级给一次三选一，但没有池子"。
+        let defined: HashSet<TalentTier> = p.talents.tiers.iter().map(|t| t.tier).collect();
+        if seen_tiers != defined {
+            return Err(ConfigError::Validation(format!(
+                "等级表给的档位 {seen_tiers:?} 与天赋表定义的 {defined:?} 不一致"
+            )));
+        }
+        Ok(())
+    }
+
+    /// 棋手改写：四位齐、代价全负、收益全正、两侧不碰同一维度。
+    ///
+    /// 「不碰同一维度」是这条校验里最容易忽略的一半：
+    /// 一手砍香火、另一手又加香火，读起来是 trade，实际上只是把同一个数改小了一点，
+    /// 玩家感觉不到"换了什么"。
+    fn check_pilot_trades(&self) -> Result<(), ConfigError> {
+        use crate::pilot::PilotId;
+        use std::collections::HashSet;
+
+        let p = &self.pilot;
+        if p.pilots.len() != PilotId::ALL.len() {
+            return Err(ConfigError::Validation(format!(
+                "应有 {} 位棋手，实际 {}",
+                PilotId::ALL.len(),
+                p.pilots.len()
+            )));
+        }
+        for id in PilotId::ALL {
+            let pilot = p.pilot(id).ok_or_else(|| {
+                ConfigError::Validation(format!("缺少棋手 {id:?}（铭文与技能都挂在它身上）"))
+            })?;
+            if pilot.cost.is_empty() || pilot.gain.is_empty() {
+                return Err(ConfigError::Validation(format!(
+                    "棋手 {} 的改写不成对：只有代价 = 难度选项，只有收益 = 更强",
+                    pilot.name
+                )));
+            }
+            let mut cost_axes = HashSet::new();
+            for e in &pilot.cost {
+                if e.sign() >= 0 {
+                    return Err(ConfigError::Validation(format!(
+                        "棋手 {} 的代价里有非负项 {e:?}：代价必须为负",
+                        pilot.name
+                    )));
+                }
+                cost_axes.insert(e.axis());
+            }
+            let mut gain_axes = HashSet::new();
+            for e in &pilot.gain {
+                if e.sign() <= 0 {
+                    return Err(ConfigError::Validation(format!(
+                        "棋手 {} 的收益里有非正项 {e:?}：收益必须为正",
+                        pilot.name
+                    )));
+                }
+                gain_axes.insert(e.axis());
+            }
+            if let Some(dup) = cost_axes.intersection(&gain_axes).next() {
+                return Err(ConfigError::Validation(format!(
+                    "棋手 {} 的代价与收益同时碰 {dup:?}：这不是 trade，是同一个数改小了一点",
+                    pilot.name
+                )));
+            }
+        }
+
+        // 四个技能：每位棋手一个，且次数不能为 0。
+        if p.skills.len() != PilotId::ALL.len() {
+            return Err(ConfigError::Validation(format!(
+                "应有 {} 个主动技，实际 {}",
+                PilotId::ALL.len(),
+                p.skills.len()
+            )));
+        }
+        for id in PilotId::ALL {
+            let skill_id = id.skill();
+            let skill = p.skill(skill_id).ok_or_else(|| {
+                ConfigError::Validation(format!("棋手 {id:?} 的主动技 {skill_id:?} 未定义"))
+            })?;
+            if skill.charges.count() == 0 {
+                return Err(ConfigError::Validation(format!(
+                    "主动技 {} 的次数为 0：它永远按不下去",
+                    skill.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// 天赋池：三档条数、ID 唯一、数值上界、status 与效果是否自洽。
+    ///
+    /// 条数写死（10/9/5）是刻意的：这三个数与 `docs/16 §2.3–§2.5` 的表逐行对应，
+    /// 改设计时该同时改文档并在这里显式更新一次，而不是让池子悄悄变胖变瘦。
+    fn check_pilot_talents(&self) -> Result<(), ConfigError> {
+        use crate::pilot::{TalentStatus, TalentTier};
+        use std::collections::HashSet;
+
+        let t = &self.pilot.talents;
+        let expected = [
+            (TalentTier::Silver, 10usize),
+            (TalentTier::Gold, 9),
+            (TalentTier::Prism, 5),
+        ];
+        for (tier, want) in expected {
+            let got = self.pilot.pool_size(tier);
+            if got != want {
+                return Err(ConfigError::Validation(format!(
+                    "{}档天赋应有 {want} 条，实际 {got}",
+                    tier.name()
+                )));
+            }
+            if self.pilot.tier_rule(tier).is_none() {
+                return Err(ConfigError::Validation(format!(
+                    "{}档缺少抽取规则（候选数 / 数值上界）",
+                    tier.name()
+                )));
+            }
+            let rule = self.pilot.tier_rule(tier).unwrap_or_else(|| unreachable!());
+            if rule.picks == 0 {
+                return Err(ConfigError::Validation(format!(
+                    "{}档的候选数为 0：升级时无牌可选",
+                    tier.name()
+                )));
+            }
+            if rule.picks as usize > got {
+                return Err(ConfigError::Validation(format!(
+                    "{}档要抽 {} 张候选，但池子只有 {got} 条：同档不重复抽不满",
+                    tier.name(),
+                    rule.picks
+                )));
+            }
+        }
+
+        let mut ids: HashSet<&str> = HashSet::new();
+        for item in &t.items {
+            if !ids.insert(item.id.as_str()) {
+                return Err(ConfigError::Validation(format!(
+                    "天赋 id 重复：{}",
+                    item.id
+                )));
+            }
+            let rule = self.pilot.tier_rule(item.tier);
+            let limit = rule.and_then(|r| r.max_pct);
+            match (item.effect.numeric_pct(), limit) {
+                (Some(pct), Some(cap)) => {
+                    if pct.abs() > cap {
+                        return Err(ConfigError::Validation(format!(
+                            "天赋 {} 的数值 {pct}% 超过{}档上限 {cap}%：\
+                             超过就会盖过「等级 × 装备」两条主轴",
+                            item.name,
+                            item.tier.name()
+                        )));
+                    }
+                }
+                (Some(pct), None) => {
+                    return Err(ConfigError::Validation(format!(
+                        "天赋 {} 属于{}档，却写了数值 {pct}%：彩档靠改规则取胜，不写数值",
+                        item.name,
+                        item.tier.name()
+                    )));
+                }
+                (None, Some(_)) => {}
+                (None, None) => {}
+            }
+            // status 与效果必须自洽：不能把 Stats 标成 Pending 逃避实装，
+            // 也不能把 SkillCdr 标成 Live 冒充已生效。
+            match (item.status, item.effect.is_live()) {
+                (TalentStatus::Live, false) => {
+                    return Err(ConfigError::Validation(format!(
+                        "天赋 {} 标了 Live，但效果 {:?} 还没有消费者：界面会让玩家以为它生效了",
+                        item.name, item.effect
+                    )));
+                }
+                (TalentStatus::Pending, true) => {
+                    return Err(ConfigError::Validation(format!(
+                        "天赋 {} 标了 Pending，但效果 {:?} 现在就能读：空标的清单不会有人维护",
+                        item.name, item.effect
+                    )));
+                }
+                _ => {}
+            }
+            if item.status == TalentStatus::Pending
+                && item.needs.as_deref().is_none_or(str::is_empty)
+            {
+                return Err(ConfigError::Validation(format!(
+                    "天赋 {} 是 Pending，但没写 needs：读者无法知道它在等什么",
+                    item.name
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -538,7 +860,8 @@ impl Config {
     /// 这张表在 2026-12-01 之前从未被解析，因此攒下的错误全靠这里一次补上。
     /// 每条断言都对应一个**真的曾经错过的**问题，不是"防御性编程"。
     fn check_meta(&self) -> Result<(), ConfigError> {
-        use meta::{InscriptionLayer, MetaEffect, PilotId};
+        use meta::{InscriptionLayer, MetaEffect};
+        use pilot::PilotId;
         use std::collections::HashSet;
 
         let m = &self.meta;
@@ -664,7 +987,7 @@ impl Config {
 
     /// 铭文表自检：条数、id、专用变体、说明必须写出代价。
     fn check_inscriptions(&self) -> Result<(), ConfigError> {
-        use meta::PilotId;
+        use pilot::PilotId;
         use std::collections::HashSet;
 
         let list = &self.meta.inscriptions;

@@ -361,7 +361,8 @@ fn 整备动作单价与体力段一致() {
 #[test]
 fn 铭文十二枚且每棋手三层齐() {
     use std::collections::HashSet;
-    use tog_config::meta::{InscriptionLayer, PilotId};
+    use tog_config::meta::InscriptionLayer;
+    use tog_config::pilot::PilotId;
 
     let c = config();
     let list = &c.meta.inscriptions;
@@ -413,7 +414,8 @@ fn 铭文只用成对效果且写明代价() {
 #[test]
 fn 技能铭各改自家技能且形态不重复() {
     use std::collections::HashSet;
-    use tog_config::meta::{InscriptionLayer, MetaEffect, PilotId, SkillVariant};
+    use tog_config::meta::{InscriptionLayer, MetaEffect};
+    use tog_config::pilot::{PilotId, SkillVariant};
 
     let c = config();
     let mut variants: HashSet<SkillVariant> = HashSet::new();
@@ -591,5 +593,74 @@ fn 每个原型的输出腿为正且没有装饰属性() {
             "原型 {} 缺基础项",
             p.key.name()
         );
+    }
+}
+
+/// 纯推进的到达波次必须与 `docs/16 §1.2` 一致。
+///
+/// 这条与 `tog-sim pilot` 的对账段是同一件事，但作用不同：
+/// 模拟器要人记得去跑，CI 每次都跑。若有人把 `xp_to_next` 或 `xp_per_wave`
+/// 改了一位，那张"到达波次"表会集体失效——而那张表是
+/// "Lv6 纯推进不可达"这条设计的**全部**证据。
+#[test]
+fn 棋手纯推进的到达波次与设计表一致() {
+    use std::collections::BTreeMap;
+    use tog_core::pilot::PilotProgress;
+
+    let c = config();
+    let curve: Vec<u32> = c.pilot.levels.iter().map(|l| l.xp_to_next).collect();
+    let mut p = PilotProgress::new();
+    let mut reached: BTreeMap<u8, u32> = BTreeMap::new();
+    for wave in 1..=30u32 {
+        for up in p.add_xp(c.pilot.xp_per_wave, &curve) {
+            reached.entry(up.level).or_insert(wave);
+        }
+    }
+    assert_eq!(reached.get(&2), Some(&2), "Lv2 应落在第 2 波");
+    assert_eq!(reached.get(&3), Some(&5), "Lv3 应落在第 5 波");
+    assert_eq!(reached.get(&4), Some(&10), "Lv4 应落在第 10 波");
+    assert_eq!(reached.get(&5), Some(&16), "Lv5 应落在第 16 波");
+    assert_eq!(reached.get(&6), Some(&25), "Lv6 应落在第 25 波");
+
+    // 三档局长的分界：22 波差 6 点（3 次购买 = 2 张牌），27 波白送。
+    assert_eq!(c.pilot.xp_cumulative_to(6), 50);
+    assert!(
+        c.pilot.xp_per_wave * 22 < 50,
+        "22 波纯推进若已够满级，'中位局要花 2 张牌'这个标价就不成立了"
+    );
+    assert!(
+        c.pilot.xp_per_wave * 27 >= 50,
+        "27 波纯推进若到不了满级，上限局也失去了'刚好够'的含义"
+    );
+}
+
+/// 四个主动技的次数必须与 `docs/16 §3` 逐条一致。
+///
+/// 次数是这套设计的强度旋钮里最容易被随手改的一个：
+/// 把"每局 2 次"改成 3 次，卡面上只差一个数字，实际等于凭空多一次翻盘。
+#[test]
+fn 四位棋手的主动技次数与设计表一致() {
+    use tog_config::pilot::SkillId;
+    use tog_config::pilot::{PilotId, SkillCharges};
+
+    let c = config();
+    let want = [
+        (SkillId::BurnBody, SkillCharges::PerRun(2)),
+        (SkillId::Prayer, SkillCharges::PerRun(4)),
+        (SkillId::CloudStep, SkillCharges::PerWave(1)),
+        (SkillId::AddFuel, SkillCharges::PerRun(3)),
+    ];
+    for (id, charges) in want {
+        let skill = c
+            .pilot
+            .skill(id)
+            .unwrap_or_else(|| panic!("缺少主动技 {id:?}"));
+        assert_eq!(skill.charges, charges, "{} 的次数与设计表不符", skill.name);
+    }
+    // 每位棋手都能找到自己的技能，且四个技能互不重复
+    let mut seen = std::collections::HashSet::new();
+    for pilot in PilotId::ALL {
+        assert!(c.pilot.skill(pilot.skill()).is_some());
+        assert!(seen.insert(pilot.skill()), "两位棋手共用了同一个技能");
     }
 }
