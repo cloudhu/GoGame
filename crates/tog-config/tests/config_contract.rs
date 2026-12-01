@@ -14,7 +14,7 @@ fn config() -> Config {
 }
 
 #[test]
-fn 全部八个文件都能加载() {
+fn 全部十个文件都能加载() {
     let c = config();
     assert_eq!(c.grades.schema_version, 1);
     // v2：新增 prototypes（六原型向量 + 伤害类型）。旧配置读不进新代码，
@@ -28,6 +28,8 @@ fn 全部八个文件都能加载() {
     assert_eq!(c.equipment.schema_version, 1);
     assert_eq!(c.factions.schema_version, 2);
     assert_eq!(c.meta.schema_version, 1);
+    assert_eq!(c.pilot.schema_version, 1);
+    assert_eq!(c.shop.schema_version, 1);
 }
 
 #[test]
@@ -662,5 +664,175 @@ fn 四位棋手的主动技次数与设计表一致() {
     for pilot in PilotId::ALL {
         assert!(c.pilot.skill(pilot.skill()).is_some());
         assert!(seen.insert(pilot.skill()), "两位棋手共用了同一个技能");
+    }
+}
+
+// ══ 商店 ═══════════════════════════════════════════════════════
+
+/// `docs/16 §4.3` 的阶位概率表，逐格写死。
+///
+/// 这不是"从配置里推一遍配置"，是把**文档那张表**搬进 CI：
+/// 表改了而文档没改、或文档改了表没改，任何一种都会在这里红。
+/// 概率表是等级门控的全部证据，它漂了不会报错，只会让"升到 Lv5 能刷 6 阶"
+/// 变成一句没有事实支撑的话。
+#[test]
+fn 阶位概率表与设计稿逐格一致() {
+    let c = config();
+    let want = [
+        [70u32, 30, 0, 0, 0, 0],
+        [50, 35, 15, 0, 0, 0],
+        [35, 35, 25, 5, 0, 0],
+        [20, 30, 30, 18, 2, 0],
+        [10, 20, 30, 25, 13, 2],
+        [5, 12, 25, 30, 20, 8],
+    ];
+    assert_eq!(c.shop.rank_table.len(), 6);
+    for (i, row) in c.shop.rank_table.iter().enumerate() {
+        assert_eq!(row.level, u8::try_from(i + 1).unwrap_or(0));
+        assert_eq!(
+            row.ranks,
+            want[i].to_vec(),
+            "Lv{} 的阶位分布与设计稿不符",
+            i + 1
+        );
+        assert_eq!(row.sum(), 100);
+    }
+}
+
+/// `docs/16 §4.4` 的类别权重表，逐格写死。
+///
+/// 同时钉住三条语义：天赋恒 0、英雄 ≥ 55%、Lv1 不出装备与效果。
+/// 它们各自对应一个具体的失败：天赋牌没有消费点、阵容停止成长、
+/// 第一回合拿到用不上的牌。
+#[test]
+fn 类别权重表与设计稿逐格一致() {
+    let c = config();
+    let want = [
+        [100u32, 0, 0, 0],
+        [85, 0, 15, 0],
+        [72, 16, 12, 0],
+        [65, 23, 12, 0],
+        [60, 27, 13, 0],
+        [55, 30, 15, 0],
+    ];
+    for (i, row) in c.shop.category_table.iter().enumerate() {
+        let got = [row.hero, row.gear, row.effect, row.talent];
+        assert_eq!(got, want[i], "Lv{} 的类别权重与设计稿不符", i + 1);
+        assert_eq!(row.sum(), 100);
+        assert_eq!(row.talent, 0, "天赋不走商店");
+        if row.level >= 2 {
+            assert!(row.hero >= 55, "Lv{} 英雄权重低于 55%", row.level);
+        }
+    }
+}
+
+/// `docs/16 §4.2` 的阶位分配：每阶神数 4/4/8/6/5/5，每阵营跨度 ≥ 3。
+///
+/// 跨度那条不是审美：阵营锁定之后，若某阵营四尊神全挤在 4–6 阶，
+/// 棋手 Lv1 就凑不出一套阵容，那是死局而不是难度。
+#[test]
+fn 阶位分配与设计稿一致() {
+    let c = config();
+    let mut per_rank = [0u32; 6];
+    let mut total = 0u32;
+    for p in &c.factions.pantheons {
+        let ranks: Vec<u8> = p.gods.iter().map(|g| g.rank).collect();
+        let lo = ranks.iter().copied().min().unwrap_or(0);
+        let hi = ranks.iter().copied().max().unwrap_or(0);
+        assert!(
+            hi - lo >= 3,
+            "阵营 {} 的阶位只有 {}–{}，跨度不足 3",
+            p.id,
+            lo,
+            hi
+        );
+        for r in ranks {
+            assert!((1..=6).contains(&r), "{} 的阶位 {r} 越界", p.id);
+            per_rank[usize::from(r) - 1] += 1;
+            total += 1;
+        }
+    }
+    assert_eq!(total, 32);
+    assert_eq!(per_rank, [4, 4, 8, 6, 5, 5], "每阶神数与设计稿不符");
+}
+
+/// 两张表必须互相印证：每行最高非零列 == 该级的 `rank_cap`。
+///
+/// 这条是整个商店层里最容易漂的一处：`pilot.ron` 写一个数、
+/// `shop.ron` 写一整行，两边各自"看起来对"。只有把它们绑在一起，
+/// "升级能刷到更好的牌"才是一句可验证的话。
+#[test]
+fn 阶位表与棋手等级上限互相印证() {
+    let c = config();
+    for lv in &c.pilot.levels {
+        let row = c
+            .shop
+            .rank_row(lv.level)
+            .unwrap_or_else(|| panic!("shop.ron 缺 Lv{} 的阶位行", lv.level));
+        assert_eq!(
+            row.max_rank(),
+            lv.rank_cap,
+            "Lv{} 的阶位表最高非零列与 rank_cap 不符",
+            lv.level
+        );
+    }
+}
+
+/// 牌池库存必须闭合：`docs/16 §5` 的三种"数量"各算一遍。
+///
+/// 库存不是"越少越紧张"的审美问题：装备真库存 36 + 20 + 20，
+/// 效果 36，英雄按持有上限计。写错任何一格，
+/// 都会让"这一阶刷不出装备"变成运行时的空指针，而不是加载期的错误。
+#[test]
+fn 牌池库存闭合() {
+    let c = config();
+    let p = &c.shop.pools;
+
+    let materials = u32::try_from(c.equipment.materials.len()).unwrap_or(0);
+    let gears = u32::try_from(c.equipment.gear.len()).unwrap_or(0);
+    assert_eq!(materials, 6, "六种基础件");
+    assert_eq!(gears, 20, "二十件成装");
+    assert_eq!(
+        materials * u32::from(p.material_stock),
+        36,
+        "基础件库存应为 6 种 × 6 张"
+    );
+    assert_eq!(gears * u32::from(p.t2_gear_stock), 20, "T2 成装每件 1 张");
+    assert_eq!(gears * u32::from(p.t4_gear_stock), 20, "T4 成装每件 1 张");
+
+    // 效果牌：6 种 × 3 + 6 种 × 2 + 6 种 × 1
+    let effects = u32::try_from(c.shop.effects.len()).unwrap_or(0);
+    let per_bracket = effects / 3;
+    let stock: u32 = p
+        .effect_stock
+        .iter()
+        .map(|n| u32::from(*n) * per_bracket)
+        .sum();
+    assert_eq!(effects, 18);
+    assert_eq!(stock, 36, "效果牌库存应为 36 张");
+
+    // 持有上限与"最多叠几次"必须对得上：1 张上阵 + N 张可叠。
+    assert_eq!(
+        p.same_name_max_stacks + 1,
+        p.hero_hold_cap,
+        "持有上限应等于 1 + 可叠次数"
+    );
+}
+
+/// 十八张效果牌：三档各六种、id 唯一、说明非空。
+#[test]
+fn 效果牌十八张三档各六() {
+    use std::collections::HashSet;
+    let c = config();
+    let mut ids = HashSet::new();
+    for e in &c.shop.effects {
+        assert!(ids.insert(e.id.as_str()), "效果牌 id 重复：{}", e.id);
+        assert!((1..=3).contains(&e.bracket), "{} 的档位越界", e.name);
+        assert!(!e.desc.trim().is_empty(), "{} 没有说明", e.name);
+        let (lo, hi) = e.rank_range();
+        assert!(lo <= hi && hi <= 6);
+    }
+    for b in 1..=3u8 {
+        assert_eq!(c.shop.effects_of(b).count(), 6, "第 {b} 档效果牌应为 6 种");
     }
 }

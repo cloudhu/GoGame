@@ -2284,6 +2284,330 @@ fn run_pilot_scan() {
     println!("\n{}", "═".repeat(96));
 }
 
+// ═══════════════════════════════════════════════════════════════════════════
+//  商店：阶位 × 类别的实际出现率（docs/16 §4.6）
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// `docs/16 §4.6` 的五个关键格：`(等级, 阶位, 文档单张命中%, 文档三选一%)`。
+///
+/// 硬编码是刻意的：这是**外部对照**，不从配置推出来。
+/// 若改成从 `rank_table × category_table` 现算，就成了自己和自己对账——
+/// 永远一致，永远发现不了文档与配置的偏离。
+const DOCS_HIT: [(u8, u8, f64, f64); 5] = [
+    (6, 6, 4.40, 12.6),
+    (6, 4, 16.5, 41.8),
+    (4, 4, 11.7, 31.2),
+    (4, 2, 19.5, 47.8),
+    (2, 3, 12.8, 33.6),
+];
+
+/// 只在"测量概率表"时用的内容源。
+///
+/// 英雄按真实阶位分桶；装备与效果给 1 个占位候选，只为让非空格子存在——
+/// 本轮还没有装备牌与效果牌的卡面，若让它们返回 0，
+/// 抽取器会把权重重新归一到英雄上，测出来的就不是概率表了。
+struct MeasureSource {
+    /// 每阶的神下标。
+    by_rank: [Vec<usize>; 6],
+}
+
+impl MeasureSource {
+    fn from_config(c: &Config) -> Self {
+        let mut by_rank: [Vec<usize>; 6] = Default::default();
+        let mut idx = 0usize;
+        for p in &c.factions.pantheons {
+            for g in &p.gods {
+                let r = usize::from(g.rank).saturating_sub(1);
+                if let Some(slot) = by_rank.get_mut(r) {
+                    slot.push(idx);
+                }
+                idx += 1;
+            }
+        }
+        Self { by_rank }
+    }
+}
+
+impl tog_core::shop::Source for MeasureSource {
+    fn size(&self, kind: tog_core::CardKind, rank: u8) -> usize {
+        match kind {
+            tog_core::CardKind::Hero => self
+                .by_rank
+                .get(usize::from(rank).saturating_sub(1))
+                .map_or(0, Vec::len),
+            // 占位候选数要接近真实库存，否则"同刷不重复"会把抽过的格子排除，
+            // 后续位置被推向英雄，测出来的三选一偏高——那是量具的错，不是表的错。
+            // 真实库存：装备 20 件成装 / 6 种基础件，效果每种 2–3 张（docs/16 §5）。
+            tog_core::CardKind::Gear => 20,
+            tog_core::CardKind::Effect => 6,
+            tog_core::CardKind::Talent => 0,
+        }
+    }
+
+    fn available(&self, _kind: tog_core::CardKind, _rank: u8, _idx: usize) -> bool {
+        true
+    }
+
+    fn key(&self, kind: tog_core::CardKind, rank: u8, idx: usize) -> Option<u64> {
+        Some((u64::from(kind.index() as u8) << 40) | (u64::from(rank) << 24) | idx as u64)
+    }
+}
+
+/// 类别 → 中文。规则层用英文枚举，报表里不该出现英文。
+fn kind_cn(kind: tog_core::CardKind) -> &'static str {
+    match kind {
+        tog_core::CardKind::Hero => "英雄",
+        tog_core::CardKind::Gear => "装备",
+        tog_core::CardKind::Effect => "效果",
+        tog_core::CardKind::Talent => "天赋",
+    }
+}
+
+/// 终端显示宽度：CJK 记 2 列。
+///
+/// `format!("{:<5}", "等级")` 只补 3 个空格（字符数），但屏幕上"等级"占 4 列，
+/// 于是表头比数据行宽一列、整张表错位。报表是给人读的，列不齐就等于没对齐。
+fn disp_width(s: &str) -> usize {
+    s.chars()
+        .map(|c| if u32::from(c) > 0x2E80 { 2 } else { 1 })
+        .sum()
+}
+
+/// 左对齐补到 `w` 显示列。
+fn pad_r(s: &str, w: usize) -> String {
+    let mut out = s.to_string();
+    out.push_str(&" ".repeat(w.saturating_sub(disp_width(s))));
+    out
+}
+
+/// 右对齐补到 `w` 显示列。
+fn pad_l(s: &str, w: usize) -> String {
+    format!("{}{s}", " ".repeat(w.saturating_sub(disp_width(s))))
+}
+
+fn run_shop_scan(runs: u32) {
+    let cfg = CONFIG.get().expect("配置已初始化");
+    let rank_pct: Vec<[u32; 6]> = cfg
+        .shop
+        .rank_table
+        .iter()
+        .map(|r| {
+            let mut row = [0u32; 6];
+            for (i, v) in r.ranks.iter().take(6).enumerate() {
+                row[i] = *v;
+            }
+            row
+        })
+        .collect();
+    let cat_pct: Vec<[u32; 4]> = cfg
+        .shop
+        .category_table
+        .iter()
+        .map(|r| [r.hero, r.gear, r.effect, r.talent])
+        .collect();
+    let table = tog_core::ShopTable::new(&rank_pct, &cat_pct)
+        .unwrap_or_else(|e| panic!("shop.ron 的概率表非法：{e}"));
+    let src = MeasureSource::from_config(cfg);
+
+    println!("\n{}", "═".repeat(104));
+    println!("  商店出现率：阶位表 × 类别表");
+    println!(
+        "  每级 {} 次刷新（每次 3 张）· 内容源用占位，只为测概率表本身",
+        runs
+    );
+    println!("{}", "═".repeat(104));
+
+    // ── ① 解析值（表直接相乘，无采样误差）───────────────────
+    let analytic = |lv: u8, rank: u8| -> f64 {
+        let r = f64::from(
+            cfg.shop
+                .rank_row(lv)
+                .map_or(0, |x| x.ranks[usize::from(rank) - 1]),
+        );
+        let h = f64::from(cfg.shop.category_row(lv).map_or(0, |x| x.hero));
+        r / 100.0 * h / 100.0
+    };
+
+    // ── ② 实测值 ───────────────────────────────────────────
+    //
+    // 两个口径必须分开量，否则判断不出口径差异还是表错了：
+    //   单张   —— 每次刷新只抽 1 张，等于"有放回独立抽样"，对应文档的 p
+    //   三选一 —— 每次刷新抽 3 张，**同刷不重复**（docs/16 §6.4 第三条）
+    // 后者不是 1−(1−p)³：抽走一张之后该格少一个候选，比例会变。
+    // 文档那个 1−(1−p)³ 是独立近似，这里正好量出近似误差有多大。
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut roll = move |upper: u32| -> u32 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        if upper == 0 {
+            0
+        } else {
+            (seed % u64::from(upper)) as u32
+        }
+    };
+    // `[等级-1][类别][阶位-1]`，单抽
+    let mut single = [[[0u64; 6]; 4]; 6];
+    // 3 抽刷新里"至少一张命中"的次数，`[等级-1][阶位-1]`
+    let mut refresh_hit = [[0u64; 6]; 6];
+    for lv in 1..=6u8 {
+        for _ in 0..runs {
+            for p in tog_core::shop::draw(
+                &table,
+                &tog_core::Request {
+                    level: lv,
+                    count: 1,
+                    prefer: None,
+                },
+                &src,
+                &mut roll,
+            ) {
+                single[usize::from(lv) - 1][p.kind.index()][usize::from(p.rank) - 1] += 1;
+            }
+
+            let picked = tog_core::shop::draw(
+                &table,
+                &tog_core::Request {
+                    level: lv,
+                    count: 3,
+                    prefer: None,
+                },
+                &src,
+                &mut roll,
+            );
+            for rank in 1..=6u8 {
+                if picked
+                    .iter()
+                    .any(|p| p.kind == tog_core::CardKind::Hero && p.rank == rank)
+                {
+                    refresh_hit[usize::from(lv) - 1][usize::from(rank) - 1] += 1;
+                }
+            }
+        }
+    }
+
+    // ── ③ 对账表 ───────────────────────────────────────────
+    let head = format!(
+        "\n  {} {}  {} {}   {} {}   判定",
+        pad_r("等级", 5),
+        pad_r("阶位", 5),
+        pad_l("文档·单张", 9),
+        pad_l("实测·单张", 9),
+        pad_l("文档·三选一", 10),
+        pad_l("实测·三选一", 10)
+    );
+    println!("{head}");
+    let mut bad = 0;
+    for (lv, rank, doc_hit, doc_ge1) in DOCS_HIT {
+        let a = analytic(lv, rank) * 100.0;
+        let got = single[usize::from(lv) - 1][tog_core::CardKind::Hero.index()]
+            [usize::from(rank) - 1] as f64
+            / runs as f64
+            * 100.0;
+        let ge1 =
+            refresh_hit[usize::from(lv) - 1][usize::from(rank) - 1] as f64 / runs as f64 * 100.0;
+        // 单张要贴文档（容差含采样噪声）；三选一只要求与文档同量级（差 < 2pp），
+        // 因为两者口径本来就不同。
+        // 文档的值取到一位小数，所以解析值容差留半个单位；
+        // 实测值再留采样噪声（2 万抽时 σ ≈ 0.25pp，取 2.5σ）；
+        // 三选一是另一个口径，只要求差 < 2pp。
+        let ok =
+            (a - doc_hit).abs() <= 0.06 && (got - a).abs() < 0.65 && (ge1 - doc_ge1).abs() < 2.0;
+        if !ok {
+            bad += 1;
+        }
+        println!(
+            "  {} {}  {} {}   {} {}   {}",
+            pad_r(&format!("Lv{lv}"), 5),
+            pad_r(&format!("{rank} 阶"), 5),
+            pad_l(&format!("{doc_hit:.2}%"), 9),
+            pad_l(&format!("{got:.2}%"), 9),
+            pad_l(&format!("{doc_ge1:.1}%"), 10),
+            pad_l(&format!("{ge1:.1}%"), 10),
+            if ok { "✔" } else { "✖ 不符" }
+        );
+    }
+    if bad == 0 {
+        println!("\n  ✔ 五格全对：表 × 表 = 文档；抽取器的单张分布 = 表。");
+        println!("    三选一与 1−(1−p)³ 的差就是「同刷不重复」的影响，量级见上表。");
+    } else {
+        println!("\n  ✖ 有 {bad} 格不符——文档、配置、抽取器至少一处该改。");
+    }
+
+    // ── ④ 六阶是惊喜还是标配 ───────────────────────────────
+    let p6 = analytic(6, 6);
+    let miss1 = (1.0 - p6).powi(24);
+    // 实测：24 张（8 次刷新 × 3）一张都没有的比例
+    let mut miss_real = 0u64;
+    let trips = 20_000u32;
+    for _ in 0..trips {
+        let mut seen = false;
+        for _ in 0..8 {
+            for p in tog_core::shop::draw(
+                &table,
+                &tog_core::Request {
+                    level: 6,
+                    count: 3,
+                    prefer: None,
+                },
+                &src,
+                &mut roll,
+            ) {
+                if p.kind == tog_core::CardKind::Hero && p.rank == 6 {
+                    seen = true;
+                }
+            }
+        }
+        if !seen {
+            miss_real += 1;
+        }
+    }
+    let miss_real = miss_real as f64 / f64::from(trips) * 100.0;
+    println!(
+        "\n  6 阶英雄（Lv6）：单张 {:.2}% · 24 张（8 刷 × 3）里一张都见不到 = 独立近似 {:.1}% / 实测 {:.1}%",
+        p6 * 100.0,
+        miss1 * 100.0,
+        miss_real
+    );
+    println!(
+        "    {}",
+        if (0.28..=0.40).contains(&(miss_real / 100.0)) {
+            "✔ 落在设计意图内（约三分之一的对局遇不到）"
+        } else {
+            "✖ 偏离设计意图：6 阶要么成了标配，要么成了传说"
+        }
+    );
+
+    // ── ⑤ 每级的实际分布 ───────────────────────────────────
+    println!("\n  每级单抽分布（%），列 = 1..6 阶");
+    println!(
+        "  {:<5} {:<5} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}",
+        "等级", "类别", "1 阶", "2 阶", "3 阶", "4 阶", "5 阶", "6 阶"
+    );
+    for lv in 1..=6u8 {
+        for kind in tog_core::CardKind::ALL {
+            let row = &single[usize::from(lv) - 1][kind.index()];
+            if row.iter().all(|n| *n == 0) {
+                continue;
+            }
+            print!("  {:<5} {:<5}", format!("Lv{lv}"), kind_cn(kind));
+            for n in row {
+                let pct = *n as f64 / runs as f64 * 100.0;
+                print!(" {:>7.1}%", pct);
+            }
+            println!();
+        }
+    }
+
+    // ── ⑥ 保底三条的存在性 ─────────────────────────────────
+    let pity = cfg.shop.pity;
+    println!(
+        "\n  保底：本命阵营连续 {} 次未出 → 强制；最高阶连续 {} 波未出 → 强制；同刷不重复 = {}",
+        pity.pantheon_misses, pity.rank_drought_waves, pity.no_dupe_within_refresh
+    );
+    println!("\n{}", "═".repeat(104));
+}
+
 fn main() {
     if let Err(e) = init_config() {
         eprintln!("✖ 配置加载失败：{e}");
@@ -2299,6 +2623,17 @@ fn main() {
             .and_then(|s| s.parse().ok())
             .unwrap_or(GAP_RUNS);
         run_gap_scan(runs);
+        return;
+    }
+    // 商店层：只跑概率表与出现率，不跑战斗，也不跑 ⓪–⑧ 流水线。
+    if let Some(arg) = std::env::args().nth(1)
+        && (arg == "shop" || arg == "shop-sim")
+    {
+        let runs = std::env::args()
+            .nth(2)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(20_000);
+        run_shop_scan(runs);
         return;
     }
     // 棋手层：只跑体力分配，不跑战斗，也不跑 ⓪–⑧ 流水线。

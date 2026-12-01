@@ -80,8 +80,8 @@ impl Pilot {
     /// 商店层还没建，这个值现在只出现在界面上——但它必须是**从配置读的**，
     /// 而不是界面上写死的"6 阶"，否则商店建起来那天会发现两处不一致。
     #[must_use]
-    pub fn tier_cap(&self, config: &Config) -> u8 {
-        config.pilot.level(self.level()).tier_cap
+    pub fn rank_cap(&self, config: &Config) -> u8 {
+        config.pilot.level(self.level()).rank_cap
     }
 
     /// 升到下一级还差多少经验。满级返回 `None`。
@@ -132,7 +132,7 @@ mod tests {
             progress: PilotProgress::new(),
         };
         assert_eq!(me.deploy_cap(&c), 3, "Lv1 人口上限应与 pilot.ron 一致");
-        assert_eq!(me.tier_cap(&c), 2, "Lv1 只出 1–2 阶");
+        assert_eq!(me.rank_cap(&c), 2, "Lv1 只出 1–2 阶");
         assert_eq!(me.to_next(&c), Some(4));
 
         let max = Pilot {
@@ -155,6 +155,6 @@ mod tests {
         assert_eq!(ups.len(), 1);
         assert_eq!(me.level(), 2);
         assert_eq!(me.deploy_cap(&c), 4, "Lv2 人口 4");
-        assert_eq!(me.tier_cap(&c), 3, "Lv2 起能刷 3 阶");
+        assert_eq!(me.rank_cap(&c), 3, "Lv2 起能刷 3 阶");
     }
 }

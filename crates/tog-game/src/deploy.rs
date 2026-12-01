@@ -425,6 +425,7 @@ mod tests {
             note: "位次加成源".to_string(),
             resonance: "礼法自然".to_string(),
             color: Color::srgb(0.78, 0.26, 0.22),
+            rank: 5,
             cost: 3,
         }
     }

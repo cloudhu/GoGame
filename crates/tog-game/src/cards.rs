@@ -33,6 +33,7 @@ use crate::hud::{INK, INK_DIM, INK_HOT, LINE, PANEL, text_style};
 use crate::pilot::Pilot;
 use crate::state::AppState;
 use tog_config::combat::{DamageKindCfg, ProtoKeyCfg};
+use tog_core::shop::{CardKind, PityCfg, PityStreak, Request, ShopTable, Source};
 
 /// 面板圆角。
 const RADIUS: f32 = 6.0;
@@ -92,14 +93,24 @@ pub struct Card {
     pub resonance: String,
     /// 立绘底色（跟随阵营）。
     pub color: Color,
+    /// 商店阶位 1..=6（`docs/16 §4.2`）。
+    ///
+    /// 阶位是**门**，不是坡：它只决定"这个等级能不能刷到"，
+    /// 不参与战力换算，也不改价格（一律 3 体力）。
+    /// 卡面必须写出来——否则玩家升到 Lv5 看到 OODIN 与看到海姆达尔
+    /// 的反应是一样的，而这两张牌的稀缺度差 20 倍。
+    pub rank: u8,
     /// 价格（体力）。
     pub cost: u32,
 }
 
 impl Card {
-    /// 卡面副行：`儒 · 核心`。
+    /// 卡面副行：`儒 · 核心 · 5 阶`。
     fn subtitle(&self) -> String {
-        format!("{} · {}", self.pantheon, self.role)
+        if self.rank == 0 {
+            return format!("{} · {}", self.pantheon, self.role);
+        }
+        format!("{} · {} · {} 阶", self.pantheon, self.role, self.rank)
     }
 }
 
@@ -181,14 +192,34 @@ impl Hand {
 }
 
 /// 商店。
+///
+/// # 这里存的每一样东西都有消费者
+///
+/// `turn` / `reroll_count` 进种子；`held` 决定持有上限；`table` 决定阶位与类别；
+/// `pity` 决定保底。少一样，对应的机制就静默失效——
+/// 而"商店偶尔不出好牌"这种症状，没人会怀疑到"种子少了一个分量"头上。
 #[derive(Resource)]
 pub struct Shop {
     /// 是否展开。
     pub open: bool,
     /// 候选卡（已买走的位留 `None`，不塌缩——位置固定，玩家才不会扑空）。
     pub offers: Vec<Option<Card>>,
-    /// xorshift 状态。固定种子：截图与录像可复现，和战斗的确定性约束同一条理由。
-    rng: u64,
+    /// 本局已推进的回合数。进种子，也当保底的"波"计数。
+    pub turn: u32,
+    /// 同一回合内第几次刷新。进种子——少了它，同一回合连刷会得到同一手牌。
+    pub reroll_count: u32,
+    /// 每尊神本局已持有几张（手牌 + 场上）。
+    pub held: std::collections::HashMap<String, u8>,
+    /// 每尊神的持有上限（`shop.ron` 的 `pools.hero_hold_cap`）。
+    hold_cap: u8,
+    /// 阶位 × 类别概率表。
+    table: ShopTable,
+    /// 保底计数。
+    pity: PityStreak,
+    /// 货架格数（来自 `economy.ron` 的 `shop.candidates`）。
+    offer_count: usize,
+    /// 局种子。固定是为了截图与录像可复现，与战斗的确定性约束同一条理由。
+    run_seed: u64,
 }
 
 impl Shop {
@@ -353,22 +384,55 @@ fn init_cards(mut commands: Commands, data: Res<GameData>) {
                 note: god.note.clone(),
                 resonance: resonance.clone(),
                 color,
+                rank: god.rank,
                 cost: cfg.card_cost,
             });
         }
     }
     let pool_len = pool.len();
 
+    // 概率表从配置搬进规则层。搬的是**数据**不是引用：
+    // `ShopTable` 在构造时就把行和验成 10000，之后每次抽样都不必再查。
+    let rank_pct: Vec<[u32; 6]> = data
+        .config
+        .shop
+        .rank_table
+        .iter()
+        .map(|r| {
+            let mut row = [0u32; 6];
+            for (i, v) in r.ranks.iter().take(6).enumerate() {
+                row[i] = *v;
+            }
+            row
+        })
+        .collect();
+    let cat_pct: Vec<[u32; 4]> = data
+        .config
+        .shop
+        .category_table
+        .iter()
+        .map(|r| [r.hero, r.gear, r.effect, r.talent])
+        .collect();
+    let table = ShopTable::new(&rank_pct, &cat_pct)
+        .unwrap_or_else(|e| panic!("shop.ron 的概率表非法（Config::validate 本应拦住）：{e}"));
+
     let mut shop = Shop {
         open: std::env::var("TOG_SHOP").is_ok(),
         offers: Vec::new(),
-        rng: 0x5EED_0C0F_FEE1_D00D,
+        turn: 0,
+        reroll_count: 0,
+        held: std::collections::HashMap::new(),
+        hold_cap: data.config.shop.pools.hero_hold_cap,
+        table,
+        pity: PityStreak::default(),
+        offer_count: data.config.economy.shop.candidates as usize,
+        run_seed: 0x5EED_0C0F_FEE1_D00D,
     };
-    reroll_offers(
-        &mut shop,
-        &pool,
-        data.config.economy.shop.candidates as usize,
-    );
+    let pity_cfg = PityCfg {
+        pantheon_misses: data.config.shop.pity.pantheon_misses,
+        rank_drought_waves: data.config.shop.pity.rank_drought_waves,
+    };
+    reroll_offers(&mut shop, &pool, 1, 2, pity_cfg, None);
 
     // 起手两张：一张只够看清"手牌栏长什么样"，两张才有取舍——
     // 棋盘留了 3 个空位，手里有 2 张时玩家第一回合就要决定"先上哪一尊"。
@@ -426,26 +490,198 @@ fn damage_name(kind: DamageKindCfg) -> &'static str {
     }
 }
 
-/// 重掷候选。买走的位会被重新填满——刷新是"重开货架"，不是"补货"。
-fn reroll_offers(shop: &mut Shop, pool: &[Card], count: usize) {
+/// 内容源：把卡池按阶位分桶，交给规则层去抽。
+///
+/// 规则层不认识"卡"，只认识"某一格里还有几个可选项"——这样 `tog-core` 依然零依赖，
+/// 而这层可以自由决定卡怎么存。
+///
+/// # 两套下标必须分清
+///
+/// 规则层看到的 `idx` 是**某一阶桶内的第几个**，不是卡池里的位置。
+/// 混用不会编译失败，只会让"Lv1 刷出 6 阶牌"——因为 1 阶桶的第 0 个
+/// 恰好是池里某张 6 阶卡。这个 bug 真的发生过一次，所以换算只在 [`Self::resolve`] 一处做。
+struct HeroSource<'a> {
+    pool: &'a [Card],
+    /// 每阶的卡池下标。
+    by_rank: [Vec<usize>; 6],
+    /// 持有数快照。
+    ///
+    /// 按值拷一份而不是借用 `Shop`：借用会让整个 `Shop` 在抽取期间被冻住，
+    /// 而抽完还要写回 `offers` 与 `pity`。最多 32 项，拷一份比绕开借用检查便宜。
+    held: std::collections::HashMap<String, u8>,
+    cap: u8,
+}
+
+impl<'a> HeroSource<'a> {
+    fn new(pool: &'a [Card], held: std::collections::HashMap<String, u8>, cap: u8) -> Self {
+        let mut by_rank: [Vec<usize>; 6] = Default::default();
+        for (i, c) in pool.iter().enumerate() {
+            let r = usize::from(c.rank).saturating_sub(1);
+            if let Some(slot) = by_rank.get_mut(r) {
+                slot.push(i);
+            }
+        }
+        Self {
+            pool,
+            by_rank,
+            held,
+            cap,
+        }
+    }
+
+    /// 桶下标 → 卡池下标 → 卡。
+    fn resolve(&self, rank: u8, idx: usize) -> Option<&'a Card> {
+        let bucket = self.by_rank.get(usize::from(rank).checked_sub(1)?)?;
+        self.pool.get(*bucket.get(idx)?)
+    }
+}
+
+impl Source for HeroSource<'_> {
+    fn size(&self, kind: CardKind, rank: u8) -> usize {
+        if kind != CardKind::Hero {
+            // 装备牌与效果牌还没有卡面（`config/shop.ron` 有效果牌内容，
+            // 但装备/效果**买到之后没有去向**——没有背包，没有装备槽 UI）。
+            // 返回 0 会让抽取器把权重重新归一到英雄上，
+            // 这正是现在的实际行为：**阶位层已接，类别层未接**。
+            return 0;
+        }
+        self.by_rank
+            .get(usize::from(rank).saturating_sub(1))
+            .map_or(0, Vec::len)
+    }
+
+    fn available(&self, kind: CardKind, rank: u8, idx: usize) -> bool {
+        if kind != CardKind::Hero {
+            return false;
+        }
+        self.resolve(rank, idx)
+            .is_some_and(|c| self.held.get(&c.name).copied().unwrap_or(0) < self.cap)
+    }
+
+    fn key(&self, kind: CardKind, rank: u8, idx: usize) -> Option<u64> {
+        // 键用**卡池下标**：同一尊神只在一个桶里，两种坐标都唯一，
+        // 但用池下标能让"去重"与"取卡"共用一套坐标，少一次换算就少一次出错机会。
+        let bucket = self.by_rank.get(usize::from(rank).checked_sub(1)?)?;
+        let pool_idx = *bucket.get(idx)?;
+        Some((u64::from(kind.index() as u8) << 40) | pool_idx as u64)
+    }
+}
+
+/// 种子：三项缺一不可（`docs/16 §6.3`）。
+///
+/// - `run_seed` —— 同一局内的连续性
+/// - `turn` —— 不同回合不同结果（少了它，每回合的自动上货都是同一手牌）
+/// - `reroll_count` —— 同一回合连刷不重复（少了它，连按 F 也是同一手）
+fn shop_seed(run_seed: u64, turn: u32, reroll_count: u32) -> u64 {
+    let mut s = run_seed ^ 0x9E37_79B9_7F4A_7C15;
+    s = (s ^ u64::from(turn)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    s = (s ^ u64::from(reroll_count)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    s ^ (s >> 29)
+}
+
+/// 本命阵营：取阵中最多的那个。
+///
+/// `factions.ron` 的 `faction_lock.pick_count = 1` 意味着"玩家锁一个阵营"，
+/// 但还没有选阵营的界面。用"阵中占比最高的阵营"代替，理由是它**可解释**：
+/// 玩家看得见自己上了三个儒家单位，然后商店开始给儒家牌，因果链是通的。
+/// 等选阵营的界面做出来，改这一处即可。
+fn native_pantheon(roster: &crate::board::Roster) -> Option<&str> {
+    let mut counts: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
+    for g in &roster.gods {
+        *counts.entry(g.pantheon.id.as_str()).or_default() += 1;
+    }
+    counts
+        .into_iter()
+        .max_by_key(|(id, n)| (*n, *id))
+        .map(|(id, _)| id)
+}
+
+/// 重掷候选。刷新是"重开货架"，不是"补货"——买走的位也一起重掷。
+///
+/// # 为什么这里要"阶位"
+///
+/// 老实现是"从 32 张里均匀抽 3 张"，等于**没有等级门控**：
+/// Lv1 抽到奥丁与抽到海姆达尔的概率相同，"升级"只在人口上限上有一点回报。
+/// 现在阶位由 `shop.ron` 的概率表决定，而概率表与棋手等级挂钩——
+/// **这是"升到 Lv5 就能刷 6 阶"唯一的实现点**。
+fn reroll_offers(
+    shop: &mut Shop,
+    pool: &[Card],
+    level: u8,
+    top_rank: u8,
+    pity_cfg: PityCfg,
+    native: Option<&str>,
+) {
     if pool.is_empty() {
-        shop.offers = vec![None; count];
+        shop.offers = vec![None; shop.offer_count];
         return;
     }
-    let mut picked: Vec<usize> = Vec::with_capacity(count);
-    while picked.len() < count {
-        let i = (next_u64(&mut shop.rng) % pool.len() as u64) as usize;
-        // 同一次刷新不出重复卡：三张一样的卡没有取舍，只有错觉
-        if !picked.contains(&i) {
-            picked.push(i);
+
+    // 保底判定读的是**上一轮**攒下的计数，所以在本次抽取之前决定。
+    let force_pantheon = pity_cfg.pantheon_misses > 0
+        && shop.pity.pantheon_misses >= pity_cfg.pantheon_misses
+        && native.is_some();
+    let force_rank = pity_cfg.rank_drought_waves > 0
+        && shop.pity.rank_drought_waves >= pity_cfg.rank_drought_waves
+        && top_rank > 0;
+
+    let table = shop.table.clone();
+    let src = HeroSource::new(pool, shop.held.clone(), shop.hold_cap);
+
+    // 两条保底合成一个谓词：满足任一条就算数。
+    // 分两次抽会让张数变多，那不是保底是补偿。
+    let pred = |_kind: CardKind, rank: u8, idx: usize| {
+        if force_rank && rank == top_rank {
+            return true;
         }
-        // 池子比货架还小时允许重复，否则死循环
-        if picked.len() >= pool.len() && picked.len() < count {
-            break;
+        if force_pantheon {
+            return src
+                .resolve(rank, idx)
+                .is_some_and(|c| Some(c.pantheon_id.as_str()) == native);
         }
-    }
-    shop.offers = picked.into_iter().map(|i| Some(pool[i].clone())).collect();
-    shop.offers.resize(count, None);
+        false
+    };
+
+    let mut state = shop_seed(shop.run_seed, shop.turn, shop.reroll_count);
+    let mut roll = move |upper: u32| -> u32 {
+        if upper == 0 {
+            return 0;
+        }
+        u32::try_from(next_u64(&mut state) % u64::from(upper)).unwrap_or(0)
+    };
+
+    let prefer: Option<&dyn Fn(CardKind, u8, usize) -> bool> = if force_rank || force_pantheon {
+        Some(&pred)
+    } else {
+        None
+    };
+    let picked = tog_core::shop::draw(
+        &table,
+        &Request {
+            level,
+            count: shop.offer_count,
+            prefer,
+        },
+        &src,
+        &mut roll,
+    );
+
+    let told = picked
+        .iter()
+        .map(|p| src.resolve(p.rank, p.idx))
+        .collect::<Vec<_>>();
+    let hit_top = picked.iter().any(|p| p.rank == top_rank);
+    let hit_native =
+        native.is_some_and(|want| told.iter().flatten().any(|c| c.pantheon_id == want));
+
+    let mut offers: Vec<Option<Card>> = told.into_iter().flatten().cloned().map(Some).collect();
+    offers.resize(shop.offer_count, None);
+    shop.offers = offers;
+
+    // 记这一轮，供下一轮判定。
+    shop.pity.note_rank(hit_top, pity_cfg.rank_drought_waves);
+    shop.pity
+        .note_pantheon(hit_native, pity_cfg.pantheon_misses);
 }
 
 /// xorshift64*。用 15 行换掉一个 rand 依赖，且种子可控。
@@ -472,14 +708,36 @@ fn toggle_shop(shop: &mut Shop, toast: &mut Toast) {
     });
 }
 
+/// 刷新的全部输入。
+///
+/// 打成一个结构体而不是七个参数：`reroll` 的每个入参都影响结果，
+/// 而七个位置参数里插错一个不会报错——只会让"该扣体力时没扣"这种 bug。
+struct RerollCtx<'a> {
+    /// 棋手等级，决定阶位分布。
+    level: u8,
+    /// 当前最高可用阶，保底盯着它。
+    top_rank: u8,
+    /// 保底阈值。
+    pity: PityCfg,
+    /// 本命阵营 id。
+    native: Option<&'a str>,
+}
+
 /// 刷新：扣费、重掷、提示。所有刷新入口都必须走这里。
-fn reroll(shop: &mut Shop, pool: &[Card], stamina: &mut Stamina, toast: &mut Toast, count: usize) {
+fn reroll(
+    shop: &mut Shop,
+    pool: &[Card],
+    stamina: &mut Stamina,
+    toast: &mut Toast,
+    ctx: &RerollCtx<'_>,
+) {
     if stamina.current < stamina.reroll_cost {
         toast.show(format!("体力不足，刷新要 {} 点", stamina.reroll_cost));
         return;
     }
     stamina.current -= stamina.reroll_cost;
-    reroll_offers(shop, pool, count);
+    shop.reroll_count = shop.reroll_count.saturating_add(1);
+    reroll_offers(shop, pool, ctx.level, ctx.top_rank, ctx.pity, ctx.native);
     toast.show("货架已刷新");
 }
 
@@ -500,6 +758,10 @@ fn buy(shop: &mut Shop, hand: &mut Hand, stamina: &mut Stamina, toast: &mut Toas
     stamina.current -= card.cost;
     hand.slots[slot] = Some(card.clone());
     shop.offers[index] = None;
+    // 持有数按"买过几张"记，不按"手里几张"记：下阵回手牌、单位阵亡都不减，
+    // 因为上限防的是"把同一尊神抽到 8 张堆等级"，而它是否在场与此无关
+    // （`docs/16 §6.2`）。
+    *shop.held.entry(card.name.clone()).or_insert(0) += 1;
     toast.show(format!("已购入 {}", card.name));
     println!(
         "购入 {}（{}）· 体力 → {}",
@@ -1026,6 +1288,11 @@ fn setup_card_ui(mut commands: Commands) {
 // ── 输入 ──────────────────────────────────────────────────────────────
 
 /// 快捷键：B 开关 / F 刷新 / A 买。只在 `Ready` 生效。
+///
+/// 参数多是 Bevy 系统的常态：每个 `Res` 都是一份独立资源，打包成
+/// `SystemParam` 只是把十个字段换个地方写，并不会让依赖变少。
+/// 仓库里其余六处同样处理（`deploy.rs`、`hud.rs`）。
+#[allow(clippy::too_many_arguments)]
 fn card_hotkeys(
     keys: Res<ButtonInput<KeyCode>>,
     state: Res<State<AppState>>,
@@ -1033,6 +1300,9 @@ fn card_hotkeys(
     mut shop: ResMut<Shop>,
     mut hand: ResMut<Hand>,
     mut stamina: ResMut<Stamina>,
+    pilot: Res<Pilot>,
+    roster: Res<crate::board::Roster>,
+    data: Res<GameData>,
     mut toast: ResMut<Toast>,
 ) {
     if *state.get() != AppState::Ready {
@@ -1051,8 +1321,17 @@ fn card_hotkeys(
         return;
     }
     if keys.just_pressed(KeyCode::KeyF) {
-        let count = shop.offers.len();
-        reroll(&mut shop, &pool.0, &mut stamina, &mut toast, count);
+        let cfg = &data.config;
+        let ctx = RerollCtx {
+            level: pilot.level(),
+            top_rank: pilot.rank_cap(cfg),
+            pity: PityCfg {
+                pantheon_misses: cfg.shop.pity.pantheon_misses,
+                rank_drought_waves: cfg.shop.pity.rank_drought_waves,
+            },
+            native: native_pantheon(&roster),
+        };
+        reroll(&mut shop, &pool.0, &mut stamina, &mut toast, &ctx);
     }
     if keys.just_pressed(KeyCode::KeyA)
         && let Some(i) = shop.affordable(stamina.current)
@@ -1259,9 +1538,15 @@ fn tick_toast(time: Res<Time>, mut toast: ResMut<Toast>) {
 fn grant_stamina(
     mut stamina: ResMut<Stamina>,
     mut pilot: ResMut<Pilot>,
+    mut shop: ResMut<Shop>,
     data: Res<GameData>,
     mut toast: ResMut<Toast>,
 ) {
+    // 回合推进也要推进抽卡种子的两个分量之一。
+    // 不推进的话，每回合的"自动上货"都是同一手牌——
+    // 而症状是"商店从来不变"，看起来像 bug，其实是种子少了一个输入。
+    shop.turn = shop.turn.saturating_add(1);
+    shop.reroll_count = 0;
     let before = stamina.current;
     let level_before = pilot.level();
     stamina.current = (stamina.current + stamina.per_turn).min(stamina.max);
@@ -1334,7 +1619,7 @@ fn buy_pilot_xp(
                 "棋手升至 Lv{}：人口 {} / 商店 {} 阶",
                 up.level,
                 pilot.deploy_cap(&data.config),
-                pilot.tier_cap(&data.config)
+                pilot.rank_cap(&data.config)
             );
         }
         None => {
@@ -1380,7 +1665,40 @@ mod tests {
             note: "位次加成源".to_string(),
             resonance: "礼法自然".to_string(),
             color: Color::srgb(0.78, 0.26, 0.22),
+            // 与下面的 `test_table` 对齐：夹具表只给 1 阶 100%，
+            // 卡也就必须是 1 阶，否则"抽不出任何牌"——那测的是空池，不是刷新。
+            rank: 1,
             cost,
+        }
+    }
+
+    /// 测试用的概率表：与 `config/shop.ron` 同形，但刻意写小一点——
+    /// 夹具要能一眼看出"这一格该出什么"，用真实表会把断言变成抄写。
+    fn test_table() -> ShopTable {
+        let rank = [
+            [100, 0, 0, 0, 0, 0],
+            [100, 0, 0, 0, 0, 0],
+            [100, 0, 0, 0, 0, 0],
+            [100, 0, 0, 0, 0, 0],
+            [100, 0, 0, 0, 0, 0],
+            [100, 0, 0, 0, 0, 0],
+        ];
+        let mut cat = [[0u32; 4]; 6];
+        for row in &mut cat {
+            row[CardKind::Hero.index()] = 100;
+        }
+        ShopTable::new(&rank, &cat).expect("夹具表应合法")
+    }
+
+    fn ctx() -> RerollCtx<'static> {
+        RerollCtx {
+            level: 1,
+            top_rank: 1,
+            pity: PityCfg {
+                pantheon_misses: 4,
+                rank_drought_waves: 6,
+            },
+            native: None,
         }
     }
 
@@ -1388,7 +1706,14 @@ mod tests {
         Shop {
             open: true,
             offers: vec![Some(card(cost)), None, None],
-            rng: 0x1234_5678,
+            turn: 0,
+            reroll_count: 0,
+            held: std::collections::HashMap::new(),
+            hold_cap: 3,
+            table: test_table(),
+            pity: PityStreak::default(),
+            offer_count: 3,
+            run_seed: 0x1234_5678,
         }
     }
 
@@ -1448,13 +1773,116 @@ mod tests {
         assert!(hand.slots[0].is_none(), "体力不足时不该进手牌");
     }
 
+    /// 阶位是门：Lv1 只该出 1–2 阶的牌。
+    ///
+    /// 这条测的是"等级有没有真的影响商店"。老实现是均匀抽 3 张，
+    /// 抽到奥丁（6 阶）与海姆达尔（1 阶）概率相同——等级只在人口上限上有一点回报。
+    #[test]
+    fn 阶位门控按棋手等级生效() {
+        // 池子里放 6 阶与 1 阶各一半，Lv1 只能看到 1 阶。
+        let mut pool: Vec<Card> = (0..8)
+            .map(|i| {
+                let mut c = card(3);
+                c.name = format!("神{i}");
+                c.rank = if i % 2 == 0 { 1 } else { 6 };
+                c
+            })
+            .collect();
+        // 夹具表把 1 阶写死 100%，所以 Lv1 的每一格都必须是 1 阶。
+        let mut shop = shop_with(3);
+        let mut st = stamina(20);
+        let mut seen6 = 0;
+        for _ in 0..40 {
+            reroll(&mut shop, &pool, &mut st, &mut Toast::default(), &ctx());
+            for o in shop.offers.iter().flatten() {
+                if o.rank == 6 {
+                    seen6 += 1;
+                }
+            }
+        }
+        assert_eq!(seen6, 0, "Lv1 不该刷出 6 阶牌");
+
+        // 换一张"1 阶也出"的表：Lv6 的行给 6 阶 100%，此时 6 阶该出现。
+        let table = {
+            let mut rank = [[0u32; 6]; 6];
+            for row in &mut rank {
+                row[5] = 100;
+            }
+            let mut cat = [[0u32; 4]; 6];
+            for row in &mut cat {
+                row[CardKind::Hero.index()] = 100;
+            }
+            ShopTable::new(&rank, &cat).expect("表应合法")
+        };
+        shop.table = table;
+        // 上一段已经花掉 20 点体力，这里补满，否则 40 次刷新全是"体力不足"，
+        // 断言会以"抽不到 6 阶"的形式失败——而真正的原因是没刷新。
+        st.current = 100;
+        let mut seen6 = 0;
+        for _ in 0..40 {
+            reroll(&mut shop, &pool, &mut st, &mut Toast::default(), &ctx());
+            for o in shop.offers.iter().flatten() {
+                if o.rank == 6 {
+                    seen6 += 1;
+                }
+            }
+        }
+        assert!(seen6 > 0, "6 阶行给满之后仍抽不到，说明阶位根本没接");
+        pool.clear();
+    }
+
+    /// 持有满 3 张的那尊神不再出现在货架上。
+    #[test]
+    fn 持有上限会过滤掉已满的神() {
+        let mut pool: Vec<Card> = (0..10)
+            .map(|i| {
+                let mut c = card(3);
+                c.name = format!("神{i}");
+                c
+            })
+            .collect();
+        let mut shop = shop_with(3);
+        let mut st = stamina(60);
+        // 只留第一位可出：其余全部计满。
+        for (i, c) in pool.iter().enumerate() {
+            if i > 0 {
+                shop.held.insert(c.name.clone(), shop.hold_cap);
+            }
+        }
+        for _ in 0..30 {
+            reroll(&mut shop, &pool, &mut st, &mut Toast::default(), &ctx());
+            for o in shop.offers.iter().flatten() {
+                assert_eq!(o.name, "神0", "已满的神不该再出现：{}", o.name);
+            }
+        }
+        // 把最后一位也计满 → 一格都抽不出，说明过滤真的在起作用。
+        shop.held.insert("神0".to_string(), shop.hold_cap);
+        reroll(&mut shop, &pool, &mut st, &mut Toast::default(), &ctx());
+        assert!(
+            shop.offers.iter().all(Option::is_none),
+            "全员持满时应抽不出牌，而不是无视上限照出"
+        );
+        pool.clear();
+    }
+
+    /// 同种子同结果、不同回合不同结果——种子的三个分量各管一件事。
+    #[test]
+    fn 种子三项缺一不可() {
+        let a = shop_seed(42, 7, 0);
+        let b = shop_seed(42, 7, 0);
+        assert_eq!(a, b, "同输入必须同结果（截图/录像要可复现）");
+        assert_ne!(a, shop_seed(42, 8, 0), "回合变了，种子必须变");
+        assert_ne!(a, shop_seed(42, 7, 1), "同回合连刷，种子必须变");
+        assert_ne!(a, shop_seed(43, 7, 0), "换局，种子必须变");
+    }
+
     #[test]
     fn reroll_charges_and_refills() {
         let pool: Vec<Card> = (1..=6).map(card).collect();
         let mut shop = shop_with(3);
         let mut st = stamina(5);
 
-        reroll(&mut shop, &pool, &mut st, &mut Toast::default(), 3);
+        reroll(&mut shop, &pool, &mut st, &mut Toast::default(), &ctx());
 
         assert_eq!(st.current, 4, "刷新应扣 1 点");
         assert_eq!(shop.offers.len(), 3, "货架应补满");
@@ -1468,7 +1896,7 @@ mod tests {
         let mut st = stamina(0);
         let before: Vec<Option<Card>> = shop.offers.clone();
 
-        reroll(&mut shop, &pool, &mut st, &mut Toast::default(), 3);
+        reroll(&mut shop, &pool, &mut st, &mut Toast::default(), &ctx());
 
         assert_eq!(st.current, 0, "体力不足时不该扣");
         assert_eq!(shop.offers.len(), before.len());

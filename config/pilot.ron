@@ -45,20 +45,24 @@
 
     // ── 六级表 ───────────────────────────────────────────────
     // `xp_to_next` 是**升到下一级**所需（Lv6 为 0，已满）。
-    // `deploy_cap` / `tier_cap` 是该级**达到后**的上限，所以 Lv1 就能看到值。
+    // `deploy_cap` / `rank_cap` 是该级**达到后**的上限，所以 Lv1 就能看到值。
     //
-    // tier_cap 与 docs/16 §4.3 的概率表必须对得上：
-    //   Lv1 只出 1–2 阶 → tier_cap 2；Lv2 起出 3 阶 → 3 …… Lv5 起出 6 阶 → 6。
+    // rank_cap 与 docs/16 §4.3 的概率表必须对得上：
+    //   Lv1 只出 1–2 阶 → rank_cap 2；Lv2 起出 3 阶 → 3 …… Lv5 起出 6 阶 → 6。
+    //
+    // 「阶位」在代码里叫 rank，「淬炼阶」才叫 tier。两个词此前都写成 tier：
+    // `equipment.ron` 的 `tiers` 是 T1–T5 淬炼，本文件的 tier_cap 是商店阶位。
+    // 同一目录里一个词两个意思，读代码的人迟早把 T5 当成 5 阶牌——所以改掉 rank。
     //
     // deploy_cap 从 3 起：起手只能上 3 尊，Lv2 到 4、Lv4 到 5、Lv6 到 6。
     // 这是"铺开"的成本曲线——想多上一个人，必须先花体力把棋手抬上去。
     levels: [
-        ( level: 1, xp_to_next: 4,  deploy_cap: 3, tier_cap: 2, talent_tier: None ),
-        ( level: 2, xp_to_next: 6,  deploy_cap: 4, tier_cap: 3, talent_tier: Some(Silver) ),
-        ( level: 3, xp_to_next: 9,  deploy_cap: 4, tier_cap: 4, talent_tier: Some(Silver) ),
-        ( level: 4, xp_to_next: 13, deploy_cap: 5, tier_cap: 5, talent_tier: Some(Gold) ),
-        ( level: 5, xp_to_next: 18, deploy_cap: 5, tier_cap: 6, talent_tier: Some(Gold) ),
-        ( level: 6, xp_to_next: 0,  deploy_cap: 6, tier_cap: 6, talent_tier: Some(Prism) ),
+        ( level: 1, xp_to_next: 4,  deploy_cap: 3, rank_cap: 2, talent_tier: None ),
+        ( level: 2, xp_to_next: 6,  deploy_cap: 4, rank_cap: 3, talent_tier: Some(Silver) ),
+        ( level: 3, xp_to_next: 9,  deploy_cap: 4, rank_cap: 4, talent_tier: Some(Silver) ),
+        ( level: 4, xp_to_next: 13, deploy_cap: 5, rank_cap: 5, talent_tier: Some(Gold) ),
+        ( level: 5, xp_to_next: 18, deploy_cap: 5, rank_cap: 6, talent_tier: Some(Gold) ),
+        ( level: 6, xp_to_next: 0,  deploy_cap: 6, rank_cap: 6, talent_tier: Some(Prism) ),
     ],
 
     // ── 四位棋手 ─────────────────────────────────────────────

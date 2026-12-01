@@ -539,7 +539,7 @@ pub struct LevelCfg {
     /// 达到该级后的人口上限。
     pub deploy_cap: u8,
     /// 达到该级后的商店阶位上限。
-    pub tier_cap: u8,
+    pub rank_cap: u8,
     /// 该级是否给一次天赋三选一，以及给哪一档。
     pub talent_tier: Option<TalentTier>,
 }

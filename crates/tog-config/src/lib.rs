@@ -12,8 +12,8 @@
 //! - 只有这里依赖 `serde` / `ron` / `thiserror`，依赖面最小
 //!
 //! # 加载哪些文件
-//! 9 个：`grades` / `combat` / `enemies` / `rooms` / `economy` / `equipment` /
-//! `factions` / `meta` / `pilot`。
+//! 10 个：`grades` / `combat` / `enemies` / `rooms` / `economy` / `equipment` /
+//! `factions` / `meta` / `pilot` / `shop`。
 //! `tags.ron` 是 v1 归档（`factions.ron` 头部已声明以 v2 为准），仍然不加载。
 //!
 //! `meta.ron` 原本也不加载，理由曾是"局外系统，不装的配置不会有人误以为它生效了"。
@@ -32,6 +32,7 @@ pub mod grades;
 pub mod meta;
 pub mod pilot;
 pub mod rooms;
+pub mod shop;
 
 use serde::de::DeserializeOwned;
 use std::path::{Path, PathBuf};
@@ -61,6 +62,8 @@ pub struct Config {
     pub meta: meta::MetaFile,
     /// 棋手：1–6 级、天赋三选一、四个主动技。
     pub pilot: pilot::PilotFile,
+    /// 商店：阶位概率、类别权重、牌池、保底、效果牌。
+    pub shop: shop::ShopFile,
 }
 
 /// 配置错误。
@@ -97,7 +100,7 @@ pub enum ConfigError {
 }
 
 impl Config {
-    /// 从目录加载全部 9 个文件。
+    /// 从目录加载全部 10 个文件。
     ///
     /// # Errors
     /// 任一文件缺失、语法错误时返回 [`ConfigError`]。
@@ -112,6 +115,7 @@ impl Config {
             factions: read_ron(dir, "factions.ron")?,
             meta: read_ron(dir, "meta.ron")?,
             pilot: read_ron(dir, "pilot.ron")?,
+            shop: read_ron(dir, "shop.ron")?,
         })
     }
 
@@ -198,6 +202,7 @@ impl Config {
         self.check_economy()?;
         self.check_meta()?;
         self.check_pilot()?;
+        self.check_shop()?;
         Ok(())
     }
 
@@ -274,10 +279,10 @@ impl Config {
                         lv.level, lv.deploy_cap, prev.level, prev.deploy_cap
                     )));
                 }
-                if lv.tier_cap < prev.tier_cap {
+                if lv.rank_cap < prev.rank_cap {
                     return Err(ConfigError::Validation(format!(
                         "Lv{} 的阶位上限 {} 低于 Lv{} 的 {}",
-                        lv.level, lv.tier_cap, prev.level, prev.tier_cap
+                        lv.level, lv.rank_cap, prev.level, prev.rank_cap
                     )));
                 }
             }
@@ -288,10 +293,10 @@ impl Config {
                     lv.level, lv.deploy_cap
                 )));
             }
-            if lv.tier_cap > 6 {
+            if lv.rank_cap > 6 {
                 return Err(ConfigError::Validation(format!(
                     "Lv{} 的阶位上限 {} 超过 6 阶",
-                    lv.level, lv.tier_cap
+                    lv.level, lv.rank_cap
                 )));
             }
             if let Some(t) = lv.talent_tier {
@@ -317,10 +322,10 @@ impl Config {
                 first.deploy_cap, last.deploy_cap
             )));
         }
-        if first.tier_cap != 2 || last.tier_cap != 6 {
+        if first.rank_cap != 2 || last.rank_cap != 6 {
             return Err(ConfigError::Validation(format!(
                 "阶位上限应从 2 到 6，实际 {} → {}（Lv1 只出 1–2 阶，见 docs/16 §4.3）",
-                first.tier_cap, last.tier_cap
+                first.rank_cap, last.rank_cap
             )));
         }
 
@@ -770,6 +775,322 @@ impl Config {
                 )));
             }
         }
+        Ok(())
+    }
+
+    /// 商店自检。
+    ///
+    /// 分四段：两张概率表、阶位归属、牌池、效果牌。
+    /// 每一条都对应一个**会静默发生**的错误：
+    ///
+    /// - 行和不是 100：`rand(100)` 落在表外，`.unwrap_or(0)` 会把那些格子
+    ///   静默变成"永远不出 6 阶"，而界面上一切正常。
+    /// - 阶位上限与概率表不符：`pilot.ron` 说 Lv3 能出 4 阶，概率表却给 0%——
+    ///   等级升了但牌不变好，玩家会认为升级没用。
+    /// - 某阵营阶位跨度 < 3：锁定该阵营后，低等级时凑不齐四尊。
+    /// - 某格 (类别, 阶位) 空：掷中了却无牌可出，只能回退——
+    ///   而回退规则一旦存在，就会有人问"为什么这次刷新出了 1 阶"。
+    ///   这里直接把空指针变成加载期错误，回退逻辑就不必存在。
+    fn check_shop(&self) -> Result<(), ConfigError> {
+        use crate::shop::{CardKindCfg, GearSourceCfg};
+        use std::collections::HashSet;
+
+        let s = &self.shop;
+
+        // ── ① 两张表的形状与行和 ─────────────────────────
+        if s.rank_table.len() != 6 {
+            return Err(ConfigError::Validation(format!(
+                "shop.ron 的 rank_table 应有 6 行（棋手 1–6 级），实际 {}",
+                s.rank_table.len()
+            )));
+        }
+        if s.category_table.len() != 6 {
+            return Err(ConfigError::Validation(format!(
+                "shop.ron 的 category_table 应有 6 行，实际 {}",
+                s.category_table.len()
+            )));
+        }
+        for (i, row) in s.rank_table.iter().enumerate() {
+            let expect = u8::try_from(i + 1).unwrap_or(0);
+            if row.level != expect {
+                return Err(ConfigError::Validation(format!(
+                    "rank_table 第 {} 行的等级是 {}，应为 {expect}（必须 1–6 连续）",
+                    i + 1,
+                    row.level
+                )));
+            }
+            if row.ranks.len() != 6 {
+                return Err(ConfigError::Validation(format!(
+                    "Lv{} 的 rank_table 应有 6 列（1–6 阶），实际 {}",
+                    row.level,
+                    row.ranks.len()
+                )));
+            }
+            if row.sum() != 100 {
+                return Err(ConfigError::Validation(format!(
+                    "Lv{} 的阶位概率合计 {}，应为 100",
+                    row.level,
+                    row.sum()
+                )));
+            }
+        }
+        for (i, row) in s.category_table.iter().enumerate() {
+            let expect = u8::try_from(i + 1).unwrap_or(0);
+            if row.level != expect {
+                return Err(ConfigError::Validation(format!(
+                    "category_table 第 {} 行的等级是 {}，应为 {expect}",
+                    i + 1,
+                    row.level
+                )));
+            }
+            if row.sum() != 100 {
+                return Err(ConfigError::Validation(format!(
+                    "Lv{} 的类别权重合计 {}，应为 100",
+                    row.level,
+                    row.sum()
+                )));
+            }
+        }
+
+        // ── ② 阶位上限：两张表必须互相印证 ────────────────
+        //
+        // 这是本文件里最重要的一条断言。`pilot.rank_cap` 是单一数字，
+        // `rank_table` 是整行分布，只有它们对得上，"升到 Lv4 就能刷 5 阶"
+        // 才是一句有事实支撑的话，而不是两个文件里恰好都写了 5。
+        for row in &s.rank_table {
+            let cap = self
+                .pilot
+                .levels
+                .iter()
+                .find(|l| l.level == row.level)
+                .map_or(0, |l| l.rank_cap);
+            let hi = row.max_rank();
+            if hi != cap {
+                return Err(ConfigError::Validation(format!(
+                    "Lv{} 的阶位表最高非零列是 {hi}，但 pilot.ron 的 rank_cap 是 {cap}——\
+                     两个文件必须一致，否则'升级能刷到更好的牌'不成立",
+                    row.level
+                )));
+            }
+        }
+
+        // ── ③ 类别表的语义 ───────────────────────────────
+        for row in &s.category_table {
+            // 天赋不走商店。这一列恒为 0 是设计（docs/16 §4.4），不是遗漏。
+            if row.talent != 0 {
+                return Err(ConfigError::Validation(format!(
+                    "Lv{} 的天赋权重是 {}，但天赋只走升级三选一，不走商店。\
+                     要开天赋牌请同时改 docs/16 §4.4 与本断言",
+                    row.level, row.talent
+                )));
+            }
+            // Lv1 只出英雄：起手 3 体力只够 1 张牌，给装备等于第一回合无事可做。
+            if row.level == 1 && (row.gear != 0 || row.effect != 0) {
+                return Err(ConfigError::Validation(format!(
+                    "Lv1 出了装备 {}% / 效果 {}%：起手第一回合会拿到用不上的牌",
+                    row.gear, row.effect
+                )));
+            }
+            // 英雄占比 ≥ 55%：否则玩家会刷一堆效果牌而阵容没长，那是空转。
+            if row.level >= 2 && row.hero < 55 {
+                return Err(ConfigError::Validation(format!(
+                    "Lv{} 的英雄权重只有 {}%，低于 55% 下限——阵容会停止成长",
+                    row.level, row.hero
+                )));
+            }
+        }
+        // 英雄权重随等级单调不增：它的份额让给装备与效果，但不该回升。
+        for pair in s.category_table.windows(2) {
+            if pair[1].hero > pair[0].hero {
+                return Err(ConfigError::Validation(format!(
+                    "Lv{} 的英雄权重 {}% 高于 Lv{} 的 {}%——份额只该让给装备/效果，不该回升",
+                    pair[1].level, pair[1].hero, pair[0].level, pair[0].hero
+                )));
+            }
+        }
+
+        // ── ④ 阶位归属：每阵营跨度 ≥ 3、每阶神数对得上 ──────
+        let mut per_rank = [0u32; 6];
+        let mut total = 0u32;
+        for pantheon in &self.factions.pantheons {
+            let mut lo = u8::MAX;
+            let mut hi = 0u8;
+            for god in &pantheon.gods {
+                if !(1..=6).contains(&god.rank) {
+                    return Err(ConfigError::Validation(format!(
+                        "{} 的阶位是 {}，必须在 1–6 之间",
+                        god.name, god.rank
+                    )));
+                }
+                per_rank[usize::from(god.rank) - 1] += 1;
+                lo = lo.min(god.rank);
+                hi = hi.max(god.rank);
+                total += 1;
+            }
+            if hi - lo < 3 {
+                return Err(ConfigError::Validation(format!(
+                    "阵营 {} 的阶位跨度只有 {}（{}–{}），应 ≥ 3——\
+                     否则低等级锁定该阵营时凑不齐四尊",
+                    pantheon.id,
+                    hi - lo,
+                    lo,
+                    hi
+                )));
+            }
+        }
+        if total != 32 {
+            return Err(ConfigError::Validation(format!(
+                "应有 32 尊神，实际 {total}"
+            )));
+        }
+        // 每阶神数是设计表里的硬数字（docs/16 §4.2）。写死是刻意的：
+        // 它决定"哪一阶是主力池"，改了就是改玩法，那就该同时改文档并显式更新一次。
+        for (i, want) in [4u32, 4, 8, 6, 5, 5].into_iter().enumerate() {
+            if per_rank[i] != want {
+                return Err(ConfigError::Validation(format!(
+                    "{} 阶有 {} 尊神，设计表是 {want} 尊",
+                    i + 1,
+                    per_rank[i]
+                )));
+            }
+        }
+
+        // ── ⑤ 每格 (等级, 类别, 可达阶位) 都必须有牌可出 ────
+        for cate in s.category_table.iter() {
+            let rank_row = s.rank_row(cate.level).ok_or_else(|| {
+                ConfigError::Validation(format!("Lv{} 缺 rank_table 行", cate.level))
+            })?;
+            for kind in CardKindCfg::ALL {
+                if cate.weight(kind) == 0 {
+                    continue;
+                }
+                for (idx, pct) in rank_row.ranks.iter().enumerate() {
+                    if *pct == 0 {
+                        continue;
+                    }
+                    let rank = u8::try_from(idx + 1).unwrap_or(0);
+                    let ok = match kind {
+                        CardKindCfg::Hero => per_rank[idx] > 0,
+                        CardKindCfg::Gear => match s.pools.gear_source(rank) {
+                            Some(GearSourceCfg::Material) => !self.equipment.materials.is_empty(),
+                            Some(GearSourceCfg::T2 | GearSourceCfg::T4) => {
+                                !self.equipment.gear.is_empty()
+                            }
+                            None => false,
+                        },
+                        CardKindCfg::Effect => s
+                            .effects
+                            .iter()
+                            .any(|e| rank >= e.rank_range().0 && rank <= e.rank_range().1),
+                        CardKindCfg::Talent => false,
+                    };
+                    if !ok {
+                        return Err(ConfigError::Validation(format!(
+                            "Lv{} 会以 {pct}% 掷出「{} 阶 · {}」，但那一格没有牌可出——\
+                             要么补内容，要么把该格概率改成 0",
+                            cate.level,
+                            rank,
+                            kind.name()
+                        )));
+                    }
+                }
+            }
+        }
+
+        // ── ⑥ 牌池 ───────────────────────────────────────
+        let p = &s.pools;
+        if p.hero_hold_cap < 2 {
+            return Err(ConfigError::Validation(
+                "英雄持有上限 < 2：同名卡机制永远不会触发".to_string(),
+            ));
+        }
+        // 叠满 `max_stacks` 次之后那几张必须"打出无效"，
+        // 所以持有上限恰好等于「1 张上阵 + max_stacks 张可叠」。
+        if p.same_name_max_stacks + 1 != p.hero_hold_cap {
+            return Err(ConfigError::Validation(format!(
+                "同名卡最多叠 {} 次 + 1 张上阵 = {}，与持有上限 {} 不符——\
+                 多出来的那张打出既不能上阵也不能叠级，玩家只会看到'已满'",
+                p.same_name_max_stacks,
+                p.same_name_max_stacks + 1,
+                p.hero_hold_cap
+            )));
+        }
+        if p.same_name_levels == 0 {
+            return Err(ConfigError::Validation(
+                "同名卡 +0 级：三张牌换零收益".to_string(),
+            ));
+        }
+        if p.gear_by_rank.len() != 6 {
+            return Err(ConfigError::Validation(format!(
+                "gear_by_rank 应有 6 项（1–6 阶），实际 {}",
+                p.gear_by_rank.len()
+            )));
+        }
+        for (i, stock) in [p.material_stock, p.t2_gear_stock, p.t4_gear_stock]
+            .into_iter()
+            .enumerate()
+        {
+            if stock == 0 {
+                return Err(ConfigError::Validation(format!(
+                    "装备库存第 {} 项为 0：那一阶永远刷不出装备",
+                    i + 1
+                )));
+            }
+        }
+        if p.effect_stock.len() != 3 || p.effect_stock.contains(&0) {
+            return Err(ConfigError::Validation(format!(
+                "effect_stock 应是三个正数（三档各一种几张），实际 {p:?}"
+            )));
+        }
+
+        // ── ⑦ 效果牌 ─────────────────────────────────────
+        let mut ids: HashSet<&str> = HashSet::new();
+        for e in &s.effects {
+            if !ids.insert(e.id.as_str()) {
+                return Err(ConfigError::Validation(format!("效果牌 id 重复：{}", e.id)));
+            }
+            if !(1..=3).contains(&e.bracket) {
+                return Err(ConfigError::Validation(format!(
+                    "效果牌 {} 的档位是 {}，必须是 1–3",
+                    e.name, e.bracket
+                )));
+            }
+            if e.desc.trim().is_empty() {
+                return Err(ConfigError::Validation(format!(
+                    "效果牌 {} 没有说明：卡面上会是一片空白",
+                    e.name
+                )));
+            }
+        }
+        for bracket in 1..=3u8 {
+            let n = s.effects_of(bracket).count();
+            if n != 6 {
+                return Err(ConfigError::Validation(format!(
+                    "效果牌第 {bracket} 档有 {n} 种，应为 6 种（docs/16 §5.3）"
+                )));
+            }
+        }
+
+        // ── ⑧ 保底 ───────────────────────────────────────
+        //
+        // 三条保底各防一个具体死局（docs/16 §6.4）。0 是"关闭"，
+        // 但本作的阵营锁定是硬前提，关掉第一条等于允许死局。
+        if s.pity.pantheon_misses == 0 {
+            return Err(ConfigError::Validation(
+                "保底 pantheon_misses 为 0：连续抽不到本命阵营时会成死局".to_string(),
+            ));
+        }
+        if s.pity.rank_drought_waves == 0 {
+            return Err(ConfigError::Validation(
+                "保底 rank_drought_waves 为 0：会卡在'一直出低阶'而无补偿".to_string(),
+            ));
+        }
+        if !s.pity.no_dupe_within_refresh {
+            return Err(ConfigError::Validation(
+                "关闭同刷不重复：三张同名是纯浪费，玩家会认为系统坏了".to_string(),
+            ));
+        }
+
         Ok(())
     }
 
