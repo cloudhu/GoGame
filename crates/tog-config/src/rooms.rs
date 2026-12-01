@@ -1,4 +1,4 @@
-//! `config/rooms.ron`：房间类型、15 房推进图、整备点、神火、棋盘尺寸、劫数。
+//! `config/rooms.ron`：房间类型、15 房推进图、整备阶段、神火、棋盘尺寸、劫数。
 
 use serde::Deserialize;
 
@@ -13,7 +13,7 @@ pub struct RoomsFile {
     pub acts: Vec<ActCfg>,
     /// 不重复规则。
     pub uniqueness: UniquenessCfg,
-    /// 整备点规则。
+    /// 整备阶段规则。
     pub prep: PrepCfg,
     /// 神火规则。
     pub flame: FlameCfg,
@@ -139,13 +139,15 @@ pub struct SlotRefCfg {
     pub slot: u8,
 }
 
-/// 整备点规则。
+/// 整备阶段规则。
+///
+/// **价格不在这里。** 局内唯一的动作面额是体力，单价统一定义在
+/// `economy.ron` 的 `stamina` 段；本结构只描述"能做什么"与"多长时间"。
+/// 原来的 `points_per_turn` / `does_not_accumulate` 随整备点一并废止
+/// （见 `docs/00` 裁决 B′）。`actions[].cost` 就是体力价，契约测试
+/// `整备动作单价与体力段一致` 会把它和 `economy.stamina` 绑死。
 #[derive(Debug, Clone, Deserialize)]
 pub struct PrepCfg {
-    /// 每回合点数。
-    pub points_per_turn: u8,
-    /// 是否累积。
-    pub does_not_accumulate: bool,
     /// 决策超时秒数。
     pub timeout_seconds: u32,
     /// 可执行动作。
@@ -159,7 +161,7 @@ pub struct PrepCfg {
 pub struct PrepActionCfg {
     /// id。
     pub id: String,
-    /// 消耗点数。
+    /// 体力消耗。
     pub cost: u8,
     /// 说明。
     pub note: String,
@@ -254,8 +256,12 @@ pub enum AscensionRuleCfg {
     EliteExtraWave,
     /// 无献祭房。
     NoAltarRoom,
-    /// 整备点减半。
-    PrepPointHalved,
+    /// 每回合体力恢复 -1。
+    ///
+    /// 原为「整备点减半」。整备点已在 v2 删除（见 `economy.ron` 头注释），
+    /// 惩罚对象改为局内唯一的动作面额。强度对齐：体力 +3 减半取整即 +2，
+    /// 所以 -1 与原来的 -50% 等效，不必重调劫数。
+    StaminaPerTurnMinus1,
     /// 神火 -1。
     FlameMinus1,
     /// 全员从 1 级开始。

@@ -1,17 +1,39 @@
 // config/economy.ron
-// 三货币投放与回收
+// 两层钱包：局内（每局清零）/ 局外（跨局累积）
 // 对应文档：docs/05-经济与局外成长.md
-// 铁律：三种货币无交叉购买。任意货币只能买一类东西，否则出现套利。
+//
+// ── 钱包判据（三位一体，缺一不算钱包）────────────────────
+//   有存量 · 有价格 · 有选择权
+//   体力   → 8/12 存量、卡 3 刷 1 经验 2、买什么可选      ✅ 局内钱包
+//   淬炼石 → 1800 存量、50/150/400/900、养哪件可选        ✅ 局内钱包
+//   神格   → 跨局累积、节点与解锁有价、买哪个可选        ✅ 局外钱包
+//   香火   → 有存量，但**无价格、无选择**（按 faith_split
+//            自动流向神祇）→ 它是自动进度条，不是钱包
+//   整备点 → 无存量（每回合 1、不累积）、无价格（恒 1）、
+//            只回答"这回合能不能改"→ 它是行动闸门，v2 已删，
+//            职责由体力的价格承担（买牌 3 = 改一次阵容的代价）
+//
+// ── 三条铁律 ───────────────────────────────────────────
+//   一 · 钱包内的面额互不交叉。任意两种能买同一件东西 → 汇率套利 → 唯一最优解。
+//   二 · 局内 → 局外必须单向，且只走结算公式。禁止"剩余体力折算神格"——
+//        否则最优解变成不花钱，局内体验被掏空（与 docs/05 §5.1 禁 Float 同源）。
+//   三 · 局外 → 局内只给结构，不给数值。铭文/天赋的 effect 只允许 Enum 型。
+//
+// ── 卡牌能注入什么 ─────────────────────────────────────
+//   效果牌/天赋牌只能往**已有面额**里加（体力、淬炼石），不得凭空造新面额。
+//   否则每多一种可被卡牌创造的面额，就多一个套利口径。
+//   单局额外注入上限 24 体力（= 8 张卡），理由见 docs/05 §6.1。
 
 (
-    schema_version: 1,
+    schema_version: 2,
 
     currencies: [
         (
-            id: "faith",
-            name: "香火",
+            id: "stamina",
+            name: "体力",
             scope: InRun,
-            sole_use: "只买等级（按比例分配给神祇）",
+            is_wallet: true,
+            sole_use: "买牌 3 / 刷新 1 / 棋手经验 2",
             reset_on_run_end: true,
             cross_purchase_allowed: false,
         ),
@@ -19,7 +41,20 @@
             id: "forge_stone",
             name: "淬炼石",
             scope: InRun,
-            sole_use: "只买装备升阶",
+            is_wallet: true,
+            sole_use: "只买装备升阶（50 / 150 / 400 / 900 四档）",
+            reset_on_run_end: true,
+            cross_purchase_allowed: false,
+        ),
+        (
+            id: "faith",
+            name: "香火",
+            scope: InRun,
+            // 不是钱包：玩家不能决定怎么花，只能决定**按什么比例**自动花。
+            // 这是策略参数，不是消费决策。保留它是因为它是"集中 vs 分散"
+            // 唯一的长期旋钮，地位不因"不算钱包"而下降。
+            is_wallet: false,
+            sole_use: "只买等级（按 faith_split 自动分配）",
             reset_on_run_end: true,
             cross_purchase_allowed: false,
         ),
@@ -27,13 +62,14 @@
             id: "essence",
             name: "神格",
             scope: Meta,
-            sole_use: "只买局外天赋与符文",
+            is_wallet: true,
+            sole_use: "解锁棋手 200 / 天赋节点均价 188 / 铭文 150 / 皮肤 350",
             reset_on_run_end: false,
             cross_purchase_allowed: false,
         ),
     ],
 
-    // ── 香火 ───────────────────────────────────────────────
+    // ── 香火（自动进度，非钱包）───────────────────────────
     faith: (
         // 第 k 波 = 500 + 100 × (k-1)
         wave_formula: (base: 500, per_wave: 100),
@@ -47,10 +83,10 @@
         // 与 grades.ron 的 300 级累计需求 58305 锚定
         anchor_note: "单局香火 ≈ 300 级的累计需求。这是【钱的上限】",
         sink: (
-            level_up: "按 faith_split 自动分配，不消耗整备点",
+            level_up: "按 faith_split 自动分配，玩家只设比例",
             overflow_to_forge: 20,          // 全员满级时 20:1 转淬炼石
         ),
-        does_not_buy: [Tag, God, Gear],     // 这些只花整备点
+        does_not_buy: [Tag, God, Gear],     // 这三样花体力
     ),
 
     // ── 淬炼石 ─────────────────────────────────────────────
@@ -68,7 +104,7 @@
         ),
     ),
 
-    // ── 神格 ───────────────────────────────────────────────
+    // ── 神格（局外钱包）────────────────────────────────────
     essence: (
         // 结算公式：房间数×8 + 精英数×15 + Boss数×40 + 通关100
         per_room: 8,
@@ -81,6 +117,19 @@
             (progress: "幕一通关",      essence: 95),
             (progress: "幕二通关",      essence: 190),
             (progress: "全通",          essence: 385),
+        ],
+
+        // ── 局外消费清单（四类，总量 9816 ≈ 39 局）──────────
+        // strength 标记决定占比断言：玩法向 8416 / 9816 = 85.7% >= 80%。
+        // 皮肤刻意压到 350（≈1.4 局）：外观与强度共用一个钱包时，
+        // 定价一旦接近天赋节点，玩家必然全选变强，皮肤形同虚设。
+        sink: [
+            (id: "unlock_pilot", count: 3,  unit_cost: 200, total: 600,  strength: true),
+            // 32 节点均价 188（近端便宜、远端贵），total 取单价×数量的
+            // 真实乘积 6016，而不是凑整到 6000 —— 断言要求清单自洽。
+            (id: "talent_tree",  count: 32, unit_cost: 188, total: 6016, strength: true),
+            (id: "inscription",  count: 12, unit_cost: 150, total: 1800, strength: true),
+            (id: "skin",         count: 4,  unit_cost: 350, total: 1400, strength: false),
         ],
 
         modifiers: (
@@ -98,29 +147,21 @@
         forbidden_reason: "会把 Roguelite 变成打卡游戏",
     ),
 
-    // ── 商店（只花整备点，不花货币）─────────────────────────
+    // ── 商店（花体力，不花香火）───────────────────────────
     shop: (
         candidates: 3,
-        cost: "1 PrepPoint（含刷新）",
+        cost: "买牌 3 体力 / 刷新 1 体力 / 棋手经验 1 体力 = 2 经验",
         does_not_cost_faith: true,
         no_duplicate_tag_id: true,         // 同一次刷新内词条不重复
-        reroll: "整备点购买时自动刷新",
+        reroll: "手动刷新，1 体力；买牌后自动刷新，不额外收费",
     ),
 
-    // ── 整备点（唯一动作货币）───────────────────────────────
-    prep_point: (
-        per_turn: 1,
-        accumulates: false,
-        exception: "装备升阶与等级提升不消耗整备点？—— 装备升阶【消耗】，等级提升【不消耗】",
-        note: "等级提升不消耗整备点的理由：它不改变阵容结构，只是数值推进",
-    ),
-
-    // ── 体力（回合内的行动资源）─────────────────────────────
+    // ── 体力（局内钱包，唯一动作面额）─────────────────────
     //
-    // 与「整备点」的分工，不是重复：
-    //   整备点管**结构**（能不能改阵容，每回合 1 点，不累积）
-    //   体力管**次数**（这一回合能操作几次，可攒到上限）
-    // 结构限制"能改什么"，数量限制"能改几次"，两条约束正交才压得住滚雪球。
+    // 它同时承担了原「整备点」的职责：买牌 3 点就是"改一次阵容"的代价。
+    // 原设计用两个资源（整备点管结构、体力管次数）压滚雪球，实机证明
+    // 正交约束的收益抵不过认知成本 —— 玩家每次操作要问两个钱包，
+    // 而两个钱包的兑换率是隐式的。合并成一个价格更诚实。
     //
     // 数值理由：
     //   起手 8 = 2 张卡（3/张）+ 2 次刷新（1/次），刚好让玩家在第一回合
@@ -138,15 +179,23 @@
         per_turn: 3,
         card_cost: 3,
         reroll_cost: 1,
+        xp_cost: 2,       // 买棋手经验：2 体力
+        xp_per_buy: 2,    // 得 2 经验
+        inject_cap: 24,    // 单局效果牌/天赋牌额外注入上限（= 8 张卡）
         hand_slots: 8,
     ),
 
     // ── 经济自检（CI 断言）─────────────────────────────────
     assertions: [
         (id: "no_cross_purchase", check: "任意货币的 sink 与另一货币的 sink 无交集"),
+        (id: "wallet_needs_price_and_choice", check: "is_wallet 为 true 的条目，sole_use 必含具体单价，且存在多个可选消费对象"),
+        (id: "two_wallet_layers", check: "scope 取值集合 == {InRun, Meta}，且两层各有 >= 1 个 is_wallet 条目"),
+        (id: "inject_only_into_existing", check: "效果牌/天赋牌的资源产出目标只能是 stamina 或 forge_stone"),
+        (id: "no_inrun_to_meta_conversion", check: "局内货币的 sink 不含任何 Meta 侧对象"),
         (id: "faith_anchored_to_lv300", check: "|run_total - xp_cumulative(300)| < 3000"),
         (id: "stone_anchored_to_t5", check: "t5_cumulative <= forge_stone.run_total <= t5_cumulative * 1.27"),
         (id: "essence_only_permanent", check: "currencies 中 scope=Meta 的条目数 == 1"),
+        (id: "essence_sink_split", check: "玩法向 unlock+talent+inscription 占比 >= 80%"),
         (id: "no_daily_rewards", check: "forbidden_sources 未出现在任何 faucet 中"),
     ],
 )

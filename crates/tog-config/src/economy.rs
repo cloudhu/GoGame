@@ -17,9 +17,7 @@ pub struct EconomyFile {
     pub essence: EssenceCfg,
     /// 商店规则。
     pub shop: ShopCfg,
-    /// 整备点。
-    pub prep_point: PrepPointCfg,
-    /// 体力。
+    /// 体力（局内唯一的动作面额）。
     pub stamina: StaminaCfg,
 }
 
@@ -30,8 +28,14 @@ pub struct CurrencyCfg {
     pub id: String,
     /// 中文名。
     pub name: String,
-    /// 作用域。
+    /// 作用域。**这就是钱包层级**：InRun = 局内钱包，Meta = 局外钱包。
     pub scope: CurrencyScopeCfg,
+    /// 是否构成一个钱包（存量 + 价格 + 选择权，三位一体）。
+    ///
+    /// 香火是 `false`：它有存量，但玩家不能决定怎么花，只能设定
+    /// 自动分配比例。**没有选择权的资源不是钱包**，只是自动进度条。
+    /// 它照样是"集中 vs 分散"唯一的长期旋钮，地位不因这个标记而下降。
+    pub is_wallet: bool,
     /// 唯一用途。
     pub sole_use: String,
     /// 单局结束是否重置。
@@ -133,8 +137,39 @@ pub struct EssenceCfg {
     pub per_boss: u32,
     /// 通关奖励。
     pub clear_bonus: u32,
+    /// 进度 → 神格的示例值。CI 用它核对公式与展示是否一致，
+    /// 免得文档里一套数、公式算出另一套。
+    pub examples: Vec<EssenceExampleCfg>,
+    /// 局外钱包的消费清单。**这是唯一合法的 Meta 侧 sink**，
+    /// 校验器据此判定"玩法向占比"与"外观不与强度抢钱"。
+    pub sink: Vec<EssenceSinkCfg>,
     /// 结算倍率。
     pub modifiers: EssenceModifiersCfg,
+}
+
+/// 一条「进度 → 神格」示例。
+#[derive(Debug, Clone, Deserialize)]
+pub struct EssenceExampleCfg {
+    /// 进度描述，如「幕一通关」。
+    pub progress: String,
+    /// 该进度应得的神格。
+    pub essence: u32,
+}
+
+/// 一类局外消费。
+#[derive(Debug, Clone, Deserialize)]
+pub struct EssenceSinkCfg {
+    /// 类别 id：unlock_pilot / talent_tree / inscription / skin。
+    pub id: String,
+    /// 条目数。
+    pub count: u32,
+    /// 单价（`talent_tree` 为均值）。
+    pub unit_cost: u32,
+    /// 该类总价。
+    pub total: u32,
+    /// 是否影响强度。外观类为 `false`，用于占比断言
+    /// （玩法向 total 之和 / 全部 total >= 80%）。
+    pub strength: bool,
 }
 
 /// 神格结算倍率。
@@ -159,16 +194,11 @@ pub struct ShopCfg {
     pub no_duplicate_tag_id: bool,
 }
 
-/// 整备点。
-#[derive(Debug, Clone, Copy, Deserialize)]
-pub struct PrepPointCfg {
-    /// 每回合点数。
-    pub per_turn: u8,
-    /// 是否累积。
-    pub accumulates: bool,
-}
-
-/// 体力：回合内的行动资源。
+/// 体力：局内钱包，也是唯一的动作面额。
+///
+/// 原「整备点」已于 v2 删除：它没有存量（每回合 1、不累积）、没有价格
+/// （恒 1）、只回答"这回合能不能改"，属于行动闸门而非钱包。它的职责
+/// 现在由 `card_cost` 承担 —— 买一张牌 3 点，就是"改一次阵容"的代价。
 #[derive(Debug, Clone, Copy, Deserialize)]
 pub struct StaminaCfg {
     /// 起手值。
@@ -181,6 +211,16 @@ pub struct StaminaCfg {
     pub card_cost: u32,
     /// 刷新一次商店的费用。
     pub reroll_cost: u32,
+    /// 买一次棋手经验的费用。
+    pub xp_cost: u32,
+    /// 买一次得多少经验。
+    pub xp_per_buy: u32,
+    /// 单局效果牌/天赋牌能额外注入的上限。
+    ///
+    /// 存在理由是体力账必须闭合：基础投放 74 点只能买 14 张牌，
+    /// 而一局平均只有 24 抽。注入 24（= 8 张）后买卡上限逼近抽数，
+    /// 再往上加钱也买不到东西 —— 这个上限由抽数决定，不是拍的。
+    pub inject_cap: u32,
     /// 卡牌栏格数。
     pub hand_slots: u8,
 }

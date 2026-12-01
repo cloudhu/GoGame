@@ -20,7 +20,9 @@ fn 全部七个文件都能加载() {
     assert_eq!(c.combat.schema_version, 1);
     assert_eq!(c.enemies.schema_version, 1);
     assert_eq!(c.rooms.schema_version, 1);
-    assert_eq!(c.economy.schema_version, 1);
+    // v2：删 prep_point、CurrencyCfg 加 is_wallet、StaminaCfg 加
+    // xp_cost/xp_per_buy/inject_cap —— 旧配置读不进新代码，属破坏性变更。
+    assert_eq!(c.economy.schema_version, 2);
     assert_eq!(c.equipment.schema_version, 1);
     assert_eq!(c.factions.schema_version, 2);
 }
@@ -196,4 +198,151 @@ fn 体力参数自洽且能撑起一个回合() {
     // 卡牌栏格数与商店候选数是两件事，但都得为正
     assert!(st.hand_slots > 0, "卡牌栏至少要有一格");
     assert!(c.economy.shop.candidates > 0, "商店至少要有一个候选");
+}
+
+// ── 两层钱包（docs/05 §1）──────────────────────────────────
+//
+// 这组测试的存在理由：整备点当初就是"配置里有、文档里有、代码里零命中"
+// 的典型。判据一旦只写在文档注释里，下一个人加资源时还会犯同样的错。
+
+/// 判据：有存量 + 有价格 + 有选择权。缺一就不算钱包。
+#[test]
+fn 只有两层钱包且每层都有() {
+    use tog_config::economy::CurrencyScopeCfg;
+
+    let c = config();
+    let mut in_run = Vec::new();
+    let mut meta = Vec::new();
+
+    for cur in &c.economy.currencies {
+        if !cur.is_wallet {
+            continue;
+        }
+        // "有价格"必须落在数据里，不能只在文档里
+        assert!(
+            cur.sole_use.chars().any(|ch| ch.is_ascii_digit()),
+            "钱包 `{}` 的 sole_use 没写单价：{}",
+            cur.id,
+            cur.sole_use
+        );
+        match cur.scope {
+            CurrencyScopeCfg::InRun => in_run.push(cur.id.as_str()),
+            CurrencyScopeCfg::Meta => meta.push(cur.id.as_str()),
+        }
+    }
+
+    assert_eq!(
+        in_run.len(),
+        2,
+        "局内钱包应是体力 + 淬炼石，实际 {in_run:?}"
+    );
+    assert_eq!(meta.len(), 1, "局外钱包应只有神格，实际 {meta:?}");
+}
+
+/// 香火不是钱包：玩家只能设"按什么比例自动分"，不能决定买什么。
+#[test]
+fn 香火不是钱包() {
+    let c = config();
+    let faith = c
+        .economy
+        .currencies
+        .iter()
+        .find(|x| x.id == "faith")
+        .expect("找不到香火");
+    assert!(
+        !faith.is_wallet,
+        "香火没有价格也没有选择权，不该被标记为钱包"
+    );
+}
+
+/// 外观不得与强度抢同一个钱包：玩法向消费占比必须 >= 80%。
+///
+/// 行业教训：皮肤一旦定价接近成长节点，玩家必然全选变强，皮肤形同虚设。
+/// 与其做两套货币（违反铁律），不如把外观压到"顺手买"的价位。
+#[test]
+fn 局外消费以玩法向为主() {
+    let c = config();
+    let sink = &c.economy.essence.sink;
+    assert!(!sink.is_empty(), "局外钱包必须有消费清单");
+
+    let total: u32 = sink.iter().map(|s| s.total).sum();
+    let strength: u32 = sink.iter().filter(|s| s.strength).map(|s| s.total).sum();
+    let ratio = f64::from(strength) / f64::from(total);
+    assert!(
+        ratio >= 0.80,
+        "玩法向占比 {:.1}% < 80%（{strength}/{total}），皮肤会挤占成长预算",
+        ratio * 100.0
+    );
+
+    // 单价 × 条目数应等于总价，否则清单本身就是错的
+    for s in sink {
+        assert_eq!(
+            s.unit_cost * s.count,
+            s.total,
+            "`{}` 的 {}×{} != {}",
+            s.id,
+            s.unit_cost,
+            s.count,
+            s.total
+        );
+    }
+}
+
+/// 体力账闭合，且额外注入的上限由**抽数**决定，不是拍的。
+#[test]
+fn 体力账闭合且注入上限对齐抽数() {
+    let c = config();
+    let st = &c.economy.stamina;
+
+    // docs/16 §1.3：8（起手）+ 22 波 × 3 = 74
+    let base = st.start + 22 * st.per_turn;
+    // 中位局：买 14 张 + 刷 8 次 + 买 8 次经验
+    let spend = 14 * st.card_cost + 8 * st.reroll_cost + 8 * st.xp_cost;
+    assert!(spend <= base, "中位局花 {spend} > 投放 {base}");
+    assert!(
+        base - spend <= 12,
+        "余额 {} 太多，说明这笔账没算紧",
+        base - spend
+    );
+
+    // 注入拉满、且仍保留同样的刷新与经验预算后，能买的卡数不该超过
+    // 一局的平均抽数（8 次刷新 × 3 候选 = 24）。超过就是"有钱没货"。
+    let spendable = base + st.inject_cap - 8 * st.reroll_cost - 8 * st.xp_cost;
+    let max_cards = spendable / st.card_cost;
+    assert!(
+        max_cards <= 24,
+        "注入 {inject} 后能买 {max_cards} 张，超过 24 抽；\
+         多出来的体力无处可花，等于没有上限",
+        inject = st.inject_cap
+    );
+}
+
+/// 整备动作表与体力段必须同源。
+///
+/// `rooms.prep.actions[].cost` 是体力价，而单价定义在 `economy.stamina`。
+/// 这正是"同一概念两个数"的温床：改一处忘一处，两个文件各自自洽。
+#[test]
+fn 整备动作单价与体力段一致() {
+    let c = config();
+    let st = &c.economy.stamina;
+    let cost = |id: &str| -> u8 {
+        c.rooms
+            .prep
+            .actions
+            .iter()
+            .find(|a| a.id == id)
+            .unwrap_or_else(|| panic!("整备动作缺 `{id}`"))
+            .cost
+    };
+
+    assert_eq!(cost("buy"), st.card_cost as u8, "买牌价不一致");
+    assert_eq!(cost("reroll"), st.reroll_cost as u8, "刷新价不一致");
+    assert_eq!(cost("buy_xp"), st.xp_cost as u8, "买经验价不一致");
+
+    // 一次买牌的价格必须等于一回合的恢复量，否则"每回合一张牌"不成立
+    assert_eq!(
+        st.card_cost, st.per_turn,
+        "买牌 {} != 每回合恢复 {}，节奏会被打破",
+        st.card_cost, st.per_turn
+    );
 }

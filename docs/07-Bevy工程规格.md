@@ -153,7 +153,7 @@ struct RunState {
     flame: u8,                // 神火，初始 3
     faith: u32,               // 香火，清零
     forge_stones: u32,        // 淬炼石，清零
-    prep_point: u8,           // 0 or 1
+    stamina: u32,             // 体力：局内唯一动作面额，起手 8 / 上限 12
     divine_uses: u8,          // 神力剩余次数（每遭遇 2）
     faith_split: [u8; 4],     // 50/25/20/5
     ascension: u8,            // 劫数
