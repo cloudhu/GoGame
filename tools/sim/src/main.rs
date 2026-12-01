@@ -2636,6 +2636,13 @@ fn main() {
         run_shop_scan(runs);
         return;
     }
+    // 装备层：只做对账，不跑战斗，也不跑 ⓪–⑧ 流水线。
+    if let Some(arg) = std::env::args().nth(1)
+        && (arg == "gear" || arg == "gear-scan")
+    {
+        run_gear_scan();
+        return;
+    }
     // 棋手层：只跑体力分配，不跑战斗，也不跑 ⓪–⑧ 流水线。
     if let Some(arg) = std::env::args().nth(1)
         && (arg == "pilot" || arg == "pilot-sim")
@@ -3110,4 +3117,128 @@ mod gap_tests {
         let g = gods([1, 1, 1, 1, 1, 1]);
         assert_eq!(effective_levels(&g, 1.0), [1, 1, 1, 1, 1, 1]);
     }
+}
+
+/// 装备对账：把 20 件 T1 逐件重算一遍，回答两个问题。
+///
+/// # 1. 声明与事实是否一致
+/// `equipment.ron` 的 `pv_t1` 是一句声明。这里把 `mods` 加到目标原型上，
+/// 用 `tog_core::power::combat_power` 反算 ΔPV，看它到底值多少。
+/// **它是 `Config::check_equipment` 的第二实现**——两份实现同时挂掉的概率
+/// 远低于一份实现悄悄漂移，这正是本仓库对 `tools/verify_config.py` 的一贯态度。
+///
+/// # 2. 同一件装备落到别的原型上还值多少
+/// 这是 `pv_t1` 那句声明**没有说**的部分。绝对值加成天然"缺什么补什么"：
+/// 谁那块底子越低，同样的 +N 越值钱。跨度量化了这件事有多严重——
+/// 跨度大的那几件，正是 C 阶段（把强度搬到条件上）首先要处理的。
+///
+/// 用法：`cargo run --release -p tog-sim -- gear`
+fn run_gear_scan() {
+    use tog_config::combat::ProtoKeyCfg;
+    use tog_config::equipment::GearStatCfg;
+    use tog_core::power::combat_power;
+
+    let cfg = CONFIG.get().expect("配置已初始化");
+    let rules = cfg.rules().expect("规则包可构造");
+    let battle = rules.battle;
+
+    // 列：装备 / 目标原型 / 声明 / 实算 / 偏差 / 六原型区间 / 跨度
+    let w_name = 10;
+    let w_proto = 6;
+    println!();
+    println!("{}", "═".repeat(96));
+    println!("装备对账 · 20 件 T1 · 口径 = tog_core::power::combat_power（sqrt(EHP×DPS)）");
+    println!("  ΔPV 以「裸装该原型 = 100 PV」为基准；cargo run --release -p tog-sim -- gear");
+    println!("{}", "═".repeat(96));
+    println!(
+        "{}{}{}{}{}  {}",
+        pad_r("装备", w_name),
+        pad_r("原型", w_proto),
+        pad_l("声明", 5),
+        pad_l("实算", 7),
+        pad_l("偏差", 7),
+        "六原型区间 / 跨度"
+    );
+    println!("{}", "─".repeat(96));
+
+    let mut worst: Vec<(String, f64)> = Vec::new();
+    let mut sum_gap = 0.0f64;
+    for g in &cfg.equipment.gear {
+        let Some(proto) = cfg.combat.prototype(g.target_proto) else {
+            continue;
+        };
+        let kind = proto.damage.to_kind();
+        let base = proto.to_stats();
+        let p0 = combat_power(&base, kind, &battle);
+
+        // 实算：目标原型上的 ΔPV
+        let got = (combat_power(&g.apply(base), kind, &battle) / p0 - 1.0) * 100.0;
+        let want = f32::from(u16::try_from(g.pv_t1).unwrap_or(0));
+        let gap = got - want;
+        sum_gap += f64::from(gap.abs());
+
+        // 跨度：同一件落到六个原型上各值多少
+        let mut lo = f32::MAX;
+        let mut hi = f32::MIN;
+        for key in ProtoKeyCfg::ALL {
+            let Some(p) = cfg.combat.prototype(key) else {
+                continue;
+            };
+            let b = p.to_stats();
+            let k = p.damage.to_kind();
+            let d = (combat_power(&g.apply(b), k, &battle) / combat_power(&b, k, &battle) - 1.0)
+                * 100.0;
+            lo = lo.min(d);
+            hi = hi.max(d);
+        }
+        let spread = f64::from((hi - lo) / hi.max(1e-6)) * 100.0;
+        worst.push((g.name.clone(), spread));
+
+        println!(
+            "{}{}{}{}{}  {:>4.0} ~ {:>4.0}  {:>3.0}%{}",
+            pad_r(&g.name, w_name),
+            pad_r(g.target_proto.name(), w_proto),
+            pad_l(&g.pv_t1.to_string(), 5),
+            pad_l(&format!("{got:.1}"), 7),
+            pad_l(&format!("{gap:+.1}"), 7),
+            lo,
+            hi,
+            spread,
+            if spread >= 70.0 {
+                "  ← 高跨度"
+            } else {
+                ""
+            }
+        );
+    }
+
+    worst.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let n = worst.len().max(1);
+    let high = worst.iter().filter(|w| w.1 >= 70.0).count();
+    println!("{}", "─".repeat(96));
+    println!(
+        "  声明与实算的平均偏差 {:.1} pp（容差 ±15%）· {} 件",
+        sum_gap / n as f64,
+        n
+    );
+    println!(
+        "  跨原型跨度中位 {:.0}% · ≥70% 的有 {} 件",
+        worst[n / 2].1,
+        high
+    );
+    println!("  跨度最大的五件：");
+    for (name, sp) in worst.iter().take(5) {
+        println!("    {}{:.0}%", pad_r(name, 10), sp);
+    }
+    println!();
+    println!("  跨度不是错误，是「绝对值加成」这个形式的固有代价：");
+    println!("  同一件 +74 攻击，给攻击 105 的战士值 50 PV，给攻击 68 的坦克值 65 PV，");
+    println!(
+        "  给攻击 0 的法师值 16 PV。要消掉它，只能把强度从白值搬到条件上（docs/18 §8 C 阶段）。"
+    );
+    println!("{}", "═".repeat(96));
+
+    // 字段级别的最小一用：`GearStatCfg` 的 name() 也在卡面用得到，
+    // 这里断言一次，避免它被当成"没人读的方法"删掉。
+    let _ = GearStatCfg::Atk.name();
 }

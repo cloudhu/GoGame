@@ -21,7 +21,7 @@
 //! 队伍由谁组成、怎么分摊，是模拟器与关卡设计的决定，不是引擎的决定。
 //! 引擎只回答"给我一个 PV，我还你一组属性"。
 
-use crate::combat::{DamageKind, Stats};
+use crate::combat::{BattleRules, DamageKind, Stats, mitigation};
 
 /// PV 与属性的线性换算器。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -98,11 +98,45 @@ impl PowerModel {
     ///
     /// 用**这条腿的输出属性**反查，而不是恒用 `atk`——法师原型的 `atk` 是 0，
     /// 恒用 `atk` 会让它反查出 0 PV。
+    ///
+    /// **这是线性口径，不是配平口径。** 它只吃一条腿的单一属性，回答
+    /// "这组属性对应多少 PV"；回答"这个单位整体多强"要用 [`combat_power`]。
+    /// 两者在等比缩放时一致，在"只改一项属性"时分叉——装备校验必须用后者，
+    /// 否则 `DEF +50` 会被线性单价算成 7 PV，而它实际的生存价值按
+    /// `DEF/(DEF+k)` 的凹函数算是另一个数。
     #[must_use]
     pub fn pv_of(&self, stats: &Stats) -> f32 {
         let denom = self.kind.offense(&self.base).max(f32::EPSILON);
         self.anchor * self.kind.offense(stats) / denom
     }
+}
+
+/// 配平口径的综合有效战力：`sqrt(EHP × DPS)`。
+///
+/// # 口径
+/// - `EHP = HP / sqrt((1−MIT(def)) × (1−MIT(res)))`：双防取**几何平均**，
+///   因为一个单位在一局里既会被物理打也会被法术打，只按自己那条腿算等于假装
+///   另一半敌人不存在。`docs/17 §3` 的六原型配平用的就是这个口径。
+/// - `DPS = 攻速 × kind.offense(stats) × 暴击期望`：输出只用**它自己那条腿**。
+///
+/// # 为什么 DPS 不用 `max(atk, mag)`
+/// 引擎里 `Unit::dmg_kind` 一旦定下就只读那一条腿（`combat.rs` 的调用点）。
+/// 若这里取 `max`，一件给法师加了 200 点 `atk` 的装备会在度量上"加分"，
+/// 而实战里法师仍然只读 `mag`、一点伤害都不多——**度量与引擎分叉，
+/// 校验就会替一件废装备背书**。用 `kind` 取腿，两处永远同向。
+///
+/// # 为什么放在 `tog-core` 而不是 `tog-config`
+/// 它是度量，不是平衡数值：公式里的 `k`/`cap` 来自 [`BattleRules`]，
+/// 一个常数都没多。`tog-config` 的六原型校验与装备对账都必须用它，
+/// 各写一份就等于允许两份实现悄悄漂移——而它们迟早会漂移。
+#[must_use]
+pub fn combat_power(stats: &Stats, kind: DamageKind, rules: &BattleRules) -> f32 {
+    let mit = |d: f32| mitigation(d, 0.0, rules);
+    let survivability = (1.0 - mit(stats.def)).max(1e-4) * (1.0 - mit(stats.res)).max(1e-4);
+    let ehp = stats.max_hp / survivability.sqrt();
+    let crit = 1.0 + stats.crit_rate / 100.0 * (stats.crit_dmg - 1.0);
+    let dps = stats.atk_speed * kind.offense(stats) * crit;
+    (ehp * dps).sqrt()
 }
 
 #[cfg(test)]
@@ -177,5 +211,61 @@ mod tests {
         // 反查走 mag，不走 atk（否则法师永远是 0 PV）
         assert!((m.pv_of(&twice) - 200.0).abs() < 1e-3);
         assert!((PowerModel::anchored(mage, 100.0).pv_of(&mage) - 0.0).abs() < 1e-6);
+    }
+
+    /// 配平口径用的规则包：与 `combat.ron` 当前的 `k=300 / cap=0.75` 一致。
+    fn test_rules() -> BattleRules {
+        BattleRules {
+            tick_hz: 60.0,
+            timeout_secs: 45.0,
+            mitigation: crate::combat::Mitigation {
+                k: 300.0,
+                cap: 0.75,
+            },
+            crushing: crate::combat::Crushing {
+                min_level: 999,
+                level_ratio: 0.5,
+                damage_mult: 3.0,
+            },
+            capture_log: false,
+        }
+    }
+
+    /// 配平口径在裸装基准上的绝对值。
+    ///
+    /// 手算：`MIT(50)=50/350=0.1429`，`EHP=1000/sqrt(0.8571²)=1166.7`，
+    /// `DPS=0.80×100=80`，`sqrt(1166.7×80)=305.5`。
+    ///
+    /// **注意它不是线性的**：`PowerModel::stats(200)` 的 PV ≈ 213 而不是 200，
+    /// 因为 `def`/`res` 随 PV 一起放大，而 `DEF/(DEF+k)` 是凹函数——
+    /// 这正是 `docs/17 §2.1` 说的"第二个天花板"。所以不要用这条断言
+    /// 去反推"PV 翻倍属性翻倍"，那条不成立。
+    #[test]
+    fn 配平口径在裸装基准上是305点5() {
+        let rules = test_rules();
+        let got = combat_power(&base(), DamageKind::Physical, &rules);
+        assert!((got - 305.5).abs() < 0.5, "裸装基准配平战力 {got}");
+    }
+
+    /// 反向腿装备加不出分：法师拿 `atk` 件，战力一分不涨。
+    ///
+    /// 这是"度量必须与引擎同向"的探针：引擎里法师的 `dmg_kind` 是 `Magical`，
+    /// 它的 `atk` 再大也打不出物理伤害。
+    #[test]
+    fn 反向腿装备对配平口径无效() {
+        let rules = test_rules();
+        let mage = Stats {
+            atk: 0.0,
+            mag: 129.0,
+            max_hp: 787.0,
+            def: 42.0,
+            res: 78.0,
+            atk_speed: 0.78,
+            ..base()
+        };
+        let with_atk = Stats { atk: 400.0, ..mage };
+        let p0 = combat_power(&mage, DamageKind::Magical, &rules);
+        let p1 = combat_power(&with_atk, DamageKind::Magical, &rules);
+        assert!((p1 - p0).abs() < 1e-4, "反向腿不该加分，{p0} → {p1}");
     }
 }

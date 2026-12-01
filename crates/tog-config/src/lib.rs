@@ -535,7 +535,8 @@ impl Config {
     fn check_prototypes(&self) -> Result<(), ConfigError> {
         use crate::combat::{DamageKindCfg, ProtoKeyCfg};
         use std::collections::HashSet;
-        use tog_core::combat::Stats;
+        use tog_core::combat::DamageKind;
+        use tog_core::power::combat_power;
 
         let protos = &self.combat.prototypes;
         if protos.len() != ProtoKeyCfg::ALL.len() {
@@ -571,18 +572,14 @@ impl Config {
         }
 
         // 有效战力：EHP 取两条腿的几何平均，DPS 取输出腿。
-        // 与 docs/17 §3 的配平公式逐项相同——两处若不一致，配平表就是谎言。
-        let k = self.combat.mitigation.k.max(f32::EPSILON);
-        let cap = self.combat.mitigation.cap;
-        let mit = |d: f32| (d / (d + k)).min(cap);
-        let pv = |s: &Stats| -> f32 {
-            let survivability = (1.0 - mit(s.def)).max(1e-4) * (1.0 - mit(s.res)).max(1e-4);
-            let ehp = s.max_hp / survivability.sqrt();
-            let crit = 1.0 + s.crit_rate / 100.0 * (s.crit_dmg - 1.0);
-            let dps = s.atk_speed * s.atk.max(s.mag) * crit;
-            (ehp * dps).sqrt()
-        };
-        let pv_base = pv(&self.combat.base_stats.to_stats());
+        // 公式本身在 `tog_core::power::combat_power` 里，这里只做比较——
+        // 与 `docs/17 §3` 的配平公式逐项相同，两处若不一致，配平表就是谎言。
+        let battle = self.rules()?.battle;
+        let knee = combat_power(
+            &self.combat.base_stats.to_stats(),
+            DamageKind::Physical,
+            &battle,
+        );
 
         for p in protos {
             let name = p.key.name();
@@ -609,7 +606,7 @@ impl Config {
                     p.pen
                 )));
             }
-            let ratio = pv(&p.to_stats()) / pv_base * 100.0;
+            let ratio = combat_power(&p.to_stats(), p.damage.to_kind(), &battle) / knee * 100.0;
             if !(92.0..=108.0).contains(&ratio) {
                 return Err(ConfigError::Validation(format!(
                     "原型 {name} 的有效战力 {ratio:.1} 超出 92–108：原型只该定形状，不该定强弱"
@@ -677,7 +674,33 @@ impl Config {
         u8::try_from(self.rooms.acts.len()).unwrap_or(0)
     }
 
+    /// 装备自检：阶梯闭合 + **逐件对账**。
+    ///
+    /// 前半段（阶梯累计、T 阶战力当量）是原样保留的。
+    /// 后半段是 2026-12-01 新增的，它修的是 `docs/18` 第 6 条：
+    /// `equipment.ron` 的 `pv_t1` 曾是一张**没有任何程序能验的声明**——
+    /// 破军 75 ATK 实际只值 37 PV、冰心 50 DEF 只值 7 PV，
+    /// 于是"20 件装备看着平级、实强弱差 5 倍"，玩家会自发收敛到 2–3 件。
+    ///
+    /// 现在每件都必须过四关：
+    ///
+    /// 1. **不许写不可定价属性**（`pen` / `cdr`）：穿透的价值取决于目标 DEF，
+    ///    给不出单一 PV；`cdr` 至今没有消费者。写了就是装饰。
+    /// 2. **反向腿必须为 0**：物理原型穿 `mag` 件、法术原型穿 `atk` 件，
+    ///    引擎一分伤害都不会多打（`combat_power` 按 `kind` 取腿，不用 `max`）。
+    /// 3. **速率类不超单件上限**（`docs/17 §2.2`）：攻速 +30%、暴击 +25pp、
+    ///    暴伤 +0.6。超了出手间隔跌破 1 秒，ATB 观感崩坏。
+    /// 4. **实算 = 声明**：把 `mods` 加到目标原型上，用
+    ///    `tog_core::power::combat_power` 反算 ΔPV，必须落在 `pv_t1 ± 15%`。
+    ///    这一关是重点：它让"改一个属性值而不改 pv_t1"在加载期就炸。
+    ///
+    /// 顺手补两条引用完整性：`material` 必须在 `materials` 里、
+    /// `pantheon` 必须是八阵营之一——原来这两项没人查。
     fn check_equipment(&self) -> Result<(), ConfigError> {
+        use crate::combat::DamageKindCfg;
+        use crate::equipment::GearStatCfg;
+        use std::collections::HashSet;
+        use tog_core::power::combat_power;
         let mut cumulative = 0u32;
         for tier in &self.equipment.tiers {
             if tier.tier == 1 {
@@ -706,6 +729,161 @@ impl Config {
             return Err(ConfigError::Validation(
                 "每个神祇至少要有 1 个装备槽".to_string(),
             ));
+        }
+
+        // ── 逐件对账 ──────────────────────────────────────
+        let battle = self.rules()?.battle;
+        let t1_base = self.equipment.pv_by_tier.t1 as f32;
+        let material_ids: HashSet<&str> = self
+            .equipment
+            .materials
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect();
+        let pantheon_ids: HashSet<&str> = self
+            .factions
+            .pantheons
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect();
+        let mut gear_ids: HashSet<&str> = HashSet::new();
+
+        for g in &self.equipment.gear {
+            if !gear_ids.insert(g.id.as_str()) {
+                return Err(ConfigError::Validation(format!("装备 id 重复：{}", g.id)));
+            }
+            if !material_ids.contains(g.material.as_str()) {
+                return Err(ConfigError::Validation(format!(
+                    "{} 的材质 {} 不在 materials 里：它永远铸造不出来",
+                    g.name, g.material
+                )));
+            }
+            if !pantheon_ids.contains(g.pantheon.as_str()) {
+                return Err(ConfigError::Validation(format!(
+                    "{} 的神系 {} 不是八阵营之一：适配加成永远吃不到",
+                    g.name, g.pantheon
+                )));
+            }
+            if g.mods.is_empty() {
+                return Err(ConfigError::Validation(format!(
+                    "{} 没有任何属性加成：它是一件空装备",
+                    g.name
+                )));
+            }
+
+            // ① 不可定价属性
+            for m in &g.mods {
+                if m.stat.is_unpriceable() {
+                    return Err(ConfigError::Validation(format!(
+                        "{} 写了{}：这一项现在给不出单一 PV（穿透看目标 DEF，\
+                         冷却没有消费者），它属于条件效果，不属于白值",
+                        g.name,
+                        m.stat.name()
+                    )));
+                }
+            }
+
+            let proto = self.combat.prototype(g.target_proto).ok_or_else(|| {
+                ConfigError::Validation(format!(
+                    "{} 的目标原型 {:?} 不存在",
+                    g.name, g.target_proto
+                ))
+            })?;
+            let kind = proto.damage.to_kind();
+
+            // ② 反向腿必须为 0
+            let (idle_stat, idle_val) = match proto.damage {
+                DamageKindCfg::Physical => (GearStatCfg::Mag, g.mod_of(GearStatCfg::Mag)),
+                DamageKindCfg::Magical => (GearStatCfg::Atk, g.mod_of(GearStatCfg::Atk)),
+            };
+            if idle_val != 0.0 {
+                return Err(ConfigError::Validation(format!(
+                    "{} 装在{}身上却给了{} {idle_val}：{} 只读{}，这一项一分伤害都不会多打",
+                    g.name,
+                    g.target_proto.name(),
+                    idle_stat.name(),
+                    g.target_proto.name(),
+                    match proto.damage {
+                        DamageKindCfg::Physical => "atk",
+                        DamageKindCfg::Magical => "mag",
+                    }
+                )));
+            }
+
+            // ③ 速率类单件上限
+            let as_cap = proto.atk_speed * 0.30;
+            let as_got = g.mod_of(GearStatCfg::AtkSpeed);
+            if as_got > as_cap + 1e-4 {
+                return Err(ConfigError::Validation(format!(
+                    "{} 的攻速 +{as_got:.2} 超过{}的 +30% 上限 {as_cap:.2}：\
+                     出手间隔会跌破 1 秒",
+                    g.name,
+                    g.target_proto.name()
+                )));
+            }
+            let cr_got = g.mod_of(GearStatCfg::CritRate);
+            if cr_got > 25.0 + 1e-4 {
+                return Err(ConfigError::Validation(format!(
+                    "{} 的暴击 +{cr_got}pp 超过单件 +25pp 上限：暴击会变成常态",
+                    g.name
+                )));
+            }
+            let cd_got = g.mod_of(GearStatCfg::CritDmg);
+            if cd_got > 0.60 + 1e-4 {
+                return Err(ConfigError::Validation(format!(
+                    "{} 的暴伤 +{cd_got} 超过单件 +0.6 上限",
+                    g.name
+                )));
+            }
+
+            // ④ 实算 = 声明
+            let base = proto.to_stats();
+            let p0 = combat_power(&base, kind, &battle).max(f32::EPSILON);
+            let p1 = combat_power(&g.apply(base), kind, &battle);
+            let got = (p1 / p0 - 1.0) * 100.0;
+            let want = g.pv_t1 as f32;
+            if want <= 0.0 || want > t1_base {
+                return Err(ConfigError::Validation(format!(
+                    "{} 的 pv_t1={} 越界：它必须在 1..={t1_base}（T1 基准当量）之间",
+                    g.name, g.pv_t1
+                )));
+            }
+            if (got - want).abs() > want * 0.15 {
+                return Err(ConfigError::Validation(format!(
+                    "{} 声明 {} PV，实算 {got:.1} PV（偏差 {:+.1}）：\
+                     改属性值必须同步改 pv_t1，否则这张表又变回不可验的声明",
+                    g.name,
+                    g.pv_t1,
+                    got - want
+                )));
+            }
+        }
+
+        if self.equipment.gear.len() != 20 {
+            return Err(ConfigError::Validation(format!(
+                "应有 20 件成装，实际 {}（docs/04 §3）",
+                self.equipment.gear.len()
+            )));
+        }
+
+        // ── 同系共鸣：key 必须正好是八阵营 ────────────────
+        //
+        // 少一个 → 该阵营凑满三件同系装备也没有回报，玩家会觉得"这条没做"；
+        // 多一个 → 那条永远不会被触发。两种都是静默失效。
+        let res = &self.equipment.resonance;
+        if res.len() != pantheon_ids.len() {
+            return Err(ConfigError::Validation(format!(
+                "同系共鸣有 {} 条，八阵营有 {} 个：每个阵营都该有一条",
+                res.len(),
+                pantheon_ids.len()
+            )));
+        }
+        for key in res.keys() {
+            if !pantheon_ids.contains(key.as_str()) {
+                return Err(ConfigError::Validation(format!(
+                    "同系共鸣的 {key} 不是八阵营之一：这条共鸣永远不会被触发"
+                )));
+            }
         }
         Ok(())
     }

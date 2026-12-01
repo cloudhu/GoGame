@@ -25,7 +25,9 @@ fn 全部十个文件都能加载() {
     // v2：删 prep_point、CurrencyCfg 加 is_wallet、StaminaCfg 加
     // xp_cost/xp_per_buy/inject_cap —— 旧配置读不进新代码，属破坏性变更。
     assert_eq!(c.economy.schema_version, 2);
-    assert_eq!(c.equipment.schema_version, 1);
+    // v2：GearCfg 从 `stat + t1` 换成 `target_proto + mods[]`，pv_t1 变成
+    // 需要逐件对账的声明。旧配置读不进新代码（缺 target_proto / mods）。
+    assert_eq!(c.equipment.schema_version, 2);
     assert_eq!(c.factions.schema_version, 2);
     assert_eq!(c.meta.schema_version, 1);
     assert_eq!(c.pilot.schema_version, 1);
@@ -834,5 +836,100 @@ fn 效果牌十八张三档各六() {
     }
     for b in 1..=3u8 {
         assert_eq!(c.shop.effects_of(b).count(), 6, "第 {b} 档效果牌应为 6 种");
+    }
+}
+
+/// 二十件装备的「声明 PV」必须与「实算 PV」一致（容差 ±15%）。
+///
+/// 这一条修的是 `docs/18` 第 6 条。旧表里 `pv_t1` 恒为 50 但没有任何程序验它：
+/// 破军 75 ATK 只值 37 PV、冰心 50 DEF 只值 7 PV、雷罚 12% 暴击只值 3 PV——
+/// 同一张表里的装备实际强度差 5 倍，玩家会自发收敛到 2–3 件。
+///
+/// 这里**故意重写一遍公式**（不调 `check_equipment` 用的那个函数），
+/// 与 `六原型有效战力差不超过八个百分点` 同样的理由：两份实现同时挂掉的
+/// 概率远低于一份实现悄悄漂移。
+#[test]
+fn 二十件装备的声明与实算一致() {
+    let c = config();
+    let k = c.combat.mitigation.k;
+    let cap = c.combat.mitigation.cap;
+    let mit = |d: f32| (d / (d + k)).min(cap);
+    let pv = |s: &tog_core::combat::Stats, kind: tog_core::combat::DamageKind| {
+        let surv = (1.0 - mit(s.def)) * (1.0 - mit(s.res));
+        let ehp = s.max_hp / surv.sqrt();
+        let crit = 1.0 + s.crit_rate / 100.0 * (s.crit_dmg - 1.0);
+        (ehp * s.atk_speed * kind.offense(s) * crit).sqrt()
+    };
+
+    assert_eq!(c.equipment.gear.len(), 20, "docs/04 §3 是 20 件");
+    for g in &c.equipment.gear {
+        let p = c
+            .combat
+            .prototype(g.target_proto)
+            .unwrap_or_else(|| panic!("{} 的目标原型不存在", g.name));
+        let kind = p.damage.to_kind();
+        let base = p.to_stats();
+        let got = (pv(&g.apply(base), kind) / pv(&base, kind) - 1.0) * 100.0;
+        let want = f32::from(u16::try_from(g.pv_t1).unwrap_or(0));
+        assert!(
+            (got - want).abs() <= want * 0.15,
+            "{} 声明 {want} PV，实算 {got:.1} PV，超出 ±15%",
+            g.name
+        );
+        // 20 件都该是同一档强度（T1 基准 50），不是"写得像"。
+        assert_eq!(want, 50.0, "{} 的 pv_t1 不是 T1 基准 50", g.name);
+    }
+}
+
+/// 装备的目标原型分布必须与 `docs/17 §5.2` 的适配列一致。
+///
+/// 写死分布是刻意的：它决定"哪一类原型有装备可穿"。若把 5 件坦克装挪给法师，
+/// 法师会变强而坦克变弱，而这件事在卡面上看不出来。
+#[test]
+fn 装备的目标原型分布与设计表一致() {
+    use std::collections::BTreeMap;
+    let c = config();
+    let mut count: BTreeMap<&str, u32> = BTreeMap::new();
+    for g in &c.equipment.gear {
+        *count.entry(g.target_proto.name()).or_default() += 1;
+        assert!(
+            c.combat.prototype(g.target_proto).is_some(),
+            "{} 的目标原型在 combat.ron 里找不到",
+            g.name
+        );
+    }
+    assert_eq!(count.get("战士"), Some(&3));
+    assert_eq!(count.get("法师"), Some(&4));
+    assert_eq!(count.get("坦克"), Some(&5));
+    assert_eq!(count.get("刺客"), Some(&2));
+    assert_eq!(count.get("游侠"), Some(&2));
+    assert_eq!(count.get("辅助"), Some(&4));
+}
+
+/// 同系共鸣必须正好覆盖八阵营，且 key 都是真阵营 id。
+///
+/// 这条抓过一个真实的静默失效：`resonance` 原来**没有进 Rust 结构体**，
+/// 于是 `"Norse"`（八阵营里没有这个，北欧叫 `Aesir`）在里面躺了很久，
+/// 20 件装备的 `pantheon` 也一起写错——"神系适配 +25%" 从来没生效过。
+#[test]
+fn 同系共鸣覆盖八阵营且都是真阵营() {
+    let c = config();
+    let ids: Vec<&str> = c.factions.pantheons.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(ids.len(), 8);
+    assert_eq!(c.equipment.resonance.len(), 8, "每个阵营都该有一条共鸣");
+    for key in c.equipment.resonance.keys() {
+        assert!(
+            ids.contains(&key.as_str()),
+            "共鸣 key {key} 不是八阵营之一（合法的有 {ids:?}）"
+        );
+    }
+    // 装备的 pantheon 与共鸣共用同一套 id，也要一起验。
+    for g in &c.equipment.gear {
+        assert!(
+            ids.contains(&g.pantheon.as_str()),
+            "{} 的神系 {} 不是八阵营之一",
+            g.name,
+            g.pantheon
+        );
     }
 }
