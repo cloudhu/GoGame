@@ -696,6 +696,12 @@ impl Config {
     ///
     /// 顺手补两条引用完整性：`material` 必须在 `materials` 里、
     /// `pantheon` 必须是八阵营之一——原来这两项没人查。
+    /// 装备：阶梯、引用、白值口径、条件可定价、逐件 ΔPV、同腿跨度。
+    ///
+    /// # 为什么分两段
+    /// 白值段回答"这件的静态强度对不对"，条件段回答"这件的动态强度能不能定价"。
+    /// 两段都能独立失败，报错时才看得清是哪一半坏了——合成一段的话，
+    /// "条件不可定价"会被误读成"数值写错"。
     fn check_equipment(&self) -> Result<(), ConfigError> {
         use crate::combat::DamageKindCfg;
         use crate::equipment::GearStatCfg;
@@ -731,7 +737,6 @@ impl Config {
             ));
         }
 
-        // ── 逐件对账 ──────────────────────────────────────
         let battle = self.rules()?.battle;
         let t1_base = self.equipment.pv_by_tier.t1 as f32;
         let material_ids: HashSet<&str> = self
@@ -747,6 +752,9 @@ impl Config {
             .map(|p| p.id.as_str())
             .collect();
         let mut gear_ids: HashSet<&str> = HashSet::new();
+        // 同腿跨度超过这条线就报错。20 件实测 0–2%，留 20 倍余量正是因为
+        // 这条线拦的不是"数字难看"，而是**百分比被改回绝对值**这类退化。
+        const MAX_SAME_LEG_SPREAD: f32 = 20.0;
 
         for g in &self.equipment.gear {
             if !gear_ids.insert(g.id.as_str()) {
@@ -764,23 +772,65 @@ impl Config {
                     g.name, g.pantheon
                 )));
             }
-            if g.mods.is_empty() {
+            if g.standing.is_empty() {
                 return Err(ConfigError::Validation(format!(
-                    "{} 没有任何属性加成：它是一件空装备",
+                    "{} 没有任何白值：它是一件空装备",
                     g.name
                 )));
             }
 
-            // ① 不可定价属性
-            for m in &g.mods {
-                if m.stat.is_unpriceable() {
+            // ① 白值只收五个线性属性
+            for m in &g.standing {
+                if !m.stat.is_white_stat() {
                     return Err(ConfigError::Validation(format!(
-                        "{} 写了{}：这一项现在给不出单一 PV（穿透看目标 DEF，\
-                         冷却没有消费者），它属于条件效果，不属于白值",
+                        "{} 的白值写了{}：速率类的上限是绝对量（攻速 +30% / 暴击 +25pp /\
+                         暴伤 +0.6），按百分比给会让「暴击 ×1.25」在刺客身上是 +3.75pp、\
+                         在战士身上是 0——同一句话两个意思，给不出一个 PV。\
+                         穿透看目标 DEF、冷却没有消费者，同样进不了白值。\
+                         这四项只能写进 `cond` 的 Gain",
                         g.name,
                         m.stat.name()
                     )));
                 }
+                if m.pct.abs() < 1e-6 {
+                    return Err(ConfigError::Validation(format!(
+                        "{} 的白值里 {} 写了 0%：它是一件空装备的一半",
+                        g.name,
+                        m.stat.name()
+                    )));
+                }
+            }
+
+            // ② 代价必须全为负，且不能把白值吃光
+            let mut draw_sum = 0.0f32;
+            for m in &g.drawback {
+                if m.pct >= 0.0 {
+                    return Err(ConfigError::Validation(format!(
+                        "{} 的 drawback 写了 {} {:+.2}：代价必须是负数，\
+                         正数该写进 standing",
+                        g.name,
+                        m.stat.name(),
+                        m.pct
+                    )));
+                }
+                if !m.stat.is_white_stat() {
+                    return Err(ConfigError::Validation(format!(
+                        "{} 的 drawback 写了{}：它不在白值口径里，扣它也表达不了代价",
+                        g.name,
+                        m.stat.name()
+                    )));
+                }
+                draw_sum += -m.pct;
+            }
+            let white_sum: f32 = g.standing.iter().map(|m| m.pct).sum();
+            if draw_sum >= white_sum {
+                return Err(ConfigError::Validation(format!(
+                    "{} 的代价合计 {:.0}% 不小于白值合计 {:.0}%：\
+                     这不再是取舍，是一件净负装备",
+                    g.name,
+                    draw_sum * 100.0,
+                    white_sum * 100.0
+                )));
             }
 
             let proto = self.combat.prototype(g.target_proto).ok_or_else(|| {
@@ -791,17 +841,23 @@ impl Config {
             })?;
             let kind = proto.damage.to_kind();
 
-            // ② 反向腿必须为 0
-            let (idle_stat, idle_val) = match proto.damage {
-                DamageKindCfg::Physical => (GearStatCfg::Mag, g.mod_of(GearStatCfg::Mag)),
-                DamageKindCfg::Magical => (GearStatCfg::Atk, g.mod_of(GearStatCfg::Atk)),
+            // ③ 反向腿：白值和代价都不许碰它
+            let (idle_stat, idle_name) = match proto.damage {
+                DamageKindCfg::Physical => (GearStatCfg::Mag, "mag"),
+                DamageKindCfg::Magical => (GearStatCfg::Atk, "atk"),
             };
-            if idle_val != 0.0 {
+            if let Some(m) = g
+                .standing
+                .iter()
+                .chain(g.drawback.iter())
+                .find(|m| m.stat == idle_stat)
+            {
                 return Err(ConfigError::Validation(format!(
-                    "{} 装在{}身上却给了{} {idle_val}：{} 只读{}，这一项一分伤害都不会多打",
+                    "{} 装在{}身上却给了{} {:+.0}%：{} 只读{}，这一项一分伤害都不会多打",
                     g.name,
                     g.target_proto.name(),
                     idle_stat.name(),
+                    m.pct * 100.0,
                     g.target_proto.name(),
                     match proto.damage {
                         DamageKindCfg::Physical => "atk",
@@ -809,37 +865,37 @@ impl Config {
                     }
                 )));
             }
+            let _ = idle_name;
 
-            // ③ 速率类单件上限
-            let as_cap = proto.atk_speed * 0.30;
-            let as_got = g.mod_of(GearStatCfg::AtkSpeed);
-            if as_got > as_cap + 1e-4 {
+            // ④ 条件必须可定价，否则整件装备不可验
+            let Some(pool) = g.standing_pool(kind) else {
+                let bad = g
+                    .cond
+                    .first()
+                    .map(|c| format!("{} → {}", c.when.describe(), c.burst.describe()))
+                    .unwrap_or_default();
                 return Err(ConfigError::Validation(format!(
-                    "{} 的攻速 +{as_got:.2} 超过{}的 +30% 上限 {as_cap:.2}：\
-                     出手间隔会跌破 1 秒",
-                    g.name,
-                    g.target_proto.name()
-                )));
-            }
-            let cr_got = g.mod_of(GearStatCfg::CritRate);
-            if cr_got > 25.0 + 1e-4 {
-                return Err(ConfigError::Validation(format!(
-                    "{} 的暴击 +{cr_got}pp 超过单件 +25pp 上限：暴击会变成常态",
+                    "{} 的条件「{bad}」给不出单一 PV：收益取决于一局打了几次/杀了几个，\
+                     而局长是变量。可定价的只有「每 N 击 ×m」「每 N 受击免一次」\
+                     「跌破 X% 回 p」（见 tog_core::gear::price）",
                     g.name
                 )));
-            }
-            let cd_got = g.mod_of(GearStatCfg::CritDmg);
-            if cd_got > 0.60 + 1e-4 {
-                return Err(ConfigError::Validation(format!(
-                    "{} 的暴伤 +{cd_got} 超过单件 +0.6 上限",
-                    g.name
-                )));
+            };
+            for c in &g.cond {
+                if let crate::equipment::TriggerCfg::EveryNthHit(0)
+                | crate::equipment::TriggerCfg::EveryNthHurt(0) = c.when
+                {
+                    return Err(ConfigError::Validation(format!(
+                        "{} 的条件周期是 0：它永远不会触发",
+                        g.name
+                    )));
+                }
             }
 
-            // ④ 实算 = 声明
+            // ⑤ 实算 = 声明
             let base = proto.to_stats();
             let p0 = combat_power(&base, kind, &battle).max(f32::EPSILON);
-            let p1 = combat_power(&g.apply(base), kind, &battle);
+            let p1 = combat_power(&tog_core::gear::apply_standing(base, &pool), kind, &battle);
             let got = (p1 / p0 - 1.0) * 100.0;
             let want = g.pv_t1 as f32;
             if want <= 0.0 || want > t1_base {
@@ -851,10 +907,41 @@ impl Config {
             if (got - want).abs() > want * 0.15 {
                 return Err(ConfigError::Validation(format!(
                     "{} 声明 {} PV，实算 {got:.1} PV（偏差 {:+.1}）：\
-                     改属性值必须同步改 pv_t1，否则这张表又变回不可验的声明",
+                     改白值或改条件都必须同步改 pv_t1，否则这张表又变回不可验的声明",
                     g.name,
                     g.pv_t1,
                     got - want
+                )));
+            }
+
+            // ⑥ 同腿跨度：同一套百分比落到同伤害类型的其他原型上，收益该几乎一致。
+            //
+            // **只算同腿。** 物理件落到法师身上收益为 0，那不是缺陷，是分工——
+            // 把跨腿也计入，跨度会永远在 60% 以上，这个指标就失去意义
+            // （B 阶段报的"中位 74%"正是含跨腿口径，详见 docs/04 §3.7）。
+            let mut lo = f32::MAX;
+            let mut hi = f32::MIN;
+            for key in crate::combat::ProtoKeyCfg::ALL {
+                let Some(p) = self.combat.prototype(key) else {
+                    continue;
+                };
+                if p.damage != proto.damage {
+                    continue;
+                }
+                let b = p.to_stats();
+                let q0 = combat_power(&b, kind, &battle).max(f32::EPSILON);
+                let q1 = combat_power(&tog_core::gear::apply_standing(b, &pool), kind, &battle);
+                let d = (q1 / q0 - 1.0) * 100.0;
+                lo = lo.min(d);
+                hi = hi.max(d);
+            }
+            let spread = (hi - lo) / hi.max(1e-6) * 100.0;
+            if spread > MAX_SAME_LEG_SPREAD {
+                return Err(ConfigError::Validation(format!(
+                    "{} 的同腿跨度 {spread:.0}% 超过 {MAX_SAME_LEG_SPREAD:.0}%：\
+                     同一件装备对同伤害类型的原型收益差这么多，\
+                     说明白值被写回了绝对值（绝对值「缺什么补什么」）",
+                    g.name
                 )));
             }
         }

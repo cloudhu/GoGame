@@ -28,3 +28,4 @@ Thumbs.db
 
 # 原型截图（验证用，二进制不入库）
 screenshots/
+.tmp/

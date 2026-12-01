@@ -27,7 +27,7 @@ fn 全部十个文件都能加载() {
     assert_eq!(c.economy.schema_version, 2);
     // v2：GearCfg 从 `stat + t1` 换成 `target_proto + mods[]`，pv_t1 变成
     // 需要逐件对账的声明。旧配置读不进新代码（缺 target_proto / mods）。
-    assert_eq!(c.equipment.schema_version, 2);
+    assert_eq!(c.equipment.schema_version, 3);
     assert_eq!(c.factions.schema_version, 2);
     assert_eq!(c.meta.schema_version, 1);
     assert_eq!(c.pilot.schema_version, 1);
@@ -869,7 +869,11 @@ fn 二十件装备的声明与实算一致() {
             .unwrap_or_else(|| panic!("{} 的目标原型不存在", g.name));
         let kind = p.damage.to_kind();
         let base = p.to_stats();
-        let got = (pv(&g.apply(base), kind) / pv(&base, kind) - 1.0) * 100.0;
+        let pool = g
+            .standing_pool(kind)
+            .unwrap_or_else(|| panic!("{} 有条件不可定价", g.name));
+        let after = tog_core::gear::apply_standing(base, &pool);
+        let got = (pv(&after, kind) / pv(&base, kind) - 1.0) * 100.0;
         let want = f32::from(u16::try_from(g.pv_t1).unwrap_or(0));
         assert!(
             (got - want).abs() <= want * 0.15,
@@ -931,5 +935,159 @@ fn 同系共鸣覆盖八阵营且都是真阵营() {
             g.name,
             g.pantheon
         );
+    }
+}
+
+/// 白值限五个线性属性——速率类只能在条件里用绝对值。
+///
+/// 这条挡的不是笔误，是**单位口径不一致**：白值按百分比给，
+/// `暴击 ×1.25` 在暴击 15 的刺客身上是 +3.75pp、在暴击 0 的战士身上是 0。
+/// 同一句"暴击 +25%"两个意思，就不可能有一个 PV。
+#[test]
+fn 装备白值不含速率类与不可定价属性() {
+    let c = config();
+    for g in &c.equipment.gear {
+        for m in g.standing.iter().chain(g.drawback.iter()) {
+            assert!(
+                m.stat.is_white_stat(),
+                "{} 的白值/代价写了 {}：速率类与穿透/冷却只能进 cond",
+                g.name,
+                m.stat.name()
+            );
+        }
+    }
+}
+
+/// 每件装备的同腿跨度必须很小——这是"百分比白值"存在的全部理由。
+///
+/// **只算同腿。** 物理件落到法师身上收益为 0，那是设计分工不是缺陷；
+/// 把跨腿计入，跨度永远在 60% 以上，这个指标就失去意义。
+/// B 阶段（绝对值白值）同腿跨度中位 34%，C 阶段（百分比）实测 0–2%。
+#[test]
+fn 二十件装备的同腿跨度不超过二十个百分点() {
+    let c = config();
+    let k = c.combat.mitigation.k;
+    let cap = c.combat.mitigation.cap;
+    let mit = |d: f32| (d / (d + k)).min(cap);
+    let pv = |s: &tog_core::combat::Stats, kind: tog_core::combat::DamageKind| {
+        let surv = (1.0 - mit(s.def)) * (1.0 - mit(s.res));
+        (s.max_hp / surv.sqrt()
+            * s.atk_speed
+            * kind.offense(s)
+            * (1.0 + s.crit_rate / 100.0 * (s.crit_dmg - 1.0)))
+            .sqrt()
+    };
+
+    for g in &c.equipment.gear {
+        let p = c.combat.prototype(g.target_proto).expect("目标原型存在");
+        let kind = p.damage.to_kind();
+        let pool = g.standing_pool(kind).expect("可定价");
+        let mut lo = f32::MAX;
+        let mut hi = f32::MIN;
+        for key in tog_config::combat::ProtoKeyCfg::ALL {
+            let Some(other) = c.combat.prototype(key) else {
+                continue;
+            };
+            if other.damage != p.damage {
+                continue;
+            }
+            let b = other.to_stats();
+            let q0 = pv(&b, kind);
+            let q1 = pv(&tog_core::gear::apply_standing(b, &pool), kind);
+            let d = (q1 / q0 - 1.0) * 100.0;
+            lo = lo.min(d);
+            hi = hi.max(d);
+        }
+        let spread = (hi - lo) / hi.max(1e-6) * 100.0;
+        assert!(
+            spread <= 20.0,
+            "{} 同腿跨度 {spread:.0}%：百分比白值不该有这么大的原型依赖",
+            g.name
+        );
+    }
+}
+
+/// 三件同款叠起来必须是 ×(1+3×pct)，不是 ×(1+pct)³。
+///
+/// 这条是 `pv_t1` 能否相加的开关：加法池下"三件 = 150 PV"成立，
+/// 乘性下三件会是 ×2.46 而 150 PV 只对应 ×2.5——数字近了，
+/// 但再叠第四第五件就会分叉，而装备槽是可以打到 3 个以上的。
+#[test]
+fn 同属性百分比走加法池() {
+    let c = config();
+    let Some(g) = c
+        .equipment
+        .gear
+        .iter()
+        .find(|g| g.standing.iter().any(|m| m.stat.name() == "生命"))
+    else {
+        panic!("至少有一件加生命的装备");
+    };
+    let pct = g
+        .standing
+        .iter()
+        .find(|m| m.stat.name() == "生命")
+        .unwrap()
+        .pct;
+    let base = c.combat.prototype(g.target_proto).unwrap().to_stats();
+    let one = tog_core::gear::apply_standing(
+        base,
+        &[tog_core::gear::Standing::new(
+            tog_core::gear::GearStat::Hp,
+            pct,
+        )],
+    );
+    let three = tog_core::gear::apply_standing(
+        base,
+        &[
+            tog_core::gear::Standing::new(tog_core::gear::GearStat::Hp, pct),
+            tog_core::gear::Standing::new(tog_core::gear::GearStat::Hp, pct),
+            tog_core::gear::Standing::new(tog_core::gear::GearStat::Hp, pct),
+        ],
+    );
+    let additive = base.max_hp * (1.0 + 3.0 * pct);
+    let multiplicative = base.max_hp * (1.0 + pct).powi(3);
+    assert!(
+        (three.max_hp - additive).abs() < 1e-2,
+        "三件应为加法 {}，实际 {}",
+        additive,
+        three.max_hp
+    );
+    assert!(
+        (multiplicative - additive).abs() > 1.0,
+        "这条断言要能区分两种叠加方式，否则它没有意义"
+    );
+    assert!(one.max_hp > base.max_hp);
+}
+
+/// 配置里的条件必须能原样翻译成引擎触发器，且条数一致。
+///
+/// 这条测的是**翻译链**，不是数值：`TriggerCfg` / `BurstCfg` → `tog_core::gear`。
+/// 少了它，`triggers()` 就是一段没人调的方法，而"没人调"正是
+/// `effect` 那两个字符串字段在里面躺了两个 schema 的原因。
+#[test]
+fn 每件装备的条件都能翻译成引擎触发器() {
+    let c = config();
+    for g in &c.equipment.gear {
+        let ts = g.triggers();
+        assert_eq!(
+            ts.len(),
+            g.cond.len(),
+            "{} 有 {} 条条件，只翻译出 {} 条",
+            g.name,
+            g.cond.len(),
+            ts.len()
+        );
+        for t in &ts {
+            // 周期为 0 的触发器永远不会生效，翻译能过但配置不该允许。
+            match t.when {
+                tog_core::gear::Trigger::EveryNthHit(n)
+                | tog_core::gear::Trigger::EveryNthHurt(n) => assert!(n > 0),
+                _ => {}
+            }
+        }
+        // 一个真实的 GearState 能吃得下这些触发器（长度一致，不会索引越界）。
+        let state = tog_core::gear::GearState::new(ts);
+        assert!(state.is_empty() == g.cond.is_empty());
     }
 }

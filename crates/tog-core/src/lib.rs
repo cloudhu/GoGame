@@ -25,12 +25,14 @@
 //! - [`power`]：战力（PV）与战斗属性的线性换算
 //! - [`pilot`]：棋手 1–6 级的经验与天赋抽取（不含数值，曲线由配置注入）
 //! - [`shop`]：商店抽取（阶位 → 类别 → 内容），随机源由调用方注入
+//! - [`gear`]：装备运行时（整场加成 + 条件触发），把"每 N 次攻击"变成引擎执行的东西
 
 #![forbid(unsafe_code)]
 // 模块与公开类型均有文档；字段级 missing_docs 在原型阶段只会淹没真实警告，
 // 故不开启。等 API 面稳定、准备对外复用时可重新打开。
 
 pub mod combat;
+pub mod gear;
 pub mod level;
 pub mod pilot;
 pub mod power;
@@ -41,6 +43,7 @@ pub use combat::{
     Battle, BattleEvent, BattleResult, BattleRules, BoardPos, Crushing, DamageKind, Mitigation,
     Side, Stats, Unit,
 };
+pub use gear::{Burst, GearStat, GearState, GearTrigger, Proc, Standing, Trigger};
 pub use level::{
     CurveError, GradeGrant, GradeTier, Grades, LevelCurve, LevelRange, LevelSegment, XpCurve,
 };

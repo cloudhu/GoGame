@@ -2636,6 +2636,13 @@ fn main() {
         run_shop_scan(runs);
         return;
     }
+    // 条件定价：跑真实战斗，度量条件装备落在六原型上的价值差。
+    if let Some(arg) = std::env::args().nth(1)
+        && (arg == "gear-proc" || arg == "proc")
+    {
+        run_gear_proc();
+        return;
+    }
     // 装备层：只做对账，不跑战斗，也不跑 ⓪–⑧ 流水线。
     if let Some(arg) = std::env::args().nth(1)
         && (arg == "gear" || arg == "gear-scan")
@@ -3135,110 +3142,401 @@ mod gap_tests {
 /// 用法：`cargo run --release -p tog-sim -- gear`
 fn run_gear_scan() {
     use tog_config::combat::ProtoKeyCfg;
-    use tog_config::equipment::GearStatCfg;
+    use tog_core::gear::apply_standing;
     use tog_core::power::combat_power;
 
     let cfg = CONFIG.get().expect("配置已初始化");
-    let rules = cfg.rules().expect("规则包可构造");
-    let battle = rules.battle;
+    let battle = cfg.rules().expect("规则包可构造").battle;
 
-    // 列：装备 / 目标原型 / 声明 / 实算 / 偏差 / 六原型区间 / 跨度
-    let w_name = 10;
-    let w_proto = 6;
     println!();
-    println!("{}", "═".repeat(96));
-    println!("装备对账 · 20 件 T1 · 口径 = tog_core::power::combat_power（sqrt(EHP×DPS)）");
+    println!("{}", "═".repeat(112));
+    println!("装备对账 · 20 件 T1 · 口径 = sqrt(EHP×DPS)，同属性百分比走加法池");
     println!("  ΔPV 以「裸装该原型 = 100 PV」为基准；cargo run --release -p tog-sim -- gear");
-    println!("{}", "═".repeat(96));
+    println!("{}", "═".repeat(112));
     println!(
-        "{}{}{}{}{}  {}",
-        pad_r("装备", w_name),
-        pad_r("原型", w_proto),
+        "{}  {}  {}  {}  {}  {}  {}  {}",
+        pad_r("装备", 8),
+        pad_r("原型", 6),
         pad_l("声明", 5),
         pad_l("实算", 7),
         pad_l("偏差", 7),
-        "六原型区间 / 跨度"
+        pad_r("条件", 26),
+        pad_l("同腿跨度", 9),
+        pad_l("含跨腿", 7)
     );
-    println!("{}", "─".repeat(96));
+    println!("{}", "─".repeat(112));
 
-    let mut worst: Vec<(String, f64)> = Vec::new();
+    let mut same_all: Vec<f64> = Vec::new();
+    let mut cross_all: Vec<f64> = Vec::new();
     let mut sum_gap = 0.0f64;
+
     for g in &cfg.equipment.gear {
         let Some(proto) = cfg.combat.prototype(g.target_proto) else {
             continue;
         };
         let kind = proto.damage.to_kind();
+        let pool = g.standing_pool(kind).expect("check_equipment 已验过可定价");
         let base = proto.to_stats();
-        let p0 = combat_power(&base, kind, &battle);
+        let p0 = combat_power(&base, kind, &battle).max(f32::EPSILON);
 
-        // 实算：目标原型上的 ΔPV
-        let got = (combat_power(&g.apply(base), kind, &battle) / p0 - 1.0) * 100.0;
+        let got = (combat_power(&apply_standing(base, &pool), kind, &battle) / p0 - 1.0) * 100.0;
         let want = f32::from(u16::try_from(g.pv_t1).unwrap_or(0));
-        let gap = got - want;
-        sum_gap += f64::from(gap.abs());
+        sum_gap += f64::from((got - want).abs());
 
-        // 跨度：同一件落到六个原型上各值多少
-        let mut lo = f32::MAX;
-        let mut hi = f32::MIN;
+        // 两个跨度口径：
+        // 同腿 = 只比同伤害类型的原型。这是**可比**的那个——物理件给法师 0 收益
+        //        是设计分工，不是缺陷，把它算进去跨度永远 60%+，指标就废了。
+        // 含跨腿 = 六原型全算。留着是为了让"两条装备线互不通"这件事可见。
+        let (mut slo, mut shi) = (f32::MAX, f32::MIN);
+        let (mut alo, mut ahi) = (f32::MAX, f32::MIN);
         for key in ProtoKeyCfg::ALL {
             let Some(p) = cfg.combat.prototype(key) else {
                 continue;
             };
             let b = p.to_stats();
             let k = p.damage.to_kind();
-            let d = (combat_power(&g.apply(b), k, &battle) / combat_power(&b, k, &battle) - 1.0)
+            let d = (combat_power(&apply_standing(b, &pool), k, &battle)
+                / combat_power(&b, k, &battle).max(f32::EPSILON)
+                - 1.0)
                 * 100.0;
-            lo = lo.min(d);
-            hi = hi.max(d);
+            alo = alo.min(d);
+            ahi = ahi.max(d);
+            if p.damage == proto.damage {
+                slo = slo.min(d);
+                shi = shi.max(d);
+            }
         }
-        let spread = f64::from((hi - lo) / hi.max(1e-6)) * 100.0;
-        worst.push((g.name.clone(), spread));
+        let same = f64::from((shi - slo) / shi.max(1e-6)) * 100.0;
+        let cross = f64::from((ahi - alo) / ahi.max(1e-6)) * 100.0;
+        same_all.push(same);
+        cross_all.push(cross);
+
+        let cond = if g.cond.is_empty() {
+            "—".to_string()
+        } else {
+            g.cond
+                .iter()
+                .map(|c| format!("{}→{}", c.when.describe(), c.burst.describe()))
+                .collect::<Vec<_>>()
+                .join(" / ")
+        };
 
         println!(
-            "{}{}{}{}{}  {:>4.0} ~ {:>4.0}  {:>3.0}%{}",
-            pad_r(&g.name, w_name),
-            pad_r(g.target_proto.name(), w_proto),
+            "{}  {}  {}  {}  {}  {}  {}  {}",
+            pad_r(&g.name, 8),
+            pad_r(g.target_proto.name(), 6),
             pad_l(&g.pv_t1.to_string(), 5),
             pad_l(&format!("{got:.1}"), 7),
-            pad_l(&format!("{gap:+.1}"), 7),
-            lo,
-            hi,
-            spread,
-            if spread >= 70.0 {
-                "  ← 高跨度"
-            } else {
-                ""
-            }
+            pad_l(&format!("{:+.1}", got - want), 7),
+            pad_r(&cond, 26),
+            pad_l(&format!("{same:.0}%"), 9),
+            pad_l(&format!("{cross:.0}%"), 7)
         );
     }
 
-    worst.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let n = worst.len().max(1);
-    let high = worst.iter().filter(|w| w.1 >= 70.0).count();
-    println!("{}", "─".repeat(96));
+    let n = same_all.len().max(1);
+    same_all.sort_by(f64::total_cmp);
+    cross_all.sort_by(f64::total_cmp);
+    println!("{}", "─".repeat(112));
     println!(
-        "  声明与实算的平均偏差 {:.1} pp（容差 ±15%）· {} 件",
+        "  声明与实算平均偏差 {:.2} pp（容差 ±15%）· {} 件",
         sum_gap / n as f64,
         n
     );
     println!(
-        "  跨原型跨度中位 {:.0}% · ≥70% 的有 {} 件",
-        worst[n / 2].1,
-        high
+        "  同腿跨度   中位 {:>3.0}%   最大 {:>3.0}%",
+        same_all[n / 2],
+        same_all[n - 1]
     );
-    println!("  跨度最大的五件：");
-    for (name, sp) in worst.iter().take(5) {
-        println!("    {}{:.0}%", pad_r(name, 10), sp);
-    }
-    println!();
-    println!("  跨度不是错误，是「绝对值加成」这个形式的固有代价：");
-    println!("  同一件 +74 攻击，给攻击 105 的战士值 50 PV，给攻击 68 的坦克值 65 PV，");
     println!(
-        "  给攻击 0 的法师值 16 PV。要消掉它，只能把强度从白值搬到条件上（docs/18 §8 C 阶段）。"
+        "  含跨腿     中位 {:>3.0}%   最大 {:>3.0}%",
+        cross_all[n / 2],
+        cross_all[n - 1]
     );
-    println!("{}", "═".repeat(96));
+    println!();
+    println!("  「同腿」是唯一可比的口径，「含跨腿」不是缺陷是分工：");
+    println!("  · 物理件落到法师身上收益 0，因为法师的 atk 是 0、伤害走 mag。");
+    println!("    这是两条装备线互不通的**设计意图**，把它计入跨度，指标永远 ≥60%。");
+    println!("  · B 阶段（绝对值白值）同腿跨度中位 34%；C 阶段（百分比）实测 0–2%。");
+    println!("  · 差别的来源只有一个：绝对值「缺什么补什么」，百分比不会。");
+    println!();
+    println!("  20 件的条件分布（这才是 C 阶段真正的产出，跨度只是及格线）：");
+    let mut kinds: std::collections::BTreeMap<&str, u32> = std::collections::BTreeMap::new();
+    for g in &cfg.equipment.gear {
+        for c in &g.cond {
+            let k = match c.when {
+                tog_config::equipment::TriggerCfg::EveryNthHit(_) => "每N击",
+                tog_config::equipment::TriggerCfg::EveryNthHurt(_) => "每N受击",
+                tog_config::equipment::TriggerCfg::OnKill => "击杀",
+                tog_config::equipment::TriggerCfg::OnHpBelow(_) => "残血",
+            };
+            *kinds.entry(k).or_default() += 1;
+        }
+    }
+    let total: u32 = kinds.values().sum();
+    let has_cond = cfg
+        .equipment
+        .gear
+        .iter()
+        .filter(|g| !g.cond.is_empty())
+        .count();
+    let has_draw = cfg
+        .equipment
+        .gear
+        .iter()
+        .filter(|g| !g.drawback.is_empty())
+        .count();
+    println!(
+        "    {has_cond} 件带条件（共 {total} 条）· {has_draw} 件带代价 · 分布 {:?}",
+        kinds
+    );
+    println!();
+    println!("  下一道门槛不是跨度，是「20 件在一个阵容里是否各有其用」。");
+    println!("  跨度证明它们不强弱失衡；条件种类证明它们不同质——但两者都不等于好玩。");
+    println!(
+        "  那要靠穷举三件组合（20 选 3 = 1140 种）看最优解的集中度，见 docs/18 §6.0b 的 C 行。"
+    );
+    println!("{}", "═".repeat(112));
+}
 
-    // 字段级别的最小一用：`GearStatCfg` 的 name() 也在卡面用得到，
-    // 这里断言一次，避免它被当成"没人读的方法"删掉。
-    let _ = GearStatCfg::Atk.name();
+/// 条件定价实验：同一件条件装备落在六个原型上，各值多少。
+///
+/// # 为什么必须跑真战斗
+/// 白值可以用 `combat_power` 解析算出 ΔPV，因为它是一组静态属性。
+/// 条件的价值取决于**一局里触发几次**，而这是战斗进程的函数——
+/// 解析公式给不出"坦克比刺客多撑几秒"，只有真打一场才知道。
+///
+/// # 度量
+/// 不比胜负（二值太粗，且六原型对同一批敌人的胜率本来就不同），
+/// 比**战果差**：装备相对裸装，让玩家多打了多少伤害、少挨了多少伤害。
+/// 这两个量连续、可加，能直接换算成"这件装备对这个原型值多少"。
+///
+/// # 场景
+/// 1 个原型 vs 2 个 0.55 PV 的战士。同强会打成超时、战果对装备不敏感；
+/// 略弱保证玩家一定赢，但会掉血——掉血量正是装备差异的载体。
+fn run_gear_proc() {
+    use tog_config::combat::ProtoKeyCfg;
+    use tog_core::combat::{BattleEvent, DamageKind};
+    use tog_core::gear::{Burst, GearStat, GearTrigger, Standing, Trigger, apply_standing};
+
+    /// 一件待测装备。
+    struct Probe {
+        name: &'static str,
+        standing: Vec<Standing>,
+        triggers: Vec<GearTrigger>,
+    }
+
+    let cfg = CONFIG.get().expect("配置已初始化");
+    let battle = rules().battle;
+
+    let probes = [
+        Probe {
+            name: "裸装",
+            standing: vec![],
+            triggers: vec![],
+        },
+        // 计数族：每 4 次出手一次 ×1.5，等价 +12.5% 持续输出
+        Probe {
+            name: "每4击×1.5",
+            standing: vec![],
+            triggers: vec![GearTrigger::new(
+                Trigger::EveryNthHit(4),
+                Burst::HitMult(1.5),
+            )],
+        },
+        // 计数族（受击侧）：每 4 次受击免一次，等价 -25% 承伤
+        Probe {
+            name: "每4受免伤",
+            standing: vec![],
+            triggers: vec![GearTrigger::new(Trigger::EveryNthHurt(4), Burst::Dodge)],
+        },
+        // 状态族：跌破 40% 血回 30%。只有"跌破时还活着"才触发
+        Probe {
+            name: "残血回30%",
+            standing: vec![],
+            triggers: vec![GearTrigger::new(
+                Trigger::OnHpBelow(40),
+                Burst::HealSelf(0.30),
+            )],
+        },
+        // 对照：纯百分比白值（应当跨度≈0）
+        Probe {
+            name: "白值+30%",
+            standing: vec![Standing::new(GearStat::Hp, 0.30)],
+            triggers: vec![],
+        },
+    ];
+
+    /// 一场的原始战果。
+    #[derive(Clone, Copy)]
+    struct Outcome {
+        dealt: f32,
+        taken: f32,
+        fired: u32,
+    }
+
+    let fight = |key: ProtoKeyCfg, probe: &Probe, bag_atk: f32| -> Outcome {
+        let Some(proto) = cfg.combat.prototype(key) else {
+            return Outcome {
+                dealt: 0.0,
+                taken: 0.0,
+                fired: 0,
+            };
+        };
+        let kind = proto.damage.to_kind();
+        let mut stats = apply_standing(proto.to_stats(), &probe.standing);
+        stats.max_hp = stats.max_hp.max(1.0);
+
+        let mut units = vec![{
+            let (row, col) = PLAYER_POS[0];
+            Unit::new(1, Side::Player, 100, stats, BoardPos::new(row, col))
+                .with_damage_kind(kind)
+                .with_gear(probe.triggers.clone())
+        }];
+
+        // 敌人是**沙包**，不是对手：4 倍血、3 折攻击。
+        //
+        // 第一版用「0.55 PV 的战士」，结果两个回合就被清空——`Δ造成` 六原型全为
+        // 0.0pp，量具什么都量不到。这不是数值没调好，是**场景没有区分度**：
+        // 敌人一旦死光，多打 30% 伤害就无从体现。沙包把战斗钉在 45 秒，
+        // 让"打得更快"和"扛得更久"都有地方说话。
+        let Some(war) = cfg.combat.prototype(ProtoKeyCfg::Warrior) else {
+            unreachable!("战士原型必然存在")
+        };
+        let mut bag = war.to_stats();
+        bag.atk *= bag_atk;
+        bag.max_hp *= 4.0;
+        for j in 0..2u32 {
+            let (row, col) = enemy_pos(j as usize);
+            units.push(
+                Unit::new(j + 100, Side::Enemy, 100, bag, BoardPos::new(row, col))
+                    .with_damage_kind(DamageKind::Physical),
+            );
+        }
+
+        // 量具要知道"打了多少"，所以这一路必须开战报。
+        // 用血量差反推会把"敌人打空了"和"打了一半"混成同一个数。
+        let mut r = battle;
+        r.capture_log = true;
+
+        let mut b = Battle::new(units, r);
+        let max_steps = (r.timeout_secs / SIM_DT) as u32 + 4;
+        while b.result.is_none() && b.tick < max_steps {
+            b.step(SIM_DT);
+        }
+
+        let mut dealt = 0.0f32;
+        let mut taken = 0.0f32;
+        for e in &b.log {
+            if let BattleEvent::Attack {
+                attacker,
+                target,
+                damage,
+                ..
+            } = e
+            {
+                if *attacker == 1 {
+                    dealt += damage;
+                }
+                if *target == 1 {
+                    taken += damage;
+                }
+            }
+        }
+        Outcome {
+            dealt,
+            taken,
+            fired: b.units.iter().map(|u| u.gear.total_fired()).sum(),
+        }
+    };
+
+    // 两个场景，因为一个场景测不全。
+    //
+    // 沙包局（敌人 15% 攻击）：没人会死，所以「打得更快」有区分度、
+    // 「扛得更久」一律为零——生存类装备在安全局里本来就该是白板。
+    // 杀手局（敌人 60% 攻击）：部分原型会死，这才测得出保命类装备的价值。
+    // 只报一个场景的数字，就等于用「安全局」去给「保命装」定价。
+    let scenarios = [
+        ("沙包局（15% 攻击·打不满 45 秒）", 0.15f32),
+        ("杀手局（60% 攻击·会死人）", 0.60),
+    ];
+
+    let keys = ProtoKeyCfg::ALL;
+    for (sname, bag_atk) in scenarios {
+        println!();
+        println!("{}", "═".repeat(96));
+        println!("条件定价 · 六原型 × 同一件装备 · 场景 = {sname}");
+        println!("  战果口径：45 秒内累计造成伤害 / 累计承受伤害（真实战斗，零随机）");
+        println!("{}", "═".repeat(96));
+        for probe in &probes {
+            let mut rows = Vec::new();
+            for key in keys {
+                let base = fight(key, &probes[0], bag_atk);
+                let now = if std::ptr::eq(probe, &probes[0]) {
+                    base
+                } else {
+                    fight(key, probe, bag_atk)
+                };
+                rows.push((key, now, base));
+            }
+
+            println!();
+            println!("【{}】", probe.name);
+            if probe.name == "裸装" {
+                println!(
+                    "  {}{}{}",
+                    pad_r("原型", 6),
+                    pad_l("造成伤害", 10),
+                    pad_l("承受伤害", 10)
+                );
+                for (key, now, _) in &rows {
+                    println!(
+                        "  {}{}{}",
+                        pad_r(key.name(), 6),
+                        pad_l(&format!("{:.0}", now.dealt), 10),
+                        pad_l(&format!("{:.0}", now.taken), 10)
+                    );
+                }
+                println!("  （绝对伤害值，45 秒内的累计）");
+                continue;
+            }
+
+            println!(
+                "  {}{}{}{}",
+                pad_r("原型", 6),
+                pad_l("Δ造成", 9),
+                pad_l("Δ承受", 9),
+                pad_l("触发", 6)
+            );
+            let mut vals = Vec::new();
+            for (key, now, base) in &rows {
+                // 相对裸装的提升率：绝对值跨原型不可比（战士 atk 105、坦克 68，
+                // 同样的 +10% 打出完全不同的数字），比值才可比。
+                let dd = (now.dealt / base.dealt.max(1e-6) - 1.0) * 100.0;
+                let dt = (now.taken / base.taken.max(1e-6) - 1.0) * 100.0;
+                // 战力增量：打出更多、挨得更少，都算正收益。两个百分比各占一半权重，
+                // 与 PV 的 sqrt(EHP×DPS) 几何平均同源。
+                let score = dd * 0.5 - dt * 0.5;
+                vals.push(score);
+                println!(
+                    "  {}{}{}{}",
+                    pad_r(key.name(), 6),
+                    pad_l(&format!("{dd:+.1}pp"), 9),
+                    pad_l(&format!("{dt:+.1}pp"), 9),
+                    pad_l(&format!("{}", now.fired), 6)
+                );
+            }
+            let lo = vals.iter().copied().fold(f32::MAX, f32::min);
+            let hi = vals.iter().copied().fold(f32::MIN, f32::max);
+            println!("  → 价值 {lo:+.1} ~ {hi:+.1}，跨原型极差 {:.1}pp", hi - lo);
+        }
+    }
+
+    println!();
+    println!("{}", "─".repeat(96));
+    println!("  读法：");
+    println!("  · 计数族的极差应显著小于状态族——它数的是「第几次」，与攻速、血量厚度无关");
+    println!("  · 状态族的极差是它的真实代价：同一件装备在坦克和刺客身上覆盖的时段不同");
+    println!("  · 纯百分比白值（白值+30%）的极差应最小，这是 B 阶段跨原型跨度的解药");
+    println!("{}", "═".repeat(96));
 }

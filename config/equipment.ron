@@ -3,32 +3,42 @@
 // 对应文档：docs/04-装备系统.md
 // 约束：每神祇 3 槽不分类型；同名不叠加；铸造不可回退；同系共鸣需三件同神系
 //
-// 【schema 2：把"声明"变成可对账的量】
-// v1 的每件装备只有 `stat` + `t1` 一个属性一个值，外加一句 `pv_t1: 50`。
-// 那是一个**没有任何程序能验的声明**——实测下来破军 75 ATK 只值 37 PV、
-// 冰心 50 DEF 只值 7 PV，同一张表里的装备实际强度差 5 倍（docs/18 §4.3）。
+// 【schema 3：强度拆成「白值 + 条件 + 代价」三份】
 //
-// v2 改了三件事：
-// 1. `mods` 是一组属性加成，不再只能写一个属性——一件装备本来就是"主 + 副"。
-// 2. `target_proto` 是 `pv_t1` 的坐标系。同一件 `+74 攻击 / +316 生命`，
-//    在战士身上值 50 PV，在法师身上只值 16 PV（法师不读 atk）。
-//    「50 PV」这句声明必须说清在谁身上量的，否则它不可验。
-// 3. `pv_t1` 由 `Config::check_equipment` 用 `tog_core::power::combat_power`
-//    逐件反算，实算必须落在声明 ±15% 内。改任一属性值而不同步 pv_t1，
-//    加载期就炸——这才叫对账。
+// schema 2 解决了「声明与事实对不对得上」：`pv_t1` 由 check_equipment 逐件反算。
+// 但它没解决**20 件之间有没有区别**——每件都是"两个属性的绝对值"，
+// 玩家当然只挑数值最高的那 2–3 件。
 //
-// 【数值为什么这么大】
-// 防御/抗性是凹函数（MIT = D/(D+300)，docs/17 §2.1）：坦克 DEF 92 再加 294
-// 才把减伤从 23% 推到 56%。所以 "+294 物防" 与 "+74 攻击" 是同一档强度，
-// 卡面数字大小**不等于**强弱。这不是数值写错，是公式决定的。
-// C 阶段（把强度搬到条件上）会把这些绝对值降到现值的 1/3。
+// schema 3 把强度拆成三份，各有各的活：
 //
-// 【`effect` / `effect2` 暂时只是设计记录】
-// 它们不在 Rust 结构体里，引擎不读（docs/18 第 14 条）。保留在这里是为了
-// C 阶段把它们改写成结构化的 `cond` + `drawback` 时有原文可依。
+//   standing（白值）  百分比     基数。同腿跨度从 34% 降到 0–2%
+//   cond（条件）      计数触发   性格。同样是 50 PV，节奏完全不同
+//   drawback（代价）  负百分比   取舍。"这件给谁"才有答案
+//
+// 【为什么白值必须是百分比】
+// 绝对值天然"缺什么补什么"：同一件 `+74 攻击`，给攻击 105 的战士值 50 PV、
+// 给攻击 68 的坦克值 65 PV、给攻击 0 的法师值 16 PV。
+// 百分比没有这个性质——`sqrt(EHP×DPS)` 对百分比等于开方，与原型形状无关。
+//
+// 【为什么白值里没有攻速/暴击/穿透/冷却】
+// 速率类的上限是**绝对量**（攻速 +30%、暴击 +25pp、暴伤 +0.6），
+// 而白值按百分比给：`暴击 ×1.25` 在暴击 15 的刺客身上是 +3.75pp、
+// 在暴击 0 的战士身上是 0——同一句话两个意思，给不出一个 PV。
+// 穿透的价值取决于目标 DEF（同一件对不同敌人差 7 倍），冷却没有消费者。
+// 这四项只能进条件（Gain 用绝对值），不进白值。
+//
+// 【为什么条件只有四种】
+// 引擎能观测的时机只有：自己出手、自己受击、击杀、血量跌破。
+// 万象棋的"周围 1 格有敌军时"在本作没有观测点（combat.rs 无位置战斗）。
+// 写进来就是第 41 条没人读的字符串。
+//
+// 【同属性百分比是相加，不是相乘】
+// 三件 +35% 攻击 = ×2.05，不是 ×2.46。这条决定"三件 = 150 PV"能不能成立：
+// 相乘的话三件套凭空强 35%，而 pv_t1 就再也不能相加了。
+// 见 tog_core::gear::apply_standing。
 
 (
-    schema_version: 2,
+    schema_version: 3,
 
     // ── 六种基础件 ─────────────────────────────────────────
     materials: [
@@ -41,115 +51,140 @@
     ],
 
     // ── 二十件成装 ─────────────────────────────────────────
-    // 每件 = 主属性（吃约 70% 的 PV 增量）+ 副属性（约 30%）。
-    // 副属性若是速率类（攻速/暴击/暴伤），先取 docs/17 §2.2 的单件上限，
-    // 剩下的由主属性补足——所以"逐日"的攻速 +0.33 已经顶到 +30% 的边上。
+    //
+    // 每件 50 PV = 白值 + 条件 的等效合成，由 tog-sim gear 逐件验。
+    // 卡面读法：白值写百分比，条件写"每 N 次……"，代价写负号。
+    //
+    // 设计意图分布：
+    //   输出件（off/hp ≈ 1.3–1.6）  靠条件把输出节奏推向两端——要么每 3 击小爆，
+    //                                要么每 5 击大爆，同样的 50 PV，手感完全不同
+    //   生存件（off/hp ≈ 0.2–0.3）  靠"每 N 受击免伤"把血量换成有效承伤次数
+    //   残血件                      靠"跌破 X% 回血"把强度押在"能不能撑到触发"
     gear: [
-        // ── 陨铁系（物理输出）────────────────────────────
-        (id: "blade_pojun", name: "破军", material: "meteor", target_proto: Warrior,
-         mods: [(stat: Atk, value: 74.0), (stat: Hp, value: 316.0)],
-         pantheon: "Aesir", pv_t1: 50,
-         effect: "每 4 次攻击必暴击；暴伤 +50%", effect2: "每 3 次攻击必暴击"),
+        // ── 陨铁系（物理输出，4 件） ─────────────────────────────
+
+(id: "blade_pojun", name: "破军", material: "meteor", target_proto: Warrior,
+         standing: [(stat: Atk, pct: 0.352), (stat: Hp, pct: 0.352)],
+         cond: [(when: EveryNthHit(4), burst: HitMult(2.25))],
+         pantheon: "Aesir", pv_t1: 50),
 
         (id: "blade_shishen", name: "弑神", material: "meteor", target_proto: Warrior,
-         mods: [(stat: Atk, value: 74.0), (stat: Def, value: 277.0)],
-         pantheon: "Vedic", pv_t1: 50,
-         effect: "对等级高于自身的目标伤害 +40%", effect2: "该加成提升至 +70%"),
+         standing: [(stat: Atk, pct: 0.356), (stat: Hp, pct: 0.356)],
+         drawback: [(stat: Def, pct: -0.1)],
+         cond: [(when: EveryNthHit(5), burst: HitMult(2.60))],
+         pantheon: "Vedic", pv_t1: 50),
 
         (id: "blade_zhanye", name: "斩业", material: "meteor", target_proto: Assassin,
-         mods: [(stat: Atk, value: 118.0), (stat: CritRate, value: 25.0)],
-         pantheon: "Buddhist", pv_t1: 50,
-         effect: "对生命 <30% 目标必定击杀（无视防御）", effect2: "阈值提升至 45%"),
+         standing: [(stat: Atk, pct: 0.547), (stat: Hp, pct: 0.391)],
+         drawback: [(stat: Hp, pct: -0.15)],
+         cond: [(when: EveryNthHit(3), burst: HitMult(1.80))],
+         pantheon: "Buddhist", pv_t1: 50),
 
         (id: "blade_zhuri", name: "逐日", material: "meteor", target_proto: Ranger,
-         mods: [(stat: Atk, value: 68.0), (stat: AtkSpeed, value: 0.33)],
-         pantheon: "NewWorld", pv_t1: 50,
-         effect: "攻速 +40%；每 3 击追加 1 次 60% 伤害", effect2: "追加伤害提升至 100%"),
+         standing: [(stat: Atk, pct: 0.327), (stat: Hp, pct: 0.204)],
+         cond: [(when: EveryNthHit(4), burst: HitMult(2.10)), (when: EveryNthHurt(6), burst: Dodge)],
+         pantheon: "NewWorld", pv_t1: 50),
 
-        // ── 星砂系（法术输出）────────────────────────────
+        // ── 星砂系（法术输出，4 件） ─────────────────────────────
+
         (id: "tome_tianshu", name: "天书", material: "starsand", target_proto: Mage,
-         mods: [(stat: Mag, value: 91.0), (stat: Hp, value: 254.0)],
-         pantheon: "Confucian", pv_t1: 50,
-         effect: "技能伤害 +35%", effect2: "该加成提升至 +60%"),
+         standing: [(stat: Mag, pct: 0.352), (stat: Hp, pct: 0.352)],
+         cond: [(when: EveryNthHit(4), burst: HitMult(2.25))],
+         pantheon: "Confucian", pv_t1: 50),
 
         (id: "tome_fentian", name: "焚天", material: "starsand", target_proto: Mage,
-         mods: [(stat: Mag, value: 91.0), (stat: Res, value: 283.0)],
-         pantheon: "Aesir", pv_t1: 50,
-         effect: "技能命中附加灼烧（3% 最大生命/回合，3 回合）", effect2: "灼烧可叠 2 层"),
+         standing: [(stat: Mag, pct: 0.374), (stat: Hp, pct: 0.34)],
+         drawback: [(stat: Res, pct: -0.25)],
+         cond: [(when: EveryNthHit(4), burst: HitMult(2.40))],
+         pantheon: "Aesir", pv_t1: 50),
 
         (id: "tome_guanxing", name: "观星", material: "starsand", target_proto: Mage,
-         mods: [(stat: Mag, value: 94.0), (stat: AtkSpeed, value: 0.23)],
-         pantheon: "Daoist", pv_t1: 50,
-         effect: "冷却 -30%", effect2: "冷却 -45%"),
+         standing: [(stat: Mag, pct: 0.435), (stat: Hp, pct: 0.335)],
+         cond: [(when: EveryNthHit(3), burst: HitMult(1.75))],
+         pantheon: "Daoist", pv_t1: 50),
 
         (id: "tome_shehun", name: "摄魂", material: "starsand", target_proto: Support,
-         mods: [(stat: Mag, value: 69.0), (stat: Hp, value: 301.0)],
-         pantheon: "Buddhist", pv_t1: 50,
-         effect: "法术吸血 25%", effect2: "法术吸血 40%"),
+         standing: [(stat: Mag, pct: 0.276), (stat: Hp, pct: 0.307)],
+         cond: [(when: EveryNthHit(5), burst: HitMult(2.50)), (when: OnHpBelow(40), burst: HealSelf(0.12))],
+         pantheon: "Buddhist", pv_t1: 50),
 
-        // ── 神木系（生存）────────────────────────────────
+        // ── 神木系（生存，3 件） ───────────────────────────────
+
         (id: "armor_busimu", name: "不死木", material: "divinewood", target_proto: Tank,
-         mods: [(stat: Hp, value: 1094.0), (stat: Res, value: 271.0)],
-         pantheon: "Daoist", pv_t1: 50,
-         effect: "每秒回复 2% 最大生命", effect2: "每秒回复 3.5%"),
+         standing: [(stat: Atk, pct: 0.154), (stat: Hp, pct: 0.616)],
+         cond: [(when: EveryNthHurt(4), burst: Dodge)],
+         pantheon: "Daoist", pv_t1: 50),
 
         (id: "armor_fanshang", name: "反伤甲", material: "divinewood", target_proto: Tank,
-         mods: [(stat: Hp, value: 1094.0), (stat: Def, value: 294.0)],
-         pantheon: "Aesir", pv_t1: 50,
-         effect: "受击反弹 30% 伤害", effect2: "反弹 45%"),
+         standing: [(stat: Atk, pct: 0.243), (stat: Hp, pct: 0.809)],
+         drawback: [(stat: Atk, pct: -0.15)],
+         cond: [(when: EveryNthHurt(5), burst: Dodge)],
+         pantheon: "Aesir", pv_t1: 50),
 
         (id: "armor_shengmingshu", name: "生命树", material: "divinewood", target_proto: Support,
-         mods: [(stat: Hp, value: 655.0), (stat: Res, value: 277.0)],
-         pantheon: "Vedic", pv_t1: 50,
-         effect: "开局护盾 = 20% 最大生命；生命上限 +20%", effect2: "护盾提升至 35%"),
+         standing: [(stat: Mag, pct: 0.128), (stat: Hp, pct: 0.512)],
+         cond: [(when: EveryNthHurt(4), burst: Dodge), (when: OnHpBelow(35), burst: HealSelf(0.15))],
+         pantheon: "Vedic", pv_t1: 50),
 
-        // ── 玄冰系（减伤）────────────────────────────────
+        // ── 玄冰系（减伤，3 件） ───────────────────────────────
+
         (id: "guard_bingxin", name: "冰心", material: "frostiron", target_proto: Tank,
-         mods: [(stat: Hp, value: 1140.0), (stat: AtkSpeed, value: 0.21)],
-         pantheon: "Confucian", pv_t1: 50,
-         effect: "减伤 15%；免疫首次控制", effect2: "减伤 22%"),
+         standing: [(stat: Atk, pct: 0.144), (stat: Hp, pct: 0.718)],
+         cond: [(when: OnHpBelow(40), burst: HealSelf(0.25))],
+         pantheon: "Confucian", pv_t1: 50),
 
         (id: "guard_xuanbing", name: "玄冰甲", material: "frostiron", target_proto: Tank,
-         mods: [(stat: Hp, value: 1094.0), (stat: Res, value: 271.0)],
-         pantheon: "Aesir", pv_t1: 50,
-         effect: "每次受击使攻击者攻速 -30%（可叠 2 层）", effect2: "减速提升至 -45%"),
+         standing: [(stat: Atk, pct: 0.219), (stat: Hp, pct: 0.875)],
+         drawback: [(stat: Atk, pct: -0.2)],
+         cond: [(when: EveryNthHurt(4), burst: Dodge)],
+         pantheon: "Aesir", pv_t1: 50),
 
         (id: "guard_jingbi", name: "镜壁", material: "frostiron", target_proto: Support,
-         mods: [(stat: Hp, value: 655.0), (stat: Res, value: 277.0)],
-         pantheon: "Daoist", pv_t1: 50,
-         effect: "反弹 40% 法术伤害", effect2: "反弹 60%"),
+         standing: [(stat: Mag, pct: 0.157), (stat: Hp, pct: 0.628)],
+         drawback: [(stat: Mag, pct: -0.1)],
+         cond: [(when: EveryNthHurt(3), burst: Dodge)],
+         pantheon: "Daoist", pv_t1: 50),
 
-        // ── 雷髓系（进攻节奏）────────────────────────────
+        // ── 雷髓系（进攻节奏，3 件） ─────────────────────────────
+
         (id: "ring_leifa", name: "雷罚", material: "thunder", target_proto: Assassin,
-         mods: [(stat: Atk, value: 118.0), (stat: CritRate, value: 25.0)],
-         pantheon: "Vedic", pv_t1: 50,
-         effect: "每次暴击使目标瘫痪 1 秒", effect2: "瘫痪 1.5 秒"),
+         standing: [(stat: Atk, pct: 0.475), (stat: Hp, pct: 0.317)],
+         cond: [(when: EveryNthHit(3), burst: HitMult(1.70))],
+         pantheon: "Vedic", pv_t1: 50),
 
         (id: "ring_jifeng", name: "疾风", material: "thunder", target_proto: Ranger,
-         mods: [(stat: Atk, value: 68.0), (stat: AtkSpeed, value: 0.33)],
-         pantheon: "NewWorld", pv_t1: 50,
-         effect: "每 4 次受击免疫 1 次伤害", effect2: "每 3 次受击免疫 1 次"),
+         standing: [(stat: Atk, pct: 0.478), (stat: Hp, pct: 0.319)],
+         drawback: [(stat: Def, pct: -0.2)],
+         cond: [(when: EveryNthHit(4), burst: HitMult(2.00))],
+         pantheon: "NewWorld", pv_t1: 50),
 
         (id: "ring_pokong", name: "破空", material: "thunder", target_proto: Warrior,
-         mods: [(stat: Atk, value: 77.0), (stat: AtkSpeed, value: 0.23)],
-         pantheon: "Buddhist", pv_t1: 50,
-         effect: "无视 50% 防御", effect2: "无视 70% 防御"),
+         standing: [(stat: Atk, pct: 0.381), (stat: Hp, pct: 0.317)],
+         drawback: [(stat: Res, pct: -0.3)],
+         cond: [(when: EveryNthHit(4), burst: HitMult(2.40))],
+         pantheon: "Buddhist", pv_t1: 50),
 
-        // ── 月华系（技能循环）────────────────────────────
+        // ── 月华系（循环，3 件） ───────────────────────────────
+
         (id: "orb_yuelun", name: "月轮", material: "moonlight", target_proto: Mage,
-         mods: [(stat: Mag, value: 91.0), (stat: Def, value: 256.0)],
-         pantheon: "Daoist", pv_t1: 50,
-         effect: "每 3 秒回蓝 30%（下个技能冷却 -30%）", effect2: "每 2 秒回蓝 30%"),
+         standing: [(stat: Mag, pct: 0.489), (stat: Hp, pct: 0.376)],
+         drawback: [(stat: Hp, pct: -0.1)],
+         cond: [(when: EveryNthHit(4), burst: HitMult(2.10))],
+         pantheon: "Daoist", pv_t1: 50),
 
         (id: "orb_jingshi", name: "净世", material: "moonlight", target_proto: Support,
-         mods: [(stat: Hp, value: 690.0), (stat: AtkSpeed, value: 0.25)],
-         pantheon: "Confucian", pv_t1: 50,
-         effect: "免疫控制；每波净化 1 次负面", effect2: "净化 2 次"),
+         standing: [(stat: Mag, pct: 0.219), (stat: Hp, pct: 0.875)],
+         drawback: [(stat: Mag, pct: -0.2)],
+         cond: [(when: EveryNthHurt(4), burst: Dodge)],
+         pantheon: "Confucian", pv_t1: 50),
 
         (id: "orb_lunhuijing", name: "轮回镜", material: "moonlight", target_proto: Tank,
-         mods: [(stat: Hp, value: 1140.0), (stat: AtkSpeed, value: 0.21)],
-         pantheon: "Buddhist", pv_t1: 50,
-         effect: "免死 1 次，复活后 50% 血", effect2: "复活后 70% 血"),
+         standing: [(stat: Atk, pct: 0.19), (stat: Hp, pct: 0.864)],
+         drawback: [(stat: Atk, pct: -0.15)],
+         cond: [(when: OnHpBelow(35), burst: HealSelf(0.30))],
+         pantheon: "Buddhist", pv_t1: 50),
+
+
     ],
 
     // ── 淬炼阶梯 ───────────────────────────────────────────
@@ -158,13 +193,19 @@
         (tier: 1, stat_mult: 1.00, effect_mult: 1.00, cost: 0,    cumulative: 0,    unlock: "铸造即得"),
         (tier: 2, stat_mult: 1.30, effect_mult: 1.10, cost: 50,   cumulative: 50,   unlock: ""),
         (tier: 3, stat_mult: 1.75, effect_mult: 1.25, cost: 150,  cumulative: 200,  unlock: "特效强化一档"),
-        (tier: 4, stat_mult: 2.40, effect_mult: 1.45, cost: 400,  cumulative: 600,  unlock: "解锁第二特效（effect2）"),
+        (tier: 4, stat_mult: 2.40, effect_mult: 1.45, cost: 400,  cumulative: 600,  unlock: "解锁第二特效"),
         (tier: 5, stat_mult: 3.40, effect_mult: 1.80, cost: 900,  cumulative: 1500, unlock: "神器觉醒（全屏特效）"),
     ],
 
     // ── 战力当量（PV）──────────────────────────────────────
     // PV = 50 × stat_mult，取整。这是**阶梯**的口径（T1=50），
     // 与每件装备的 `pv_t1` 是两件事：后者是"这件装在它的目标原型上值多少"。
+    //
+    // 【为什么 T1 仍是 50，不跟着百分比化下调】
+    // 白值改成百分比后，单件 50 PV 意味着"三件 = 150 PV"。这个加法关系
+    // **恰好成立**，因为同属性百分比走加法池（三件 +35% = ×2.05，与 +105% 等价）。
+    // 若改成逐件相乘，三件会是 ×2.46，那就必须把 T1 降到 36 才能匹配——
+    // 而 pv_t1 也就再也不能相加了。加法池是这条阶梯保持不变的前提。
     pv_by_tier: (t1: 50, t2: 65, t3: 88, t4: 120, t5: 170),
 
     // ── 三槽规则 ───────────────────────────────────────────

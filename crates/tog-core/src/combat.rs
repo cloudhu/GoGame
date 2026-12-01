@@ -282,6 +282,12 @@ pub struct Unit {
     pub dmg_kind: DamageKind,
     /// 是否存活。
     pub alive: bool,
+    /// 装备运行时状态。默认空，此时所有钩子都是空操作。
+    ///
+    /// 为什么装备状态挂在 `Unit` 上而不是 `Battle` 上：触发判定读的是
+    /// "这个单位第几次出手"，天生属于单位。放在 `Battle` 里就得维护一张
+    /// `id → 计数` 的旁表，那张表迟早会和 `units` 的删除/排序不同步。
+    pub gear: crate::gear::GearState,
 }
 
 impl Unit {
@@ -303,6 +309,43 @@ impl Unit {
             crit: CritCounter::from_rate(stats.crit_rate),
             dmg_kind: DamageKind::Physical,
             alive: true,
+            gear: crate::gear::GearState::default(),
+        }
+    }
+
+    /// 挂上装备触发器。链式调用，理由与 [`Unit::with_damage_kind`] 相同。
+    #[must_use]
+    pub fn with_gear(mut self, triggers: Vec<crate::gear::GearTrigger>) -> Self {
+        self.gear = crate::gear::GearState::new(triggers);
+        self
+    }
+
+    /// 应用一组触发结果：回血、永久加属性。
+    ///
+    /// 乘数与免伤**不在这里处理**——它们由 `step()` 在正确的时机取走
+    /// （见 [`crate::gear::GearState::take_hit_mult`] / `take_dodge`）。
+    fn apply_procs(&mut self, procs: &[crate::gear::Proc]) {
+        use crate::gear::Burst;
+        if !self.alive {
+            // 死者不因装备回血复活：装备是"活着才生效"的东西，
+            // 否则「免死一次」和「死了回满」会变成同一件事。
+            return;
+        }
+        for p in procs {
+            match p.burst {
+                Burst::HitMult(_) | Burst::Dodge => {}
+                Burst::HealSelf(pct) => {
+                    self.hp = (self.hp + self.stats.max_hp * pct).min(self.stats.max_hp);
+                }
+                Burst::Gain { stat, value } => {
+                    self.stats = stat.add_flat(self.stats, value);
+                    // 加生命上限同时加等量当前血：否则"上限涨了但血没涨"
+                    // 会让「击杀后 +200 生命」在残血时毫无手感。
+                    if stat == crate::gear::GearStat::Hp {
+                        self.hp += value;
+                    }
+                }
+            }
         }
     }
 
@@ -562,6 +605,12 @@ impl Battle {
                 continue;
             };
 
+            // 装备触发（出手前）。放在 pick_target 之后：没有任何可打的目标，
+            // 就不该算"出过手"——否则「每 4 击」会在空场里被白白推进。
+            let procs = self.units[idx].gear.note_hit();
+            self.units[idx].apply_procs(&procs);
+            let gear_mult = self.units[idx].gear.take_hit_mult();
+
             // 借用拆分，三步走，避免同时持有两个可变借用：
             // ① 推进暴击计数（只碰 attacker）——必须真正推进一次，不能只判定
             let crit = self.units[idx].crit.register_hit();
@@ -576,7 +625,7 @@ impl Battle {
                     self.rules.crushing.damage_mult
                 } else {
                     1.0
-                };
+                } * gear_mult;
                 // 分流点：攻击方走哪条腿，防御方就取对应那一项。
                 // 物理 → atk/def，法术 → mag/res；两者都只是"取哪两个数"，
                 // 公式本身不变，所以 cap 与穿透对两条腿一视同仁。
@@ -593,7 +642,10 @@ impl Battle {
                 (dmg, crushed)
             };
 
-            // ③ 落伤害（只碰 target）
+            // ③ 落伤害（先问免伤，只碰 target）
+            let dodged = self.units[target_idx].gear.take_dodge();
+            let dmg = if dodged { 0.0 } else { dmg };
+
             let target = &mut self.units[target_idx];
             target.hp -= dmg;
             let killed = target.hp <= 0.0;
@@ -602,6 +654,17 @@ impl Battle {
                 target.alive = false;
             }
             let hp_left = target.hp;
+
+            // ④ 装备触发（受击后 / 血量阈值）。
+            // 死者不再响应：`apply_procs` 自己会挡住回血，但阈值判定没必要跑。
+            let hurt_procs = self.units[target_idx].gear.note_hurt();
+            self.units[target_idx].apply_procs(&hurt_procs);
+            if !killed {
+                let u = &self.units[target_idx];
+                let ratio = u.hp / u.stats.max_hp.max(1.0);
+                let hp_procs = self.units[target_idx].gear.note_hp(ratio);
+                self.units[target_idx].apply_procs(&hp_procs);
+            }
 
             if self.rules.capture_log {
                 self.log.push(BattleEvent::Attack {
@@ -616,6 +679,10 @@ impl Battle {
             }
 
             if killed {
+                // 击杀触发：先结算攻击者，再记战报（战报不该依赖触发结果）
+                let kill_procs = self.units[idx].gear.note_kill();
+                self.units[idx].apply_procs(&kill_procs);
+
                 let side = self.units[target_idx].side;
                 let id = self.units[target_idx].id;
                 if self.rules.capture_log {
