@@ -20,6 +20,7 @@ use tog_core::combat::{Battle, BattleEvent, BattleResult, BoardPos, Side, Unit};
 
 use crate::board::{BoardShape, GOD_BASE_SCALE, March, Roster};
 use crate::data::GameData;
+use crate::gear::GearPool;
 
 /// 单局的大阶段。
 #[derive(States, Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -188,6 +189,7 @@ fn begin_battle(
     roster: Res<Roster>,
     shape: Res<BoardShape>,
     data: Res<GameData>,
+    gear: Res<GearPool>,
     mut log: ResMut<BattleLog>,
     mut phase: ResMut<NextState<TurnPhase>>,
     mut next: ResMut<NextState<AppState>>,
@@ -250,18 +252,26 @@ fn begin_battle(
             .combat
             .prototype_model(god.proto)
             .unwrap_or_else(|| panic!("原型 {:?} 不在 combat.ron", god.proto));
+        // 装备在这一步一次性写进属性，**不进战斗循环**。
+        // 整场不变的东西没有理由每帧重算；更重要的是这样 `combat::step` 里
+        // 那些 `attacker.stats.atk_speed` 的读取一行都不用改，分流点保持只有一处。
+        let standing = gear.standing_for_god(god.id);
+        let stats = tog_core::gear::apply_standing(proto.stats(pv), &standing);
         units.push(
             Unit::new(
                 u32::try_from(i).unwrap_or(0) + 1,
                 Side::Player,
                 god.level,
-                proto.stats(pv),
+                stats,
                 // 阵位的唯一真相在 `Roster`（`board.rs` 的 `ROSTER_SEATS`）里，
                 // 这里不再维护第二张表——两张表迟早有一张忘记改，
                 // 症状是"画面上站这儿、战斗里打那儿"，最难查的一类错。
                 BoardPos::new(god.row.min(last_local_row), god.col.min(last_col)),
             )
-            .with_damage_kind(proto.kind()),
+            .with_damage_kind(proto.kind())
+            // 触发器交给单位自己推进：触发判定读的是"这个单位第几次出手"，
+            // 天生属于单位，放在 `Battle` 里就得维护一张迟早会不同步的旁表。
+            .with_gear(gear.triggers_for_god(god.id)),
         );
     }
 
@@ -340,6 +350,22 @@ fn begin_battle(
         team_pv,
         enemy_pv
     ));
+    // 战报里必须能看出"这局穿了装备"。不写这一行的话，穿与不穿的区别
+    // 只剩血线上的几个百分点，玩家没法把它归因给装备——`docs/08 P2`
+    // 要的是"让失败可归因"，这条同样适用于成功。
+    if gear.total_worn() > 0 {
+        let who: Vec<String> = roster
+            .gods
+            .iter()
+            .map(|g| format!("{}:{}", g.name, gear.describe(g.id)))
+            .filter(|s| !s.ends_with('—'))
+            .collect();
+        log.push(format!(
+            "> 装备 {} 件 · {}",
+            gear.total_worn(),
+            who.join("  ")
+        ));
+    }
     println!(
         "开始战斗：房 {}（{}）我方 {:.0} / 敌方 {:.0}",
         room.room, room.kind, team_pv, enemy_pv
@@ -428,6 +454,28 @@ fn settle_battle(
         dmg,
         victim
     ));
+
+    // 装备触发次数。条件效果的强度全靠"一局触发几次"，而这个数在战报里
+    // 看不到的话，玩家只会觉得"这件装备好像有点用"——
+    // 那和"它其实一次没触发"是两种完全不同的体验，长得却一模一样。
+    let procs: u32 = session
+        .battle
+        .units
+        .iter()
+        .filter(|u| u.side == Side::Player)
+        .map(|u| u.gear.total_fired())
+        .sum();
+    if procs > 0 {
+        log.push(format!("> 装备触发 {procs} 次"));
+    }
+    // 控制台也打一行。截图里看得到战报，但无头环境（`TOG_AUTOBATTLE` +
+    // `TOG_AUTO_EQUIP` 的对照实验）里没有眼睛，只有 stdout——
+    // "穿了装备的那场血线更高"这个结论必须能被 diff 出来。
+    println!(
+        "战斗结果：{} 房 {} · {how} · 血线 {hp:.0}% · 装备触发 {procs} 次",
+        if won { "[胜]" } else { "[败]" },
+        session.room
+    );
 
     next.set(AppState::Reward);
 }

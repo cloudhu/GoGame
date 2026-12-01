@@ -20,6 +20,7 @@
 //! - [`board`]：8×8 双半场棋盘、神祇组装体、等级视觉、选择交互
 //! - [`cards`]：卡牌栏、卡牌商店、体力（回合内的数量决策）
 //! - [`deploy`]：把手牌打到棋盘上（布阵 / 撤回）
+//! - [`gear`]：装备池、穿脱、把 20 件成装接进战斗
 //! - [`pilot`]：棋手 1–6 级、人口上限、天赋记录（等级的唯一来源）
 //! - [`data`]：配置加载与规则参数包
 //! - [`state`]：`AppState` + `TurnPhase` 双层状态机、战斗推进、战报缓冲
@@ -29,6 +30,7 @@ mod board;
 mod cards;
 mod data;
 mod deploy;
+mod gear;
 mod hud;
 mod pilot;
 mod state;
@@ -41,6 +43,7 @@ use board::BoardPlugin;
 use cards::CardPlugin;
 use data::GameData;
 use deploy::DeployPlugin;
+use gear::GearPlugin;
 use hud::HudPlugin;
 use state::FlowPlugin;
 
@@ -76,6 +79,7 @@ fn main() -> AppExit {
             HudPlugin,
             CardPlugin,
             DeployPlugin,
+            GearPlugin,
             DevCapturePlugin,
         ))
         .add_systems(Startup, setup_camera)

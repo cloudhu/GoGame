@@ -736,6 +736,20 @@ impl Config {
                 "每个神祇至少要有 1 个装备槽".to_string(),
             ));
         }
+        // 全队槽位：`docs/04 §4.3` 的预算表与 §3.12 的"20 选 3"都按三件写，
+        // 结构里缺这个数会导致"6 神各 3 槽 = 18 个位置配 20 件库存"，
+        // 那时取舍与量具同时失效。它必须落在 (0, per_god × 上阵上限] 里。
+        let slots = &self.equipment.slots;
+        let deploy_max = u32::from(self.rooms.board.max_deployed);
+        let cap = u32::from(slots.per_god) * deploy_max.max(1);
+        if slots.per_team == 0 || u32::from(slots.per_team) > cap {
+            return Err(ConfigError::Validation(format!(
+                "slots.per_team = {} 越界：应在 1..={cap}（per_god {} × 上阵上限 {deploy_max}）之间。\
+                 上界存在的意义是「全队槽位不能超过人头能装下的量」，\
+                 下界存在的意义是「一局至少能穿一件」——写 0 会让装备系统静默失效",
+                slots.per_team, slots.per_god
+            )));
+        }
 
         let battle = self.rules()?.battle;
         let t1_base = self.equipment.pv_by_tier.t1 as f32;

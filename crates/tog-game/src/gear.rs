@@ -1,0 +1,674 @@
+//! 装备接线：把 `config/equipment.ron` 的 20 件成装搬进一局。
+//!
+//! # 这一层之前不存在，而配置层已经完整了
+//!
+//! `docs/18 §6.0b` 的 C 行原文是"`GearSlots` 有结构没消费者"。更准确的说法是
+//! **配置层跑得比游戏层远了一整轮**：20 件装备有声明强度、有加载期对账、
+//! 有条件运行时、有 1140 种的量具待建，而玩家在游戏里一件都穿不上。
+//!
+//! 这种状态的危险不是"功能没做完"，而是**上游会按"它已经能用"来做决定**——
+//! 比如以为装备已经在影响通关率，于是把 `docs/14` 的基线归因给别的东西。
+//!
+//! # 三个必须在这里裁决的问题
+//!
+//! ## 一、一局能穿几件：全队三件，不是每神三件
+//! 配置里原来只有 `slots.per_god: 3`。照着它实现会得到"六尊神各三件"，
+//! 而 `docs/04 §4.3` 的预算表（1,500 淬炼石养三件）、`§4.4` 的装备占比、
+//! `§3.12` 的"20 选 3"全都按全队三件写。**正文里的那个数不在结构里，就没人发现它缺。**
+//! 现在 `slots.per_team` 补上了，`check_equipment` 会验它落在合法区间。
+//!
+//! ## 二、条件定价用「装备自己的腿」，不是「穿戴者的腿」
+//! `tog_core::gear::price` 需要知道输出腿（`Atk` 还是 `Mag`）才能把
+//! "每 4 击 ×2.25" 折成"输出 +31%"。
+//!
+//! 如果按**穿戴者**的腿定价，物理件穿给法师时会发生一件很荒谬的事：
+//! 白值里的 `Atk +35%` 因为法师 `atk = 0` 归零（正确），
+//! 但条件被折成 `Mag +31%` 却全额生效（错误）——
+//! 于是"给错人"反而吃到了它最值钱的那一半。破军会变成法师的毕业装。
+//!
+//! 所以 [`GearPool::standing_for_god`] **不接受 `kind` 参数**：腿从装备的
+//! `target_proto` 里取，写不出错。这条与"百分比白值"是同一个思路——
+//! 把正确性放进签名，而不是放进注释。
+//!
+//! ## 三、`native_gear_bonus` 与 `resonance` 这一轮不接
+//! 两个字段都在配置里，都读得出来，但**都不接线**，各有各的理由：
+//!
+//! - `native_gear_bonus: 0.25`（神系适配 +25%）：一旦生效，装备在适配神系身上
+//!   就值 62.5 PV，`check_equipment` 的"实算 = 声明"当场对不上。要接它，
+//!   得先给"混搭三件 vs 同系共鸣"重新定一条验收线（`docs/04 §5.1` 的目标带
+//!   是共鸣占比 40–60%，而这条线一次都没被量过）。**先接机制再调平衡，
+//!   会让两件事同时不可归因。**
+//! - `resonance`（八条同系共鸣）：八条里只有三条能落地——"全队攻击 +15%"、
+//!   "全队最大生命 +10%"、"全队抗性 +10%"。剩下五条依赖技能系统、回蓝、
+//!   香火获取、敌方攻速，四样东西引擎里都还没有。接三条留五条，
+//!   等于把"共鸣"这个机制做成三条能用、五条静默失效的样子——正是
+//!   `docs/18` 里那 21 条断链的老病。
+//!
+//! 两项都记进 `docs/18` 的断链清单，标明"配置有、引擎无"。
+//!
+//! # 分工
+//! - [`GearPool`] 持有"谁穿着哪件"这一份真值，**不碰 ECS**
+//! - `state::begin_battle` 读它，把 `Standing` 一次性写进 `Stats`、把触发器交给 `Unit`
+//! - `hud` 只读它排版，不重算任何数值
+
+use bevy::prelude::*;
+use tog_config::Config;
+use tog_config::equipment::{GearCfg, GearSlotsCfg};
+use tog_core::gear::{GearTrigger, Standing};
+
+use crate::board::Roster;
+
+/// 一件装备在本局里的状态。
+///
+/// `standing` 与 `triggers` 在构造时就从配置翻译好，运行期零解析：
+/// 它们只会因"配置改了"而变化，而配置在进程生命周期里是常量。
+#[derive(Debug, Clone)]
+pub struct GearEntry {
+    /// 配置原文（名字、目标原型、适配神系、条件原文都在这里）。
+    pub cfg: GearCfg,
+    /// 白值 + 代价 + 条件的等效折算。
+    ///
+    /// 定价用的伤害腿取自 `cfg.target_proto`，与穿戴者无关——理由见本模块
+    /// 文档的第二条。这里不留 `kind` 字段是刻意的：留了就会有人按它去换算，
+    /// 而那正是写错的那个方向。
+    pub standing: Vec<Standing>,
+    /// 条件触发器（给 `Unit::with_gear`）。
+    pub triggers: Vec<GearTrigger>,
+    /// 穿在谁身上（`GodEntry::id`）。`None` 表示还在库存里。
+    pub wearer: Option<u32>,
+}
+
+/// 适配度。只影响提示文案，不影响数值——数值的差异由 `standing` 自己表达。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fit {
+    /// 穿给了它设计时的原型。
+    Native,
+    /// 穿给了别的原型：白值里不相关的那一半会归零，条件也不会换腿。
+    OffProto,
+}
+
+/// 穿戴失败的原因。每条都要能翻成一句人话——玩家点了一下没反应，
+/// 比给一句"穿不上"糟得多。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EquipError {
+    /// 装备下标越界。
+    NoSuchGear,
+    /// 阵容里没有这个 id。
+    NoSuchGod,
+    /// 这件已经被别人穿着。
+    AlreadyWorn(String),
+    /// 该神已穿同名装备（`same_name_stacking = false` 时）。
+    SameName(String),
+    /// 该神的槽位满了。
+    GodFull(u8),
+    /// 全队槽位满了。
+    TeamFull(u8),
+}
+
+impl EquipError {
+    /// 翻成提示语。
+    #[must_use]
+    pub fn message(&self) -> String {
+        match self {
+            Self::NoSuchGear => "没有这件装备".to_string(),
+            Self::NoSuchGod => "这尊神不在阵容里".to_string(),
+            Self::AlreadyWorn(by) => format!("这件正穿在{by}身上，先卸下来"),
+            Self::SameName(n) => format!("同名装备不叠加：{n} 已有一件"),
+            Self::GodFull(n) => format!("该神 {n} 个槽已满"),
+            Self::TeamFull(n) => format!("全队 {n} 件已满，先卸一件"),
+        }
+    }
+}
+
+/// 本局的装备池。
+///
+/// **一件装备只有一个 `wearer` 字段**，所以"同一件被两尊神穿"在结构上写不出来——
+/// 用"每神一个 3 槽数组"的模型就要在 `equip` 里遍历全队查重，查漏一处就是
+/// 一件装备两份属性。
+#[derive(Resource)]
+pub struct GearPool {
+    entries: Vec<GearEntry>,
+}
+
+impl GearPool {
+    /// 从配置构造。20 件全部进库存，无人穿戴。
+    ///
+    /// # Panics
+    /// 装备的 `target_proto` 查不到、或条件不可定价时 panic。
+    /// 两者都是 `Config::validate` 已经拦过的启动期不变量，走到这里只可能是
+    /// 有人改了配置却跳过了校验——那种情况下"带着半份数值开打"比崩溃更糟。
+    #[must_use]
+    pub fn from_config(config: &Config) -> Self {
+        let entries = config
+            .equipment
+            .gear
+            .iter()
+            .map(|g| {
+                let proto = config.combat.prototype(g.target_proto).unwrap_or_else(|| {
+                    panic!("{} 的目标原型 {:?} 不在 combat.ron", g.name, g.target_proto)
+                });
+                let kind = proto.damage.to_kind();
+                let standing = g.standing_pool(kind).unwrap_or_else(|| {
+                    panic!(
+                        "{} 有条件不可定价（check_equipment 本应拦住）：它进不了有 PV 声明的位置",
+                        g.name
+                    )
+                });
+                GearEntry {
+                    cfg: g.clone(),
+                    standing,
+                    triggers: g.triggers(),
+                    wearer: None,
+                }
+            })
+            .collect();
+        Self { entries }
+    }
+
+    /// 全部装备。
+    #[must_use]
+    pub fn entries(&self) -> &[GearEntry] {
+        &self.entries
+    }
+
+    /// 某尊神身上的装备下标，按下标升序。
+    ///
+    /// 升序是刻意的：触发器顺序决定战报顺序，而战报必须可复现。
+    #[must_use]
+    pub fn worn_on(&self, god_id: u32) -> Vec<usize> {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.wearer == Some(god_id))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// 全队已穿件数。
+    #[must_use]
+    pub fn total_worn(&self) -> usize {
+        self.entries.iter().filter(|e| e.wearer.is_some()).count()
+    }
+
+    /// 某尊神的等效加成（白值 + 代价 + 条件折算，全部已按各自装备的腿定价）。
+    ///
+    /// 三件一起返回，交给 [`tog_core::gear::apply_standing`] 做加法池——
+    /// 不是逐件 apply：逐件会退化成乘性，三件 +35% 会变成 ×2.46 而不是 ×2.05。
+    #[must_use]
+    pub fn standing_for_god(&self, god_id: u32) -> Vec<Standing> {
+        let mut out = Vec::new();
+        for i in self.worn_on(god_id) {
+            out.extend_from_slice(&self.entries[i].standing);
+        }
+        out
+    }
+
+    /// 某尊神的全部触发器。
+    #[must_use]
+    pub fn triggers_for_god(&self, god_id: u32) -> Vec<GearTrigger> {
+        let mut out = Vec::new();
+        for i in self.worn_on(god_id) {
+            out.extend_from_slice(&self.entries[i].triggers);
+        }
+        out
+    }
+
+    /// 穿戴。返回适配度；失败时 `self` 不变。
+    ///
+    /// # 检查顺序
+    /// 越界 → 神是否存在 → 是否已被穿 → 同名 → 该神满 → 全队满。
+    /// 顺序不是随意的：玩家点的是"给这尊神穿"，所以"这尊神满了"必须排在
+    /// "全队满了"前面，否则他会去卸别人的装备，而问题出在他正点的那一尊上。
+    pub fn equip(
+        &mut self,
+        gear: usize,
+        god_id: u32,
+        roster: &Roster,
+        slots: &GearSlotsCfg,
+    ) -> Result<Fit, EquipError> {
+        let Some(entry) = self.entries.get(gear) else {
+            return Err(EquipError::NoSuchGear);
+        };
+        let Some(god) = roster.gods.iter().find(|g| g.id == god_id) else {
+            return Err(EquipError::NoSuchGod);
+        };
+        if let Some(by) = entry.wearer {
+            let who = roster
+                .gods
+                .iter()
+                .find(|g| g.id == by)
+                .map_or_else(|| "未知单位".to_string(), |g| g.name.clone());
+            return Err(EquipError::AlreadyWorn(who));
+        }
+        // 同名不叠加。当前 20 件的名字各不相同，这条永远不会触发——
+        // 但它有消费者，是给"以后加第二把破军"准备的护栏，不是死字段。
+        // 与那些躺了两个 schema 的 `effect` 字符串的区别就在这儿：
+        // 那条没人读，这条读了只是数据没撞上。
+        if !slots.same_name_stacking
+            && self
+                .worn_on(god_id)
+                .iter()
+                .any(|&i| self.entries[i].cfg.name == entry.cfg.name)
+        {
+            return Err(EquipError::SameName(entry.cfg.name.clone()));
+        }
+        if self.worn_on(god_id).len() >= usize::from(slots.per_god) {
+            return Err(EquipError::GodFull(slots.per_god));
+        }
+        if self.total_worn() >= usize::from(slots.per_team) {
+            return Err(EquipError::TeamFull(slots.per_team));
+        }
+
+        let fit = if god.proto == entry.cfg.target_proto {
+            Fit::Native
+        } else {
+            Fit::OffProto
+        };
+        self.entries[gear].wearer = Some(god_id);
+        Ok(fit)
+    }
+
+    /// 卸下。返回原穿戴者。
+    ///
+    /// `removable = false` 时由调用方拦——这里不看配置，因为"能不能卸"
+    /// 是规则层的事，`GearPool` 只管记账。调用方是
+    /// [`GearPool::unequip`] 的唯一入口 `gear_hotkeys`，那里读配置。
+    pub fn unequip(&mut self, gear: usize) -> Option<u32> {
+        let entry = self.entries.get_mut(gear)?;
+        entry.wearer.take()
+    }
+
+    /// 把库存里前 `n` 件穿给阵容里前 `n` 尊。
+    ///
+    /// 供 `TOG_AUTO_EQUIP` 用：无头环境里按不了 `G` 键，而"穿了装备的战斗"
+    /// 与"没穿装备的战斗"的差别要能被截图与日志验证。它走的是同一个
+    /// [`Self::equip`]，唯一差别是不经过键盘——所以这条开关能证明链路通，
+    /// 证明不了按键能按。
+    pub fn auto_equip(&mut self, roster: &Roster, slots: &GearSlotsCfg, n: usize) -> usize {
+        let mut worn = 0;
+        for (i, god) in roster.gods.iter().enumerate() {
+            if worn >= n {
+                break;
+            }
+            // 优先挑"适配这尊神原型"的装备，让自动路径穿出来的结果至少像个人样
+            let pick = self
+                .entries
+                .iter()
+                .enumerate()
+                .find(|(_, e)| e.wearer.is_none() && e.cfg.target_proto == god.proto)
+                .map(|(k, _)| k)
+                .or_else(|| self.entries.iter().position(|e| e.wearer.is_none()));
+            let Some(k) = pick else { break };
+            if self.equip(k, god.id, roster, slots).is_ok() {
+                worn += 1;
+            }
+            let _ = i;
+        }
+        worn
+    }
+
+    /// 一尊神身上的装备名，给 HUD 用。没有则返回 `—`。
+    #[must_use]
+    pub fn describe(&self, god_id: u32) -> String {
+        let names: Vec<&str> = self
+            .worn_on(god_id)
+            .iter()
+            .map(|&i| self.entries[i].cfg.name.as_str())
+            .collect();
+        if names.is_empty() {
+            "—".to_string()
+        } else {
+            names.join("·")
+        }
+    }
+}
+
+/// 装备插件：只有键盘交互，没有渲染。
+///
+/// 装备在棋盘上没有模型——20 件挂到六尊神身上会让本就只剩 0.45 格宽的神像
+/// 再叠一层看不清的东西。装备状态走 HUD 文字，与"等级只打到控制台"那一步
+/// （`docs/13 I5`）同一个判断：先让它是**可读的**，再谈好看。
+pub struct GearPlugin;
+
+impl Plugin for GearPlugin {
+    fn build(&self, app: &mut App) {
+        // `auto_equip` 必须挂在 `Startup` 而不是 `Update`：
+        // `TOG_AUTOBATTLE` 会在第一次状态转换时就进战斗，而那发生在任何
+        // `Update` 之前。挂在 `Update` 里的话，自动装备永远晚一拍——
+        // 日志上看着"穿了"，实际上那场战斗是裸装打的。
+        app.add_systems(Startup, (init_pool, auto_equip).chain())
+            .add_systems(Update, gear_hotkeys);
+    }
+}
+
+/// 启动时把配置里的 20 件搬进资源。
+fn init_pool(mut commands: Commands, data: Res<crate::data::GameData>) {
+    let pool = GearPool::from_config(&data.config);
+    println!(
+        "▶ 装备池就绪：{} 件，全队 {} 槽 / 每神 {} 槽",
+        pool.entries().len(),
+        data.config.equipment.slots.per_team,
+        data.config.equipment.slots.per_god
+    );
+    commands.insert_resource(pool);
+}
+
+/// `TOG_AUTO_EQUIP=n`：开局把 n 件穿给阵容里前 n 尊（按原型挑）。
+fn auto_equip(
+    data: Res<crate::data::GameData>,
+    roster: Res<Roster>,
+    pool: Option<ResMut<GearPool>>,
+) {
+    let Ok(n) = std::env::var("TOG_AUTO_EQUIP").map(|s| s.parse::<usize>().unwrap_or(0)) else {
+        return;
+    };
+    if n == 0 {
+        return;
+    }
+    let Some(mut pool) = pool else { return };
+    let worn = pool.auto_equip(&roster, &data.config.equipment.slots, n);
+    println!("▶ TOG_AUTO_EQUIP：自动穿上 {worn} 件");
+    for g in &roster.gods {
+        println!("    {} ← {}", g.name, pool.describe(g.id));
+    }
+}
+
+/// 整备阶段的装备按键：`G` 给选中神穿下一件，`Shift+G` 卸下最后一件。
+///
+/// # 为什么是"穿下一件"而不是"选一件"
+/// 真正的装备选择界面需要卡面（ΔPV、条件、代价），那是 `docs/04 §8 R14`
+/// 要求的"卡面必须标 ΔPV"。在那之前做一个"点开列表 → 挑一件"的界面，
+/// 玩家只能看到 20 个名字，等于在瞎选。
+///
+/// 所以这一步只做**链路**：`G` 证明"穿得上、战斗里生效"，顺序无所谓——
+/// 顺序甚至故意是配置顺序，让玩家知道这不是推荐顺序。
+#[allow(clippy::too_many_arguments)]
+fn gear_hotkeys(
+    keys: Res<ButtonInput<KeyCode>>,
+    state: Res<State<crate::state::AppState>>,
+    data: Res<crate::data::GameData>,
+    roster: Res<Roster>,
+    pool: Option<ResMut<GearPool>>,
+    mut toast: ResMut<crate::cards::Toast>,
+) {
+    use crate::state::AppState;
+    if *state.get() != AppState::Ready {
+        return;
+    }
+    let Some(mut pool) = pool else { return };
+    let slots = &data.config.equipment.slots;
+    let Some(god) = roster.gods.get(roster.selected) else {
+        return;
+    };
+    let god_id = god.id;
+    let god_name = god.name.clone();
+
+    if keys.just_pressed(KeyCode::KeyG) {
+        let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+        if shift {
+            let Some(&last) = pool.worn_on(god_id).last() else {
+                toast.show(format!("{god_name} 身上没有装备"));
+                return;
+            };
+            if !slots.removable {
+                toast.show("本局规则不允许拆卸装备");
+                return;
+            }
+            let name = pool.entries()[last].cfg.name.clone();
+            pool.unequip(last);
+            toast.show(format!("{god_name} 卸下 {name}"));
+            return;
+        }
+
+        // 找下一件没被穿的。全穿完了就绕回第一件——不绕回的话按到第 20 下
+        // 之后按键永久失效，玩家会以为坏了。
+        let next = pool
+            .entries()
+            .iter()
+            .position(|e| e.wearer.is_none())
+            .or_else(|| {
+                // 全都在穿：从头找一件属于这尊神的，先卸掉它再穿
+                pool.worn_on(god_id).first().copied()
+            });
+        let Some(index) = next else {
+            toast.show("20 件都已穿在别人身上，先 Shift+G 卸一件");
+            return;
+        };
+        if pool.entries()[index].wearer.is_some() {
+            pool.unequip(index);
+        }
+        let name = pool.entries()[index].cfg.name.clone();
+        match pool.equip(index, god_id, &roster, slots) {
+            Ok(Fit::Native) => toast.show(format!("{god_name} 穿上 {name}（适配）")),
+            Ok(Fit::OffProto) => {
+                let want = pool.entries()[index].cfg.target_proto.name();
+                toast.show(format!("{god_name} 穿上 {name}（本是{want}件，收益打折）"))
+            }
+            Err(err) => toast.show(err.message()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::prelude::Color;
+    use tog_config::combat::ProtoKeyCfg;
+
+    use crate::board::GodEntry;
+
+    fn slots(per_god: u8, per_team: u8) -> GearSlotsCfg {
+        GearSlotsCfg {
+            per_god,
+            per_team,
+            mixed_allowed: true,
+            same_name_stacking: false,
+            removable: true,
+            forge_irreversible: true,
+        }
+    }
+
+    /// 用真实配置构造池子——装备数值是配置的属性，夹具另写一份等于测了个假系统。
+    fn pool() -> GearPool {
+        GearPool::from_config(&crate::data::GameData::load().expect("配置可加载").config)
+    }
+
+    fn god(id: u32, proto: ProtoKeyCfg) -> GodEntry {
+        GodEntry {
+            id,
+            name: format!("神{id}"),
+            pantheon: crate::board::PantheonView {
+                id: "Confucian".to_string(),
+                name: "儒".to_string(),
+                color: Color::WHITE,
+            },
+            proto,
+            level: 1,
+            row: 0,
+            col: u8::try_from(id).unwrap_or(0),
+        }
+    }
+
+    fn roster(protos: &[ProtoKeyCfg]) -> Roster {
+        let mut r = Roster::empty(protos.len());
+        for (i, &p) in protos.iter().enumerate() {
+            r.deploy(god(u32::try_from(i).unwrap_or(0) + 1, p));
+        }
+        r
+    }
+
+    /// 找一件目标原型是 `proto` 的装备。
+    fn gear_for(p: &GearPool, proto: ProtoKeyCfg) -> usize {
+        p.entries()
+            .iter()
+            .position(|e| e.cfg.target_proto == proto)
+            .expect("配置里必然有这个原型的装备")
+    }
+
+    /// 三件上限是真上限。两道上限同时触顶时，**报的是该神满，不是全队满**——
+    /// 玩家点的是"给这尊神穿"，说"全队满了"会让他去卸别人的装备，
+    /// 而问题出在他正点的那一尊上。
+    #[test]
+    fn 三件上限是真上限() {
+        let mut p = pool();
+        let r = roster(&[ProtoKeyCfg::Warrior, ProtoKeyCfg::Tank]);
+        let s = slots(3, 3);
+        let id = r.gods[0].id;
+        for _ in 0..3 {
+            let i = p.entries().iter().position(|e| e.wearer.is_none()).unwrap();
+            p.equip(i, id, &r, &s).expect("前三件应当穿得上");
+        }
+        let i = p.entries().iter().position(|e| e.wearer.is_none()).unwrap();
+        assert_eq!(p.equip(i, id, &r, &s), Err(EquipError::GodFull(3)));
+        // 换一尊神：这尊神有槽，但全队已经三件了
+        let other = r.gods[1].id;
+        assert_eq!(p.equip(i, other, &r, &s), Err(EquipError::TeamFull(3)));
+        assert_eq!(p.total_worn(), 3);
+    }
+
+    /// 同一件不能穿给两个人。这条由结构（唯一 `wearer`）保证，
+    /// 但结构保证的东西也要有断言——否则改天有人把 `wearer` 换成 `Vec` 没人知道。
+    #[test]
+    fn 一件装备只有一个主人() {
+        let mut p = pool();
+        let r = roster(&[ProtoKeyCfg::Warrior, ProtoKeyCfg::Tank]);
+        let s = slots(3, 3);
+        let w = gear_for(&p, ProtoKeyCfg::Warrior);
+        p.equip(w, r.gods[0].id, &r, &s).expect("第一次穿得上");
+        assert_eq!(
+            p.equip(w, r.gods[1].id, &r, &s),
+            Err(EquipError::AlreadyWorn("神1".to_string()))
+        );
+        assert_eq!(p.worn_on(r.gods[1].id).len(), 0, "失败时不能留下痕迹");
+    }
+
+    #[test]
+    fn 卸下来还能再穿给别人() {
+        let mut p = pool();
+        let r = roster(&[ProtoKeyCfg::Warrior, ProtoKeyCfg::Tank]);
+        let s = slots(3, 3);
+        let w = gear_for(&p, ProtoKeyCfg::Warrior);
+        p.equip(w, r.gods[0].id, &r, &s).unwrap();
+        assert_eq!(p.unequip(w), Some(r.gods[0].id));
+        assert_eq!(p.total_worn(), 0);
+        p.equip(w, r.gods[1].id, &r, &s).expect("卸下后应当能换人");
+        assert_eq!(p.worn_on(r.gods[1].id), vec![w]);
+    }
+
+    /// 每神上限独立于全队上限：per_god=1 / per_team=3 时，
+    /// 第二件穿给同一尊神必须报"该神满"，而不是"全队满"。
+    #[test]
+    fn 每神上限先于全队上限报错() {
+        let mut p = pool();
+        let r = roster(&[ProtoKeyCfg::Warrior]);
+        let s = slots(1, 3);
+        let id = r.gods[0].id;
+        let a = p.entries().iter().position(|e| e.wearer.is_none()).unwrap();
+        p.equip(a, id, &r, &s).unwrap();
+        let b = p.entries().iter().position(|e| e.wearer.is_none()).unwrap();
+        assert_eq!(p.equip(b, id, &r, &s), Err(EquipError::GodFull(1)));
+    }
+
+    /// **物理件穿给法师，法强一分不涨。**
+    ///
+    /// 这是这一层最容易写错的一处：如果条件按穿戴者的腿定价，
+    /// "每 4 击 ×2.25" 会折成 `Mag +31%`，于是破军变成法师的毕业装——
+    /// 而它的白值 `Atk +35%` 在法师身上其实一分不值。
+    #[test]
+    fn 物理件给法师不涨法强() {
+        let mut p = pool();
+        let r = roster(&[ProtoKeyCfg::Mage]);
+        let s = slots(3, 3);
+        let w = gear_for(&p, ProtoKeyCfg::Warrior);
+        p.equip(w, r.gods[0].id, &r, &s)
+            .expect("规则上允许，只是弱");
+        let st = p.standing_for_god(r.gods[0].id);
+        assert!(
+            st.iter().all(|m| m.stat != tog_core::gear::GearStat::Mag),
+            "物理件的任何一条都不该折成法强，实际 {st:?}"
+        );
+        // 而生命那一半照常生效——它不是"废装备"，只是给错了人
+        assert!(
+            st.iter()
+                .any(|m| m.stat == tog_core::gear::GearStat::Hp && m.pct > 0.0),
+            "生命白值应当仍然生效"
+        );
+    }
+
+    /// 三件的百分比走加法池，不是逐件相乘。改回乘性这条会从 ×2.05 变 ×2.46。
+    #[test]
+    fn 三件的同属性百分比相加() {
+        let mut p = pool();
+        let r = roster(&[ProtoKeyCfg::Warrior]);
+        let s = slots(3, 3);
+        let id = r.gods[0].id;
+        for _ in 0..3 {
+            let i = p.entries().iter().position(|e| e.wearer.is_none()).unwrap();
+            p.equip(i, id, &r, &s).unwrap();
+        }
+        let st = p.standing_for_god(id);
+        let hp: f32 = st
+            .iter()
+            .filter(|m| m.stat == tog_core::gear::GearStat::Hp)
+            .map(|m| m.pct)
+            .sum();
+        let base = tog_core::combat::Stats {
+            atk: 0.0,
+            mag: 0.0,
+            max_hp: 1000.0,
+            def: 0.0,
+            res: 0.0,
+            atk_speed: 0.0,
+            crit_rate: 0.0,
+            crit_dmg: 0.0,
+            pen: 0.0,
+        };
+        let got = tog_core::gear::apply_standing(base, &st);
+        assert!(
+            (got.max_hp - 1000.0 * (1.0 + hp)).abs() < 0.01,
+            "应当是 1000×(1+{hp}) = {}，实际 {}",
+            1000.0 * (1.0 + hp),
+            got.max_hp
+        );
+        assert!(hp.gt(&0.0), "三件总有生命白值，否则这条测了个空");
+    }
+
+    #[test]
+    fn 条件触发器随装备一起进来() {
+        let mut p = pool();
+        let r = roster(&[ProtoKeyCfg::Warrior]);
+        let s = slots(3, 3);
+        let w = gear_for(&p, ProtoKeyCfg::Warrior);
+        p.equip(w, r.gods[0].id, &r, &s).unwrap();
+        assert!(
+            !p.triggers_for_god(r.gods[0].id).is_empty(),
+            "战士件的核心是条件，触发器没跟着进来等于只穿了一半"
+        );
+        assert!(p.triggers_for_god(r.gods[0].id).len() <= 2, "单件最多两条");
+    }
+
+    /// 适配度只影响文案，不影响数值——但文案要说对。
+    #[test]
+    fn 适配度按目标原型判定() {
+        let mut p = pool();
+        let r = roster(&[ProtoKeyCfg::Warrior, ProtoKeyCfg::Mage]);
+        let s = slots(3, 3);
+        let w = gear_for(&p, ProtoKeyCfg::Warrior);
+        assert_eq!(p.equip(w, r.gods[0].id, &r, &s), Ok(Fit::Native));
+        p.unequip(w);
+        assert_eq!(p.equip(w, r.gods[1].id, &r, &s), Ok(Fit::OffProto));
+    }
+
+    #[test]
+    fn 不存在的装备与神都有话说() {
+        let mut p = pool();
+        let r = roster(&[ProtoKeyCfg::Warrior]);
+        let s = slots(3, 3);
+        assert_eq!(
+            p.equip(999, r.gods[0].id, &r, &s),
+            Err(EquipError::NoSuchGear)
+        );
+        assert_eq!(p.equip(0, 999, &r, &s), Err(EquipError::NoSuchGod));
+        assert_eq!(p.unequip(999), None);
+    }
+}

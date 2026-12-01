@@ -2650,6 +2650,13 @@ fn main() {
         run_gear_scan();
         return;
     }
+    // 20 选 3 穷举：装备"各有其用"的验收量具。
+    if let Some(arg) = std::env::args().nth(1)
+        && (arg == "gear-pick" || arg == "pick")
+    {
+        run_gear_pick();
+        return;
+    }
     // 棋手层：只跑体力分配，不跑战斗，也不跑 ⓪–⑧ 流水线。
     if let Some(arg) = std::env::args().nth(1)
         && (arg == "pilot" || arg == "pilot-sim")
@@ -3539,4 +3546,305 @@ fn run_gear_proc() {
     println!("  · 状态族的极差是它的真实代价：同一件装备在坦克和刺客身上覆盖的时段不同");
     println!("  · 纯百分比白值（白值+30%）的极差应最小，这是 B 阶段跨原型跨度的解药");
     println!("{}", "═".repeat(96));
+}
+
+/// 20 选 3 穷举：`docs/18 §6.0b` C 行的验收量具。
+///
+/// # 这条验收线原来是什么、为什么不能用
+/// B 阶段把验收写成"跨度 ≤40%"，C 阶段发现那个口径是错的（见 `docs/18 §6.5` 第 2 条），
+/// 改成"穷举 20 选 3，最优解集中度 < 50%"。
+///
+/// 但"集中度"这三个字落到代码上是什么，之前没人定义过。定义它的时候会遇到一个
+/// 反直觉的陷阱：**如果 20 件强度完全一样，所有组合的得分也会完全一样，
+/// 那时"前 3 名占总优势的比例"会退化成浮点噪声，看起来极低——一个坏指标会
+/// 长得像好消息。** 所以这里必须同时报"区分度"（最优与最差的差）：
+/// 没有区分度的"分散"不是多解，是没得选。
+///
+/// # 场景
+/// - 阵容：六原型各一尊，同一 PV。**必须是六原型**：20 件装备分属六条腿，
+///   只用三系默认阵容（`Roster::from_config` 只有 Support/Tank/Mage）的话，
+///   7 件物理件找不到落点，量出来的"集中度"里有一半是"阵容没这个人"。
+/// - 落位：每件装备穿给 `target_proto` 对应的那尊神。这不是"玩家最优分配"，
+///   是**卡面写谁就穿给谁**——玩家的自然行为。测的是"按卡面穿，20 件是否各有其用"。
+/// - 敌人：三个战士，系数自动标定到"裸装 ≈ −30 分"。
+///   标定不能手调：换一次配置就得重调，量具就不可复现了。
+///
+/// # 得分
+/// `玩家剩余血% − 敌方剩余血%`，范围 −100..+100。
+/// 不用胜负（二值太粗，绝大多数组合都赢），也不只看自己剩多少
+/// （"打得更快"和"扛得更久"都是装备的功劳，只看自己会漏掉输出件）。
+fn run_gear_pick() {
+    use tog_config::combat::ProtoKeyCfg;
+    use tog_core::combat::{DamageKind, Stats};
+    use tog_core::gear::{Standing, apply_standing};
+
+    /// 每尊神的 PV。与 `docs/04 §4.4` 的「Lv 300」一档对齐。
+    const PV: f32 = 320.0;
+    /// 等级。只影响碾压判定，六尊同等级，不构成差异。
+    const LEVEL: u16 = 300;
+    /// 裸装的标定目标：输得比较明显但没全灭，装备才有发挥空间。
+    const BARE_TARGET: f32 = -30.0;
+
+    let cfg = CONFIG.get().expect("配置已初始化");
+    let battle = rules().battle;
+    let gear = &cfg.equipment.gear;
+    let keys = ProtoKeyCfg::ALL;
+
+    // 装备的等效加成，按**装备自己的腿**定价——与 `tog-game::gear` 同一条口径。
+    // 若按穿戴者的腿定价，物理件给法师会把"每 4 击 ×2.25"折成法强，
+    // 于是破军成了法师毕业装（见 `crates/tog-game/src/gear.rs` 文档第二条）。
+    let pools: Vec<Vec<Standing>> = gear
+        .iter()
+        .map(|g| {
+            let kind = cfg
+                .combat
+                .prototype(g.target_proto)
+                .expect("原型存在")
+                .damage
+                .to_kind();
+            g.standing_pool(kind).expect("check_equipment 已验过可定价")
+        })
+        .collect();
+
+    let bases: Vec<(Stats, DamageKind)> = keys
+        .iter()
+        .map(|&k| {
+            // `prototype_model` 而不是 `prototype`：前者是规则侧的模型，
+            // 能把 PV 换成属性向量（同一 PV、不同形状），后者只是配置原文。
+            let p = cfg.combat.prototype_model(k).expect("原型存在");
+            (p.stats(PV), p.kind())
+        })
+        .collect();
+
+    let slot_of = |p: ProtoKeyCfg| keys.iter().position(|&k| k == p);
+
+    // 一场战斗的得分。`combo` 是装备下标，`k` 是敌人系数。
+    let fight = |combo: &[usize], k: f32, n_foe: usize, foe: ProtoKeyCfg| -> f32 {
+        let mut per_god: Vec<Vec<Standing>> = vec![Vec::new(); keys.len()];
+        for &g in combo {
+            if let Some(i) = slot_of(gear[g].target_proto) {
+                per_god[i].extend_from_slice(&pools[g]);
+            }
+        }
+
+        let mut units = Vec::with_capacity(keys.len() + n_foe);
+        for (i, (base, kind)) in bases.iter().enumerate() {
+            let stats = apply_standing(*base, &per_god[i]);
+            let (row, col) = PLAYER_POS[i.min(PLAYER_POS.len() - 1)];
+            units.push(
+                Unit::new(
+                    u32::try_from(i).unwrap_or(0) + 1,
+                    Side::Player,
+                    LEVEL,
+                    stats,
+                    BoardPos::new(row, col),
+                )
+                .with_damage_kind(*kind),
+            );
+        }
+        // 敌人 PV 与玩家同级再乘系数 k。**乘在 PV 上**而不是事后改 atk/hp：
+        // `stats(pv)` 里攻击和生命是同一个 PV 的两条腿，单独放大 atk 会破坏
+        // 原型的形状，量出来的就不是"更强的战士"。
+        let model = cfg.combat.prototype_model(foe).expect("敌方原型存在");
+        let st = model.stats(PV * k);
+        for j in 0..n_foe {
+            let (row, col) = enemy_pos(j);
+            units.push(
+                Unit::new(
+                    u32::try_from(j).unwrap_or(0) + 100,
+                    Side::Enemy,
+                    LEVEL,
+                    st,
+                    BoardPos::new(row, col),
+                )
+                .with_damage_kind(model.kind()),
+            );
+        }
+
+        let mut b = Battle::new(units, battle);
+        b.run_to_end();
+        b.hp_ratio(Side::Player) * 100.0 - b.hp_ratio(Side::Enemy) * 100.0
+    };
+
+    // 三个场景，不是一个。
+    //
+    // `run_gear_proc` 已经交过一次学费：沙包局里"扛得更久"一律为零，
+    // 拿它给保命装定价只量到零。这里是同一个病的另一个形状——
+    // 六打三的时候每个人挨的伤害被摊薄，生存件的收益天然被稀释，
+    // 只报这一个场景就等于宣布"10 件生存装都是废件"。
+    //
+    // 三个场景的分工：
+    //   三战士 —— 真实游戏的阵容（六打三），快节奏，输出为王
+    //   六战士 —— 压迫局，每个人都在挨打，生存才有位置
+    //   三法师 —— 打 res 而不是 def，考验抗性腿与法系防御件
+    //   三坦克 —— **打不完**：血厚、出手慢，45 秒到点判血量比。
+    //             这一场景存在的理由只有一个：它是 EHP 真正成为胜负开关的地方。
+    //             如果生存件在这里都翻不了正，那"加血没人要"就不是场景偏置，是定论。
+    let scenarios: [(&str, usize, ProtoKeyCfg); 4] = [
+        ("三战士（六打三·真实阵容）", 3, ProtoKeyCfg::Warrior),
+        ("六战士（压迫局·人人挨打）", 6, ProtoKeyCfg::Warrior),
+        ("三法师（法术腿·打 res）", 3, ProtoKeyCfg::Mage),
+        ("三坦克（打不完·判血量比）", 3, ProtoKeyCfg::Tank),
+    ];
+
+    let n = gear.len();
+    println!();
+    println!("{}", "═".repeat(108));
+    println!(
+        "装备选择 · 20 选 3 穷举（{} 种组合）· 六原型阵容各一尊，PV {PV:.0}",
+        n * (n - 1) * (n - 2) / 6
+    );
+    println!("  得分 = 玩家剩余血% − 敌方剩余血%（−100 全灭，+100 全歼）");
+    println!("  落位 = 按卡面的 `target_proto` 穿给对应原型（玩家的自然行为，不是最优分配）");
+    println!("{}", "═".repeat(108));
+
+    for (sname, n_foe, foe) in scenarios {
+        // 标定敌人系数：每个场景各自标，因为敌人数量与原型都不同。
+        // 标定不能手调——换一次配置就得重调，量具就不可复现了。
+        let mut k_best = 1.0f32;
+        let mut gap_best = f32::MAX;
+        let mut k = 0.4f32;
+        while k <= 8.0 {
+            let d = (fight(&[], k, n_foe, foe) - BARE_TARGET).abs();
+            if d < gap_best {
+                gap_best = d;
+                k_best = k;
+            }
+            k += 0.05;
+        }
+        let bare = fight(&[], k_best, n_foe, foe);
+
+        let mut rows: Vec<(f32, [usize; 3])> = Vec::new();
+        for a in 0..n {
+            for b in (a + 1)..n {
+                for c in (b + 1)..n {
+                    rows.push((fight(&[a, b, c], k_best, n_foe, foe), [a, b, c]));
+                }
+            }
+        }
+        rows.sort_by(|x, y| y.0.total_cmp(&x.0));
+
+        let best = rows[0].0;
+        let worst = rows[rows.len() - 1].0;
+        let median = rows[rows.len() / 2].0;
+
+        println!();
+        println!("【{sname}】敌人系数 k = {k_best:.2}（裸装 {bare:+.1}）");
+        println!(
+            "  最优 {:+.1} · 中位 {:+.1} · 最差 {:+.1} · 区分度 {:.1}pp",
+            best,
+            median,
+            worst,
+            best - worst
+        );
+
+        // ── 单件边际贡献 ──
+        // 这是"这件有用吗"最稳的一个数：含它的 171 种组合平均分，减去不含它的 969 种。
+        // 直接看"哪件出现次数多"会被组合之间的相关性骗到（三件往往在同一批里）。
+        let mut marg: Vec<(usize, f32)> = Vec::new();
+        for j in 0..n {
+            let (mut in_sum, mut in_n) = (0.0f64, 0u32);
+            let (mut out_sum, mut out_n) = (0.0f64, 0u32);
+            for (s, combo) in &rows {
+                if combo.contains(&j) {
+                    in_sum += f64::from(*s);
+                    in_n += 1;
+                } else {
+                    out_sum += f64::from(*s);
+                    out_n += 1;
+                }
+            }
+            let m = in_sum / f64::from(in_n.max(1)) - out_sum / f64::from(out_n.max(1));
+            marg.push((j, m as f32));
+        }
+        let mut ranked = marg;
+        ranked.sort_by(|x, y| y.1.total_cmp(&x.1));
+        let top: Vec<String> = ranked
+            .iter()
+            .take(3)
+            .map(|(j, m)| format!("{}({m:+.1})", gear[*j].name))
+            .collect();
+        let bot: Vec<String> = ranked
+            .iter()
+            .rev()
+            .take(3)
+            .map(|(j, m)| format!("{}({m:+.1})", gear[*j].name))
+            .collect();
+        let spread = ranked[0].1 - ranked[ranked.len() - 1].1;
+        println!("  边际最强 {}", top.join("  "));
+        println!("  边际最弱 {}", bot.join("  "));
+        println!("  边际极差 {spread:.1}pp");
+
+        // ── A 档：得分在最优 3pp 之内的组合 ──
+        // 3pp 血线大约是"一格血"的量级：小于它的差别玩家感知不到，
+        // 大于它的才是真差距。所以"能不能进 A 档"比"排第几名"更接近体感。
+        let band = 3.0f32;
+        let a: Vec<&[usize; 3]> = rows
+            .iter()
+            .filter(|(s, _)| best - s <= band)
+            .map(|(_, c)| c)
+            .collect();
+        let mut use_count = vec![0u32; n];
+        for combo in &a {
+            for &j in combo.iter() {
+                use_count[j] += 1;
+            }
+        }
+        let rate: Vec<f32> = (0..n)
+            .map(|j| (f64::from(use_count[j]) / (a.len().max(1) as f64) * 100.0) as f32)
+            .collect();
+        let must = rate.iter().filter(|&&r| r >= 80.0).count();
+        let useful = rate.iter().filter(|&&r| r >= 20.0).count();
+        let dead: Vec<&str> = (0..n)
+            .filter(|&j| rate[j] < 5.0)
+            .map(|j| gear[j].name.as_str())
+            .collect();
+        println!(
+            "  A 档 {} 种（最优 {band:.0}pp 内）· 必穿 {must} 件 · 有用 {useful}/20 件",
+            a.len()
+        );
+        println!(
+            "  废件 {} 件：{}",
+            dead.len(),
+            if dead.is_empty() {
+                "—".to_string()
+            } else {
+                dead.join(" ")
+            }
+        );
+
+        let names = |c: &[usize; 3]| -> String {
+            c.iter()
+                .map(|&j| gear[j].name.as_str())
+                .collect::<Vec<_>>()
+                .join(" + ")
+        };
+        println!("  前三  {}", names(&rows[0].1));
+        if rows.len() > 1 {
+            println!("        {}", names(&rows[1].1));
+        }
+        println!("  最差  {}", names(&rows[rows.len() - 1].1));
+
+        // ── 集中度（保留，但明确它单独不能当验收线）──
+        let adv: Vec<f32> = rows.iter().map(|(s, _)| (s - bare).max(0.0)).collect();
+        let total: f32 = adv.iter().sum();
+        let head3 = if total <= 0.0 {
+            0.0
+        } else {
+            adv.iter().take(3).sum::<f32>() / total * 100.0
+        };
+        println!("  前 3 名占正优势 {head3:.1}%（1140 种里前 3 只占 0.26%，天然就低）");
+    }
+
+    println!();
+    println!("{}", "─".repeat(108));
+    println!("  读法：");
+    println!("  · 「集中度」不能单独当验收线：1140 种组合里前 3 名只占 0.26%，这个数天生就低。");
+    println!("    它低只说明「优势分散」，不说明「20 件各有其用」——必须与区分度、废件数一起读。");
+    println!("  · 「区分度」小 = 选什么都一样，那是没得选，不是多解。");
+    println!("  · 「废件」比「必穿件」更值得看：一件装备在三个场景里都进不了 A 档，");
+    println!("    它连陪跑都不是，而卡面上它写着 50 PV。");
+    println!("  · 三个场景要横向看：只在某一个场景里为负的件，是场景偏置；");
+    println!("    三个场景都为负，才是真的没人要。");
+    println!("{}", "═".repeat(108));
 }

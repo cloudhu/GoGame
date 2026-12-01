@@ -27,7 +27,10 @@ fn 全部十个文件都能加载() {
     assert_eq!(c.economy.schema_version, 2);
     // v2：GearCfg 从 `stat + t1` 换成 `target_proto + mods[]`，pv_t1 变成
     // 需要逐件对账的声明。旧配置读不进新代码（缺 target_proto / mods）。
-    assert_eq!(c.equipment.schema_version, 3);
+    // v3：白值百分比化 + 条件结构化（删 effect/effect2 两个字符串）。
+    // v4：`slots` 补 `per_team`——文档里到处写"一局三件"，但结构里只有 per_god，
+    //     照着它实现会得到"六神各三件 = 18 个位置"，取舍与量具同时失效。
+    assert_eq!(c.equipment.schema_version, 4);
     assert_eq!(c.factions.schema_version, 2);
     assert_eq!(c.meta.schema_version, 1);
     assert_eq!(c.pilot.schema_version, 1);
@@ -1090,4 +1093,68 @@ fn 每件装备的条件都能翻译成引擎触发器() {
         let state = tog_core::gear::GearState::new(ts);
         assert!(state.is_empty() == g.cond.is_empty());
     }
+}
+
+/// 全队槽位必须小于库存：不然"选三件"变成了"全部穿上还差两个位置"。
+///
+/// 这条不是算术检查，是**取舍检查**。`docs/18 §6.0b` C 行的验收要穷举 20 选 3，
+/// 而 20 选 3 只有意义的前提是 3 < 20 且 3 远小于 20。
+/// 如果哪天有人把 per_team 调到 18（"六神各三件"的另一种写法），
+/// 组合数还是 1140，但它描述的已经不是同一件事了——玩家没有选择，
+/// 只是按顺序把槽填满。
+#[test]
+fn 全队槽位必须真能构成取舍() {
+    let c = config();
+    let s = &c.equipment.slots;
+    assert!(
+        usize::from(s.per_team) < c.equipment.gear.len(),
+        "全队 {} 槽 vs {} 件库存：槽位不少于库存等于没有选择",
+        s.per_team,
+        c.equipment.gear.len()
+    );
+    assert!(
+        usize::from(s.per_team) >= 1,
+        "全队槽位为 0 会让整个装备系统静默失效"
+    );
+    // 上界：人头装得下的量。写 18 的第二条理由是它超过 6 尊神 × 3 槽没有意义。
+    let cap = u32::from(s.per_god) * u32::from(c.rooms.board.max_deployed);
+    assert!(
+        u32::from(s.per_team) <= cap,
+        "全队 {} 槽超过「每神 {} × 上阵上限 {}」= {cap}",
+        s.per_team,
+        s.per_god,
+        c.rooms.board.max_deployed
+    );
+}
+
+/// 六原型每个都要有装备可穿。
+///
+/// 装备的 `target_proto` 是**坐标系**，不是标签：物理件落到法师身上，白值里
+/// 那一半会安静地归零。所以"某个原型只有 1 件装备"不是审美问题，
+/// 是那个原型的神在整个装备层里只有一个选择。
+#[test]
+fn 六原型都有足够的装备落点() {
+    let c = config();
+    use std::collections::BTreeMap;
+    let mut by_proto: BTreeMap<String, usize> = BTreeMap::new();
+    for g in &c.equipment.gear {
+        *by_proto
+            .entry(g.target_proto.name().to_string())
+            .or_default() += 1;
+    }
+    assert_eq!(by_proto.len(), 6, "六原型应各有着落，实际 {by_proto:?}");
+    for (proto, n) in &by_proto {
+        assert!(
+            *n >= 2,
+            "{proto} 只有 {n} 件装备：那个原型的神在装备层只有一个选择"
+        );
+    }
+    // 任何原型都不该占掉三分之一以上。当前最多的是坦克 5 件，
+    // 而 20 件的 30% 是 6——留一格余量，是因为"再多一件坦克装"
+    // 意味着装备层开始向一个原型倾斜，那时"穿给谁"就不再是决策。
+    let most = by_proto.values().copied().max().unwrap_or(0);
+    assert!(
+        most * 3 <= c.equipment.gear.len(),
+        "最多的原型有 {most} 件，超过 20 件的三分之一：装备层在向一个原型倾斜"
+    );
 }

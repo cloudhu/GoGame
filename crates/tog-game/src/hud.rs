@@ -24,6 +24,7 @@ use tog_core::combat::Side;
 
 use crate::board::{GodEntry, Roster};
 use crate::data::GameData;
+use crate::gear::GearPool;
 use crate::state::{AppState, BattleLog, BattleSession, TurnPhase};
 
 /// 中文字体族回退链。前两款 Windows 自带，后两款覆盖 macOS / Linux 常见发行版。
@@ -238,6 +239,7 @@ fn setup_hud(mut commands: Commands) {
 fn refresh_hud(
     data: Res<GameData>,
     roster: Res<Roster>,
+    gear: Option<Res<GearPool>>,
     log: Res<BattleLog>,
     state: Res<State<AppState>>,
     phase: Option<Res<State<TurnPhase>>>,
@@ -277,7 +279,7 @@ fn refresh_hud(
     // 分阶段给提示：交战中还挂着"点击布阵"，玩家会以为战斗里也能补人。
     let hint = match state.get() {
         AppState::Ready => {
-            "点击手牌 → 点己方格布阵 · Enter 放首位 · 点单位撤下 · 空格 开战 · B 商店 · F 刷新 · A 买卡"
+            "点击手牌 → 点己方格布阵 · Enter 放首位 · G 穿装备 / Shift+G 卸下 · 空格 开战 · B 商店"
         }
         AppState::Battle => "交战中 · 空格 继续",
         AppState::Reward => "空格 进入下一回合（体力 +3）",
@@ -294,12 +296,16 @@ fn refresh_hud(
         |g| {
             (
                 format!("{}（{}系）", g.name, g.pantheon.name),
-                god_card(g, rules),
+                god_card(g, rules, gear.as_deref()),
             )
         },
     );
 
     // ③ 全队
+    //
+    // 装备名跟着神名一起列，每神一行。**不另开一块"装备区"**：
+    // 装备的价值是"这尊神变强了多少"，脱离神去单独看一张装备表，
+    // 玩家就得自己在脑子里做一次配对——而配对正是他刚才做的决定。
     let mut team = format!("全队 {}/{}\n", roster.gods.len(), roster.capacity);
     for (i, g) in roster.gods.iter().enumerate() {
         // 用 ASCII 的 `>` 而不是 `▶`：后者会被系统按彩色 emoji 渲染，在深色面板上很刺眼。
@@ -311,6 +317,12 @@ fn refresh_hud(
             rules.level.mult(g.level),
             rules.grades.name(g.level)
         ));
+        if let Some(pool) = gear.as_deref() {
+            let worn = pool.describe(g.id);
+            if worn != "—" {
+                team.push_str(&format!("    └ {worn}\n"));
+            }
+        }
     }
 
     // ④ 战报
@@ -351,7 +363,7 @@ fn pad_display(s: &str, width: usize) -> String {
 }
 
 /// 选中神祇的详情卡。数字与档位名全部来自配置，这里只排版。
-fn god_card(g: &GodEntry, rules: &Rules) -> String {
+fn god_card(g: &GodEntry, rules: &Rules, gear: Option<&GearPool>) -> String {
     let next = rules
         .grades
         .tiers()
@@ -362,8 +374,39 @@ fn god_card(g: &GodEntry, rules: &Rules) -> String {
         || "已至上限".to_string(),
         |lv| format!("距下一质变还差 {} 级", lv - g.level),
     );
+    // 装备块：列出了几件、分别是什么、以及"这件本来是给谁的"。
+    //
+    // 最后一项是这一版最要紧的提示。装备穿错原型不会报错——白值里不相关的
+    // 那一半只是安静地归零（`gear.rs` 的「物理件给法师不涨法强」）——
+    // 而"安静地没用"正是玩家最难自己发现的那类错误。
+    let gear_block = gear.map_or_else(
+        || "装备    —".to_string(),
+        |pool| {
+            let worn = pool.worn_on(g.id);
+            if worn.is_empty() {
+                return "装备    —（G 穿一件）".to_string();
+            }
+            let lines: Vec<String> = worn
+                .iter()
+                .map(|&i| {
+                    let e = &pool.entries()[i];
+                    let fit = if e.cfg.target_proto == g.proto {
+                        "适配"
+                    } else {
+                        "不适配"
+                    };
+                    format!(
+                        "\n        {}（{}件·{fit}）",
+                        e.cfg.name,
+                        e.cfg.target_proto.name()
+                    )
+                })
+                .collect();
+            format!("装备    {}{}", worn.len(), lines.concat())
+        },
+    );
     format!(
-        "等级    {}\n原型    {}\n质变    {}\n倍率    ×{:.2}\n词条槽  {}\n阵位    {} 排 {} 列\n\n{}",
+        "等级    {}\n原型    {}\n质变    {}\n倍率    ×{:.2}\n词条槽  {}\n阵位    {} 排 {} 列\n{}\n\n{}",
         g.level,
         g.proto.name(),
         rules.grades.name(g.level),
@@ -371,6 +414,7 @@ fn god_card(g: &GodEntry, rules: &Rules) -> String {
         rules.grades.tag_slots(g.level),
         g.row + 1,
         g.col + 1,
+        gear_block,
         to_next
     )
 }
