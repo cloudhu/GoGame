@@ -363,8 +363,9 @@ fn god_card(g: &GodEntry, rules: &Rules) -> String {
         |lv| format!("距下一质变还差 {} 级", lv - g.level),
     );
     format!(
-        "等级    {}\n质变    {}\n倍率    ×{:.2}\n词条槽  {}\n阵位    {} 排 {} 列\n\n{}",
+        "等级    {}\n原型    {}\n质变    {}\n倍率    ×{:.2}\n词条槽  {}\n阵位    {} 排 {} 列\n\n{}",
         g.level,
+        g.proto.name(),
         rules.grades.name(g.level),
         rules.level.mult(g.level),
         rules.grades.tag_slots(g.level),

@@ -231,6 +231,8 @@ fn begin_battle(
         return;
     };
 
+    // 敌人走基准向量：PV 100 = 无原型的那一组属性。敌人没有"原型"这个概念，
+    // 它是按房间数值生成的，给它套原型等于凭空给它性格。
     let model = PowerModel::new(rules.base_stats);
     let mut units = Vec::with_capacity(6 + 3);
     let last_local_row = shape.rows_per_side().saturating_sub(1);
@@ -240,16 +242,27 @@ fn begin_battle(
     let sum: f32 = mults.iter().sum::<f32>().max(1e-6);
     for (i, god) in roster.gods.iter().enumerate() {
         let pv = team_pv * mults[i] / sum;
-        units.push(Unit::new(
-            u32::try_from(i).unwrap_or(0) + 1,
-            Side::Player,
-            god.level,
-            model.stats(pv),
-            // 阵位的唯一真相在 `Roster`（`board.rs` 的 `ROSTER_SEATS`）里，
-            // 这里不再维护第二张表——两张表迟早有一张忘记改，
-            // 症状是"画面上站这儿、战斗里打那儿"，最难查的一类错。
-            BoardPos::new(god.row.min(last_local_row), god.col.min(last_col)),
-        ));
+        // 每尊神用自己的原型换算：**同一个 PV，不同的形状**。
+        // 战士把 PV 摊成攻+血+防，法师全压在法强上——所以"6 尊神数值不同"
+        // 不需要 6 套数值表，只需要 6 个原型向量。
+        let proto = data
+            .config
+            .combat
+            .prototype_model(god.proto)
+            .unwrap_or_else(|| panic!("原型 {:?} 不在 combat.ron", god.proto));
+        units.push(
+            Unit::new(
+                u32::try_from(i).unwrap_or(0) + 1,
+                Side::Player,
+                god.level,
+                proto.stats(pv),
+                // 阵位的唯一真相在 `Roster`（`board.rs` 的 `ROSTER_SEATS`）里，
+                // 这里不再维护第二张表——两张表迟早有一张忘记改，
+                // 症状是"画面上站这儿、战斗里打那儿"，最难查的一类错。
+                BoardPos::new(god.row.min(last_local_row), god.col.min(last_col)),
+            )
+            .with_damage_kind(proto.kind()),
+        );
     }
 
     // 敌方：三只，等级由自身 PV 反查，保证"神威碾压"按等级判定而不是另造字段。

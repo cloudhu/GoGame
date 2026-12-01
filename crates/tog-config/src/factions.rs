@@ -10,6 +10,8 @@
 
 use serde::Deserialize;
 
+use crate::combat::ProtoKeyCfg;
+
 /// 文件根。
 #[derive(Debug, Clone, Deserialize)]
 pub struct FactionsFile {
@@ -108,6 +110,11 @@ pub struct GodCfg {
     pub name: String,
     /// 角色：`Core` / `Support` / `Tactic`。
     pub role: String,
+    /// 属性原型（`config/combat.ron` 的 `prototypes` 里的一把钥匙）。
+    ///
+    /// 这是字段**不是可选**：`#[serde(default)]` 会让漏写的神祇悄悄退化成某个默认原型，
+    /// 而症状是"这尊神打不出伤害"，查起来要翻六个文件。宁可加载期直接炸。
+    pub proto: ProtoKeyCfg,
     /// 机制说明。
     pub note: String,
 }

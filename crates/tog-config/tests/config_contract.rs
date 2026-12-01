@@ -17,7 +17,9 @@ fn config() -> Config {
 fn 全部八个文件都能加载() {
     let c = config();
     assert_eq!(c.grades.schema_version, 1);
-    assert_eq!(c.combat.schema_version, 1);
+    // v2：新增 prototypes（六原型向量 + 伤害类型）。旧配置读不进新代码，
+    // 因为 prototypes 是必填字段——这是刻意的破坏性变更，见 docs/17 §3。
+    assert_eq!(c.combat.schema_version, 2);
     assert_eq!(c.enemies.schema_version, 1);
     assert_eq!(c.rooms.schema_version, 1);
     // v2：删 prep_point、CurrencyCfg 加 is_wallet、StaminaCfg 加
@@ -494,4 +496,100 @@ fn 铭文单价与条数进消费清单() {
     );
     assert_eq!(sink.unit_cost, 150, "铭文单价应为 150 神格");
     assert_eq!(sink.total, sink.unit_cost * sink.count);
+}
+
+/// 六原型的有效战力必须落在 100 ± 8。
+///
+/// 这条断言守的是「原型只定形状，不定强弱」：任何一次"顺手把坦克血量写大一点"
+/// 都会让选坦克凭空变强，而卡面上完全看不出来。
+/// 公式与 `docs/17 §3` 逐项相同——两处不一致，配平表就是谎言。
+#[test]
+fn 六原型有效战力差不超过八个百分点() {
+    let c = config();
+    let k = c.combat.mitigation.k;
+    let cap = c.combat.mitigation.cap;
+    let mit = |d: f32| (d / (d + k)).min(cap);
+    let pv = |s: &tog_core::combat::Stats| {
+        let surv = (1.0 - mit(s.def)) * (1.0 - mit(s.res));
+        let ehp = s.max_hp / surv.sqrt();
+        let crit = 1.0 + s.crit_rate / 100.0 * (s.crit_dmg - 1.0);
+        (ehp * s.atk_speed * s.atk.max(s.mag) * crit).sqrt()
+    };
+    let base = pv(&c.combat.base_stats.to_stats());
+    for p in &c.combat.prototypes {
+        let ratio = pv(&p.to_stats()) / base * 100.0;
+        assert!(
+            (92.0..=108.0).contains(&ratio),
+            "原型 {} 的有效战力 {ratio:.1}，应落在 92–108",
+            p.key.name()
+        );
+    }
+}
+
+/// 两条腿都必须有原型在走，否则分流是空转。
+#[test]
+fn 两种伤害类型都有原型() {
+    use tog_config::combat::DamageKindCfg;
+    let c = config();
+    let has = |k: DamageKindCfg| c.combat.prototypes.iter().any(|p| p.damage == k);
+    assert!(has(DamageKindCfg::Physical), "没有物理原型");
+    assert!(
+        has(DamageKindCfg::Magical),
+        "没有法术原型：mag/res 仍是装饰"
+    );
+}
+
+/// 32 尊神的原型分布必须与 `docs/17 §4` 的表一致。
+///
+/// 写死分布是刻意的：这张表决定了"哪个阵营能打法系"。
+/// 改分布等于改玩法，那就该同时改文档并在这里显式更新一次。
+#[test]
+fn 三十二尊神的原型分布与设计表一致() {
+    use std::collections::BTreeMap;
+    use tog_config::combat::ProtoKeyCfg;
+
+    let c = config();
+    let mut count: BTreeMap<&str, u32> = BTreeMap::new();
+    let mut total = 0;
+    for p in &c.factions.pantheons {
+        for g in &p.gods {
+            // 这一行是游戏层 `init_cards` 里那句 `panic!` 的反面：
+            // 只要这里能过，`prototype(god.proto)` 就一定拿得到值。
+            assert!(
+                c.combat.prototype(g.proto).is_some(),
+                "{} 的原型 {:?} 在 combat.ron 里找不到",
+                g.name,
+                g.proto
+            );
+            *count.entry(g.proto.name()).or_default() += 1;
+            total += 1;
+        }
+    }
+    assert_eq!(total, 32, "应有三十二尊神");
+    assert_eq!(ProtoKeyCfg::ALL.len(), 6);
+    assert_eq!(count.get("法师"), Some(&8), "法师数量与 docs/17 §4 不符");
+    assert_eq!(count.get("辅助"), Some(&6));
+    assert_eq!(count.get("坦克"), Some(&6));
+    assert_eq!(count.get("游侠"), Some(&6));
+    assert_eq!(count.get("战士"), Some(&3));
+    assert_eq!(count.get("刺客"), Some(&3));
+}
+
+/// 每个原型都要能给出一套能进战斗的属性：输出腿为正、反向腿为 0。
+#[test]
+fn 每个原型的输出腿为正且没有装饰属性() {
+    use tog_config::combat::DamageKindCfg;
+    let c = config();
+    for p in &c.combat.prototypes {
+        assert!(p.offense() > 0.0, "原型 {} 的输出腿为 0", p.key.name());
+        match p.damage {
+            DamageKindCfg::Physical => assert_eq!(p.mag, 0.0, "物理原型的 mag 该是 0"),
+            DamageKindCfg::Magical => assert_eq!(p.atk, 0.0, "法术原型的 atk 该是 0"),
+        }
+        assert!(
+            p.max_hp > 0.0 && p.atk_speed > 0.0,
+            "原型 {} 缺基础项",
+            p.key.name()
+        );
+    }
 }

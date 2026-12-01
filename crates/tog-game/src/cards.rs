@@ -31,6 +31,7 @@ use crate::data::GameData;
 use crate::deploy::Deploy;
 use crate::hud::{INK, INK_DIM, INK_HOT, LINE, PANEL, text_style};
 use crate::state::AppState;
+use tog_config::combat::{DamageKindCfg, ProtoKeyCfg};
 
 /// 面板圆角。
 const RADIUS: f32 = 6.0;
@@ -72,6 +73,16 @@ pub struct Card {
     pub pantheon_full: String,
     /// 角色（核心 / 辅助 / 战术）。
     pub role: String,
+    /// 属性原型（战士/法师/坦克/刺客/游侠/辅助）。
+    ///
+    /// 这是**卡面要写的第二个身份**，也是唯一一个会进战斗的身份：
+    /// 角色（核心/辅助/战术）决定它在阵营里的位置，原型决定它怎么打。
+    pub proto: ProtoKeyCfg,
+    /// 原型的展示名，形如 `法师 · 法术`。
+    ///
+    /// 伤害类型目前在原型表里（`combat.ron` 的 `damage`），不在这里再存一份枚举：
+    /// 卡面只需要一句话，存成渲染好的字符串比存两个字段少一次同步。
+    pub proto_label: String,
     /// 本命词条名（礼序 / 轮转 / 丹成 …）。
     pub tag: String,
     /// 机制说明（一句话，来自配置的 `note`）。
@@ -311,12 +322,23 @@ fn init_cards(mut commands: Commands, data: Res<GameData>) {
             .unwrap_or_default();
         let color = pantheon_color(&pantheon.id);
         for god in &pantheon.gods {
+            // 原型的伤害类型是卡面信息里唯一"玩家必须知道、但不写在名字里"的一条：
+            // 法师打的是抗性，物理系打的是物防。不写出来的话，
+            // 玩家会拿"攻击 68 的坦克"去比"法术 129 的法师"，然后得出错误的强弱结论。
+            let proto = data.config.combat.prototype(god.proto).unwrap_or_else(|| {
+                panic!(
+                    "原型 {:?} 不在 combat.ron（Config::validate 本应拦住）",
+                    god.proto
+                )
+            });
             pool.push(Card {
                 name: god.name.clone(),
                 pantheon_id: pantheon.id.clone(),
                 pantheon: pantheon.name.clone(),
                 pantheon_full: pantheon.full_name.clone(),
                 role: role_name(&god.role),
+                proto: god.proto,
+                proto_label: format!("{} · {}", god.proto.name(), damage_name(proto.damage)),
                 tag: tag.clone(),
                 note: god.note.clone(),
                 resonance: resonance.clone(),
@@ -383,6 +405,14 @@ fn role_name(role: &str) -> String {
         other => other,
     }
     .to_string()
+}
+
+/// 伤害类型 → 中文。
+fn damage_name(kind: DamageKindCfg) -> &'static str {
+    match kind {
+        DamageKindCfg::Physical => "物理",
+        DamageKindCfg::Magical => "法术",
+    }
 }
 
 /// 重掷候选。买走的位会被重新填满——刷新是"重开货架"，不是"补货"。
@@ -660,6 +690,12 @@ fn spawn_card(
             ChildOf(root),
         ))
         .id();
+    commands.spawn((
+        Text::new(card.proto_label.clone()),
+        text_style(m.body * 1.04, CARD_NAME),
+        Pickable::IGNORE,
+        ChildOf(desc),
+    ));
     commands.spawn((
         Text::new(if card.tag.is_empty() {
             format!("词条 · {}", card.role)
@@ -1222,6 +1258,8 @@ mod tests {
             pantheon: "儒".to_string(),
             pantheon_full: "礼乐·儒门".to_string(),
             role: "核心".to_string(),
+            proto: ProtoKeyCfg::Mage,
+            proto_label: "法师 · 法术".to_string(),
             tag: "礼序".to_string(),
             note: "位次加成源".to_string(),
             resonance: "礼法自然".to_string(),

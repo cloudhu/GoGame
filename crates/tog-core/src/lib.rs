@@ -34,8 +34,8 @@ pub mod power;
 pub mod rules;
 
 pub use combat::{
-    Battle, BattleEvent, BattleResult, BattleRules, BoardPos, Crushing, Mitigation, Side, Stats,
-    Unit,
+    Battle, BattleEvent, BattleResult, BattleRules, BoardPos, Crushing, DamageKind, Mitigation,
+    Side, Stats, Unit,
 };
 pub use level::{
     CurveError, GradeGrant, GradeTier, Grades, LevelCurve, LevelRange, LevelSegment, XpCurve,

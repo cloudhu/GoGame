@@ -27,6 +27,7 @@
 use bevy::prelude::*;
 use std::collections::HashMap;
 use tog_config::Config;
+use tog_config::combat::ProtoKeyCfg;
 use tog_config::factions::PantheonCfg;
 use tog_core::Rules;
 use tog_core::combat::Side;
@@ -113,6 +114,11 @@ pub struct GodEntry {
     pub name: String,
     /// 所属阵营。
     pub pantheon: PantheonView,
+    /// 属性原型（战士/法师/坦克/刺客/游侠/辅助）。
+    ///
+    /// 存**键**而不是解析好的属性：原型向量是配置，改一次 `combat.ron`
+    /// 应该立刻反映到所有单位上；存快照就要同步几十个实体。
+    pub proto: ProtoKeyCfg,
     /// 等级。
     pub level: u16,
     /// 阵位行（**相对行**，0 = 己方最前排）。
@@ -215,20 +221,24 @@ impl Roster {
                 })
         };
 
-        let mut picks: Vec<(String, PantheonView)> = Vec::new();
+        let mut picks: Vec<(String, PantheonView, ProtoKeyCfg)> = Vec::new();
         // 前排：各系核心
         for id in ROSTER_PANTHEONS {
             let pantheon = find(id);
             let core = pantheon
                 .god_by_role("Core")
                 .unwrap_or_else(|| panic!("阵营 {id} 缺少 Core 神祇（Config::validate 本应拦住）"));
-            picks.push((core.name.clone(), PantheonView::new(pantheon)));
+            picks.push((core.name.clone(), PantheonView::new(pantheon), core.proto));
         }
         // 后排：各系首个辅助
         for id in ROSTER_PANTHEONS {
             let pantheon = find(id);
             if let Some(support) = pantheon.god_by_role("Support") {
-                picks.push((support.name.clone(), PantheonView::new(pantheon)));
+                picks.push((
+                    support.name.clone(),
+                    PantheonView::new(pantheon),
+                    support.proto,
+                ));
             }
         }
 
@@ -248,11 +258,12 @@ impl Roster {
             capacity: usize::from(config.rooms.board.max_deployed),
             next_id: 0,
         };
-        for ((name, pantheon), (row, col)) in picks.into_iter().zip(seats) {
+        for ((name, pantheon, proto), (row, col)) in picks.into_iter().zip(seats) {
             roster.deploy(GodEntry {
                 id: 0,
                 name,
                 pantheon,
+                proto,
                 level: 1,
                 row,
                 col,
@@ -891,12 +902,13 @@ fn handle_input(keys: Res<ButtonInput<KeyCode>>, mut roster: ResMut<Roster>, dat
 
 fn report(g: &GodEntry, rules: &Rules) {
     println!(
-        "  → {} Lv {:<3} {:<5} 倍率 ×{:.2}  词条槽 {}",
+        "  → {} Lv {:<3} {:<5} 倍率 ×{:.2}  词条槽 {}  原型 {}",
         g.name,
         g.level,
         rules.grades.name(g.level),
         rules.level.mult(g.level),
-        rules.grades.tag_slots(g.level)
+        rules.grades.tag_slots(g.level),
+        g.proto.name()
     );
 }
 

@@ -188,9 +188,107 @@ impl Config {
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.check_enemy_curve()?;
         self.check_equipment()?;
+        self.check_prototypes()?;
         self.check_factions()?;
         self.check_economy()?;
         self.check_meta()?;
+        Ok(())
+    }
+
+    /// 六原型自检。
+    ///
+    /// 每条断言都对应一个**会静默发生**的错误，而不是"防御性编程"：
+    ///
+    /// 1. **PV 落在 92–108**：原型只该定形状，不定强弱。写成 130 PV 的坦克，
+    ///    等于给"选坦克"凭空发 30% 战力，而卡面上看不出来。
+    /// 2. **反向腿必须为 0**：物理原型带 `mag`、法术原型带 `atk`，就是给属性表
+    ///    加回一项"写了没人读"的装饰——这正是本次要修的毛病本身。
+    /// 3. **至少一个法术原型**：否则分流是空转，`mag`/`res` 仍然是装饰。
+    /// 4. **穿透一律为 0**：穿透是装备的性格，不是种族的性格。
+    fn check_prototypes(&self) -> Result<(), ConfigError> {
+        use crate::combat::{DamageKindCfg, ProtoKeyCfg};
+        use std::collections::HashSet;
+        use tog_core::combat::Stats;
+
+        let protos = &self.combat.prototypes;
+        if protos.len() != ProtoKeyCfg::ALL.len() {
+            return Err(ConfigError::Validation(format!(
+                "应有 {} 个原型，实际 {}",
+                ProtoKeyCfg::ALL.len(),
+                protos.len()
+            )));
+        }
+        let mut seen: HashSet<ProtoKeyCfg> = HashSet::new();
+        for p in protos {
+            if !seen.insert(p.key) {
+                return Err(ConfigError::Validation(format!(
+                    "原型 {} 重复定义",
+                    p.key.name()
+                )));
+            }
+        }
+        for key in ProtoKeyCfg::ALL {
+            if !seen.contains(&key) {
+                return Err(ConfigError::Validation(format!("缺少原型 {}", key.name())));
+            }
+        }
+        if !protos.iter().any(|p| p.damage == DamageKindCfg::Magical) {
+            return Err(ConfigError::Validation(
+                "六原型里没有一个走法术：mag/res 会重新变成装饰属性".to_string(),
+            ));
+        }
+        if !protos.iter().any(|p| p.damage == DamageKindCfg::Physical) {
+            return Err(ConfigError::Validation(
+                "六原型里没有一个走物理：atk/def 会重新变成装饰属性".to_string(),
+            ));
+        }
+
+        // 有效战力：EHP 取两条腿的几何平均，DPS 取输出腿。
+        // 与 docs/17 §3 的配平公式逐项相同——两处若不一致，配平表就是谎言。
+        let k = self.combat.mitigation.k.max(f32::EPSILON);
+        let cap = self.combat.mitigation.cap;
+        let mit = |d: f32| (d / (d + k)).min(cap);
+        let pv = |s: &Stats| -> f32 {
+            let survivability = (1.0 - mit(s.def)).max(1e-4) * (1.0 - mit(s.res)).max(1e-4);
+            let ehp = s.max_hp / survivability.sqrt();
+            let crit = 1.0 + s.crit_rate / 100.0 * (s.crit_dmg - 1.0);
+            let dps = s.atk_speed * s.atk.max(s.mag) * crit;
+            (ehp * dps).sqrt()
+        };
+        let pv_base = pv(&self.combat.base_stats.to_stats());
+
+        for p in protos {
+            let name = p.key.name();
+            if p.offense() <= 0.0 {
+                return Err(ConfigError::Validation(format!(
+                    "原型 {name} 的输出腿为 0：它的伤害类型是 {:?}，但那一项没给数值",
+                    p.damage
+                )));
+            }
+            let (idle, idle_name) = match p.damage {
+                DamageKindCfg::Physical => (p.mag, "mag"),
+                DamageKindCfg::Magical => (p.atk, "atk"),
+            };
+            if idle != 0.0 {
+                return Err(ConfigError::Validation(format!(
+                    "原型 {name} 走 {:?}，却给了 {idle_name}={idle}：\
+                     这是一项没有任何消费者的装饰属性，会写进卡面骗玩家",
+                    p.damage
+                )));
+            }
+            if p.pen != 0.0 {
+                return Err(ConfigError::Validation(format!(
+                    "原型 {name} 给了穿透 {}：穿透是装备的性格，不是种族的性格",
+                    p.pen
+                )));
+            }
+            let ratio = pv(&p.to_stats()) / pv_base * 100.0;
+            if !(92.0..=108.0).contains(&ratio) {
+                return Err(ConfigError::Validation(format!(
+                    "原型 {name} 的有效战力 {ratio:.1} 超出 92–108：原型只该定形状，不该定强弱"
+                )));
+            }
+        }
         Ok(())
     }
 

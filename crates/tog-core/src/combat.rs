@@ -50,9 +50,55 @@ impl BoardPos {
     }
 }
 
+/// 伤害类型。决定一次攻击走哪条「攻—防」腿。
+///
+/// # 为什么它必须存在（2026-12-01）
+/// 在此之前 `damage()` 的调用点恒传 `stats.atk` 与 `stats.def`。
+/// `mag` 与 `res` 在 `Stats` 里、被 `PowerModel` 等比缩放、被单测断言，
+/// 却**没有一行代码在战斗中读它们**——属性表 11 项里有 2 项是装饰。
+/// 这比"没写"更危险：配平表会多出两个"以为在起作用"的维度。
+///
+/// # 为什么不给 `damage()` 加参数
+/// `damage()` 现在是纯数值函数（不依赖 `Unit`，可单测、零依赖）。
+/// 加一个 `kind` 参数会把它和"谁在打谁"绑起来。分流放在调用点：
+/// 由 [`DamageKind::offense`] / [`DamageKind::resistance`] 取出这一对数字，
+/// 再交给原来那个函数。**`damage()` 的签名一行不动。**
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum DamageKind {
+    /// 物理：`atk` 打 `def`。
+    #[default]
+    Physical,
+    /// 法术：`mag` 打 `res`。
+    Magical,
+}
+
+impl DamageKind {
+    /// 攻击方用哪一项当输出基数。
+    #[must_use]
+    pub fn offense(self, stats: &Stats) -> f32 {
+        match self {
+            Self::Physical => stats.atk,
+            Self::Magical => stats.mag,
+        }
+    }
+
+    /// 防御方用哪一项当减免基数。
+    #[must_use]
+    pub fn resistance(self, stats: &Stats) -> f32 {
+        match self {
+            Self::Physical => stats.def,
+            Self::Magical => stats.res,
+        }
+    }
+}
+
 /// 战斗属性。绝对值（已含等级与装备加成），不是基准值。
 ///
 /// 基准值（1 级裸装）在 `config/combat.ron` 的 `base_stats` 里，由数据层读出。
+///
+/// `atk`/`def` 与 `mag`/`res` 是**两条独立的腿**，各自只在对应
+/// [`DamageKind`] 下被读到；一个原型可以合法地只有一条腿（见 `combat.ron` 的
+/// `prototypes`：法师的 `atk` 是 0，战士的 `mag` 是 0）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Stats {
     /// 物理攻击基数。
@@ -228,12 +274,21 @@ pub struct Unit {
     pub atb: f32,
     /// 暴击计数。
     pub crit: CritCounter,
+    /// 这一单位打出的伤害属于哪条腿。
+    ///
+    /// 由 `config/combat.ron` 的原型给出，不是每场战斗现算的：
+    /// 法师的法术弹与战士的劈砍是**单位属性**，不是"这一下想怎么打"。
+    /// 默认物理，所以老代码（未设置它）的行为与分流前逐位相同。
+    pub dmg_kind: DamageKind,
     /// 是否存活。
     pub alive: bool,
 }
 
 impl Unit {
     /// 按等级与属性构造单位。`hp` 初始化为满。
+    ///
+    /// 伤害类型默认 [`DamageKind::Physical`]——这是"恒等"默认值，
+    /// 与 2026-12-01 分流之前的行为完全一致。
     #[must_use]
     pub fn new(id: u32, side: Side, level: u16, stats: Stats, pos: BoardPos) -> Self {
         let hp = stats.max_hp;
@@ -246,8 +301,17 @@ impl Unit {
             hp,
             atb: 0.0,
             crit: CritCounter::from_rate(stats.crit_rate),
+            dmg_kind: DamageKind::Physical,
             alive: true,
         }
+    }
+
+    /// 指定伤害类型。链式调用，不改 `new` 的参数个数——
+    /// `new` 一旦多一个参数，所有夹具与调用点都要跟着改一遍。
+    #[must_use]
+    pub fn with_damage_kind(mut self, kind: DamageKind) -> Self {
+        self.dmg_kind = kind;
+        self
     }
 
     /// 是否触发「神威碾压」：自身已达解锁等级，且目标等级低于自身规定比例。
@@ -513,9 +577,13 @@ impl Battle {
                 } else {
                     1.0
                 };
+                // 分流点：攻击方走哪条腿，防御方就取对应那一项。
+                // 物理 → atk/def，法术 → mag/res；两者都只是"取哪两个数"，
+                // 公式本身不变，所以 cap 与穿透对两条腿一视同仁。
+                let kind = attacker.dmg_kind;
                 let dmg = damage(
-                    attacker.stats.atk,
-                    target.stats.def,
+                    kind.offense(&attacker.stats),
+                    kind.resistance(&target.stats),
                     attacker.stats.pen,
                     crit_mult,
                     1.0,
@@ -885,5 +953,90 @@ mod tests {
         r.mitigation.cap = 1.5;
         assert_eq!(r.validate(), Err(RulesError::InvalidMitigation));
         assert_eq!(rules().validate(), Ok(()));
+    }
+
+    /// 两条腿取的是**不同**的两个数。这条断言存在的理由很具体：
+    /// 分流之前 `mag`/`res` 从未被读过，改成"读了但取错"是最可能的回归。
+    #[test]
+    fn 物理取攻防_法术取法强与抗性() {
+        let s = Stats {
+            atk: 100.0,
+            mag: 40.0,
+            def: 50.0,
+            res: 200.0,
+            ..base()
+        };
+        assert_eq!(DamageKind::Physical.offense(&s), 100.0);
+        assert_eq!(DamageKind::Physical.resistance(&s), 50.0);
+        assert_eq!(DamageKind::Magical.offense(&s), 40.0);
+        assert_eq!(DamageKind::Magical.resistance(&s), 200.0);
+
+        // 只有一条腿的原型：法术打在纯法术原型身上，物理基数若为 0，
+        // 走错腿就是"伤害为 0"而不是"伤害偏低"——这是必须被测试的形状。
+        let mage = Stats {
+            atk: 0.0,
+            mag: 40.0,
+            ..s
+        };
+        assert_eq!(DamageKind::Physical.offense(&mage), 0.0);
+        assert_eq!(DamageKind::Magical.offense(&mage), 40.0);
+    }
+
+    /// 走完一次 `step` 才能证明**战斗管线**真的分流了，
+    /// 而不只是 `DamageKind` 自己算得对。
+    /// 目标 DEF 900 / RES 0：物理吃满 75% 减免，法术一点不吃。
+    #[test]
+    fn 法术攻击按抗性减免而不是物防() {
+        let hit = |kind: DamageKind| {
+            let armor = Stats {
+                atk: 0.0,
+                def: 900.0,
+                res: 0.0,
+                ..base()
+            };
+            let mut attacker =
+                unit(1, Side::Player, 100, BoardPos::new(0, 0)).with_damage_kind(kind);
+            // 行动条填满：本帧必定出手一次；目标行动条为 0，不会反击。
+            attacker.atb = 100.0;
+            let target = Unit::new(2, Side::Enemy, 100, armor, BoardPos::new(0, 0));
+            let mut b = Battle::new(vec![attacker, target], rules());
+            b.step(1.0 / rules().tick_hz);
+            let ti = b.index_of(2).expect("目标存在");
+            1000.0 - b.units[ti].hp
+        };
+
+        let physical = hit(DamageKind::Physical);
+        let magical = hit(DamageKind::Magical);
+        assert!(
+            (physical - 25.0).abs() < 1e-3,
+            "物理应吃 75% 减免，实打 {physical}"
+        );
+        assert!(
+            (magical - 100.0).abs() < 1e-3,
+            "法术应无视物防，实打 {magical}"
+        );
+        assert!(magical > physical * 3.0, "分流没生效时两者会相等");
+    }
+
+    /// 默认物理 = 分流前逐位相同。这条断言是"历史数字不动"的保险：
+    /// 全部单测与模拟器都依赖未设置 kind 时走 `atk`/`def`。
+    #[test]
+    fn 默认伤害类型是物理且与分流前等价() {
+        let u = unit(1, Side::Player, 100, BoardPos::new(0, 0));
+        assert_eq!(u.dmg_kind, DamageKind::Physical);
+
+        let r = rules();
+        let (a, t) = (u.stats, base());
+        let via_kind = damage(
+            u.dmg_kind.offense(&a),
+            u.dmg_kind.resistance(&t),
+            a.pen,
+            1.0,
+            1.0,
+            1.0,
+            &r,
+        );
+        let legacy = damage(a.atk, t.def, a.pen, 1.0, 1.0, 1.0, &r);
+        assert_eq!(via_kind, legacy);
     }
 }
