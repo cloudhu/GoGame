@@ -12,9 +12,13 @@
 //! - 只有这里依赖 `serde` / `ron` / `thiserror`，依赖面最小
 //!
 //! # 加载哪些文件
-//! 7 个：`grades` / `combat` / `enemies` / `rooms` / `economy` / `equipment` / `factions`。
-//! `tags.ron` 是 v1 归档（`factions.ron` 头部已声明以 v2 为准），`meta.ron` 属于局外系统，
-//! 两者暂时不加载——不装的配置不会有人误以为它生效了。
+//! 8 个：`grades` / `combat` / `enemies` / `rooms` / `economy` / `equipment` / `factions` / `meta`。
+//! `tags.ron` 是 v1 归档（`factions.ron` 头部已声明以 v2 为准），仍然不加载。
+//!
+//! `meta.ron` 原本也不加载，理由曾是"局外系统，不装的配置不会有人误以为它生效了"。
+//! 2026-12-01 改成加载，因为这句话漏了另一半：**装不进来的配置也无法被检查**。
+//! 那段时间里它攒下三处错误（符文池解锁 14 个而符文只有 10 枚、
+//! `pantheon: Norse` 不是八个阵营之一、32 个节点价格无人对账），详见 [`meta`]。
 
 #![forbid(unsafe_code)]
 
@@ -24,6 +28,7 @@ pub mod enemies;
 pub mod equipment;
 pub mod factions;
 pub mod grades;
+pub mod meta;
 pub mod rooms;
 
 use serde::de::DeserializeOwned;
@@ -50,6 +55,8 @@ pub struct Config {
     pub equipment: equipment::EquipmentFile,
     /// 阵营、词条、流派、掉落。
     pub factions: factions::FactionsFile,
+    /// 局外：天赋树、符文、棋手铭文。
+    pub meta: meta::MetaFile,
 }
 
 /// 配置错误。
@@ -86,7 +93,7 @@ pub enum ConfigError {
 }
 
 impl Config {
-    /// 从目录加载全部 7 个文件。
+    /// 从目录加载全部 8 个文件。
     ///
     /// # Errors
     /// 任一文件缺失、语法错误时返回 [`ConfigError`]。
@@ -99,6 +106,7 @@ impl Config {
             economy: read_ron(dir, "economy.ron")?,
             equipment: read_ron(dir, "equipment.ron")?,
             factions: read_ron(dir, "factions.ron")?,
+            meta: read_ron(dir, "meta.ron")?,
         })
     }
 
@@ -182,6 +190,7 @@ impl Config {
         self.check_equipment()?;
         self.check_factions()?;
         self.check_economy()?;
+        self.check_meta()?;
         Ok(())
     }
 
@@ -422,6 +431,172 @@ impl Config {
             return Err(ConfigError::Validation(
                 "体力卡牌费用与卡牌栏格数都必须大于 0".to_string(),
             ));
+        }
+        Ok(())
+    }
+
+    /// 局外表自检。
+    ///
+    /// 这张表在 2026-12-01 之前从未被解析，因此攒下的错误全靠这里一次补上。
+    /// 每条断言都对应一个**真的曾经错过的**问题，不是"防御性编程"。
+    fn check_meta(&self) -> Result<(), ConfigError> {
+        use meta::{InscriptionLayer, MetaEffect, PilotId};
+        use std::collections::HashSet;
+
+        let m = &self.meta;
+
+        if m.branches.len() != 4 {
+            return Err(ConfigError::Validation(format!(
+                "天赋树应有 4 支，实际 {}",
+                m.branches.len()
+            )));
+        }
+        let mut ids: HashSet<&str> = HashSet::new();
+        for branch in &m.branches {
+            if branch.nodes.len() != 8 {
+                return Err(ConfigError::Validation(format!(
+                    "天赋支 {} 应有 8 个节点，实际 {}",
+                    branch.id,
+                    branch.nodes.len()
+                )));
+            }
+            for node in &branch.nodes {
+                if !ids.insert(node.id.as_str()) {
+                    return Err(ConfigError::Validation(format!(
+                        "天赋节点 id 重复：{}",
+                        node.id
+                    )));
+                }
+            }
+        }
+
+        // 满解锁总价必须与节奏表对得上——这曾是纸面数字，没人核过
+        let total = m.node_cost_total();
+        if total != m.pacing.total_cost {
+            return Err(ConfigError::Validation(format!(
+                "天赋节点价格合计 {total} 与 pacing.total_cost {} 不符",
+                m.pacing.total_cost
+            )));
+        }
+
+        // 符文池解锁总数必须等于符文枚数。原配置 4+4+6=14 > 10，
+        // 等于 D7 的 600 神格买不到任何东西。
+        let unlocked = m.unlocked_rune_total();
+        let runes = u32::try_from(m.rune_count()).unwrap_or(0);
+        if unlocked != runes {
+            return Err(ConfigError::Validation(format!(
+                "符文池解锁 {unlocked} 个，但只定义了 {runes} 枚符文"
+            )));
+        }
+
+        self.check_inscriptions()?;
+
+        // 跨文件：局外消费清单的条数必须等于实际条目数，
+        // 否则"12 枚铭文"与"铭文 12 条"这两个数会各自漂移。
+        let sink_count = |id: &str| -> Option<u32> {
+            self.economy
+                .essence
+                .sink
+                .iter()
+                .find(|s| s.id == id)
+                .map(|s| s.count)
+        };
+        let insc = u32::try_from(m.inscriptions.len()).unwrap_or(0);
+        if let Some(n) = sink_count("inscription")
+            && n != insc
+        {
+            return Err(ConfigError::Validation(format!(
+                "economy.sink 里铭文 {n} 条，meta.ron 里 {insc} 枚"
+            )));
+        }
+        // 4 位棋手里 1 位默认解锁，其余 3 位要买
+        if let Some(n) = sink_count("unlock_pilot")
+            && n != u32::try_from(PilotId::ALL.len() - 1).unwrap_or(0)
+        {
+            return Err(ConfigError::Validation(format!(
+                "economy.sink 里待解锁棋手 {n} 位，应为 {}",
+                PilotId::ALL.len() - 1
+            )));
+        }
+
+        // 每位棋手的三层都要齐，且第三层只能改自己的技能
+        for pilot in PilotId::ALL {
+            let mine: Vec<&meta::InscriptionCfg> =
+                m.inscriptions.iter().filter(|i| i.pilot == pilot).collect();
+            if mine.len() != 3 {
+                return Err(ConfigError::Validation(format!(
+                    "棋手 {pilot:?} 应有 3 枚铭文，实际 {}",
+                    mine.len()
+                )));
+            }
+            for layer in [
+                InscriptionLayer::Deepen,
+                InscriptionLayer::Redirect,
+                InscriptionLayer::Signature,
+            ] {
+                if !mine.iter().any(|i| i.layer == layer) {
+                    return Err(ConfigError::Validation(format!(
+                        "棋手 {pilot:?} 缺少 {layer:?} 层铭文"
+                    )));
+                }
+            }
+            let sig = mine
+                .iter()
+                .find(|i| i.layer == InscriptionLayer::Signature)
+                .ok_or_else(|| ConfigError::Validation(format!("棋手 {pilot:?} 没有技能铭")))?;
+            match sig.effect {
+                MetaEffect::AlterSkill { skill, .. } if skill == pilot.skill() => {}
+                MetaEffect::AlterSkill { skill, .. } => {
+                    return Err(ConfigError::Validation(format!(
+                        "棋手 {pilot:?} 的技能铭改写了 {:?}，应为 {:?}",
+                        skill,
+                        pilot.skill()
+                    )));
+                }
+                _ => {
+                    return Err(ConfigError::Validation(format!(
+                        "棋手 {pilot:?} 的 {} 不是 AlterSkill",
+                        sig.id
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 铭文表自检：条数、id、专用变体、说明必须写出代价。
+    fn check_inscriptions(&self) -> Result<(), ConfigError> {
+        use meta::PilotId;
+        use std::collections::HashSet;
+
+        let list = &self.meta.inscriptions;
+        let expect = PilotId::ALL.len() * 3;
+        if list.len() != expect {
+            return Err(ConfigError::Validation(format!(
+                "铭文应有 {expect} 枚（4 棋手 × 3），实际 {}",
+                list.len()
+            )));
+        }
+        let mut ids: HashSet<&str> = HashSet::new();
+        for i in list {
+            if !ids.insert(i.id.as_str()) {
+                return Err(ConfigError::Validation(format!("铭文 id 重复：{}", i.id)));
+            }
+            if !i.effect.is_inscription_only() {
+                return Err(ConfigError::Validation(format!(
+                    "铭文 {} 用了天赋树的效果 {:?}：铭文只许用成对 trade 或改写技能，\
+                     否则 150 神格就能买到一份净增益",
+                    i.id, i.effect
+                )));
+            }
+            // 说明里必须出现"→"，把代价与收益摆在一起。
+            // 这不是格式洁癖：只写收益的铭文，读者会当成纯升级。
+            if !i.desc.contains('→') {
+                return Err(ConfigError::Validation(format!(
+                    "铭文 {} 的 desc 没写出代价与收益（缺 `→`）：{}",
+                    i.id, i.desc
+                )));
+            }
         }
         Ok(())
     }

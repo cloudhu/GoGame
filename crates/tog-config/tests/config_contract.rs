@@ -14,7 +14,7 @@ fn config() -> Config {
 }
 
 #[test]
-fn 全部七个文件都能加载() {
+fn 全部八个文件都能加载() {
     let c = config();
     assert_eq!(c.grades.schema_version, 1);
     assert_eq!(c.combat.schema_version, 1);
@@ -25,6 +25,7 @@ fn 全部七个文件都能加载() {
     assert_eq!(c.economy.schema_version, 2);
     assert_eq!(c.equipment.schema_version, 1);
     assert_eq!(c.factions.schema_version, 2);
+    assert_eq!(c.meta.schema_version, 1);
 }
 
 #[test]
@@ -345,4 +346,152 @@ fn 整备动作单价与体力段一致() {
         "买牌 {} != 每回合恢复 {}，节奏会被打破",
         st.card_cost, st.per_turn
     );
+}
+
+// ── 局外表：天赋树 / 符文 / 棋手铭文（docs/05 §4.5、§5）──────
+//
+// 这组测试的存在理由：`meta.ron` 从写出来到 2026-12-01 一直没被解析过，
+// 于是攒下三处错误（符文池解锁 14 个而符文只有 10 枚、`pantheon: Norse`
+// 不是八个阵营之一、32 节点价格无人对账）。断言放在这里，是为了让它
+// 不会再悄悄回去变成一份"看起来很有道理"的文本。
+
+/// 12 枚铭文，4 位棋手各 3 枚，且三层各一枚。
+#[test]
+fn 铭文十二枚且每棋手三层齐() {
+    use std::collections::HashSet;
+    use tog_config::meta::{InscriptionLayer, PilotId};
+
+    let c = config();
+    let list = &c.meta.inscriptions;
+    assert_eq!(list.len(), 12, "铭文应为 4 棋手 × 3 枚");
+
+    let ids: HashSet<&str> = list.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(ids.len(), list.len(), "铭文 id 有重复");
+
+    for pilot in PilotId::ALL {
+        let mine: Vec<_> = list.iter().filter(|i| i.pilot == pilot).collect();
+        assert_eq!(mine.len(), 3, "{pilot:?} 的铭文不是 3 枚");
+        for layer in [
+            InscriptionLayer::Deepen,
+            InscriptionLayer::Redirect,
+            InscriptionLayer::Signature,
+        ] {
+            assert!(
+                mine.iter().any(|i| i.layer == layer),
+                "{pilot:?} 缺 {layer:?} 层：三层不是可选项，缺一层就等于缺一种玩法"
+            );
+        }
+    }
+}
+
+/// 铭文只许用专用的成对 trade / 技能改写，不许借天赋树的"凭空加资源"。
+///
+/// 判据不是"看起来平衡"，而是**能不能被无限叠加**：
+/// 天赋树的 `GrantInitialFaith(2000)` 只能点一次，铭文却是三槽可换的。
+#[test]
+fn 铭文只用成对效果且写明代价() {
+    let c = config();
+    for i in &c.meta.inscriptions {
+        assert!(
+            i.effect.is_inscription_only(),
+            "{} 用了天赋树效果 {:?}",
+            i.id,
+            i.effect
+        );
+        assert!(
+            i.desc.contains('→'),
+            "{} 的 desc 没写出代价（缺 `→`）：{}",
+            i.id,
+            i.desc
+        );
+    }
+}
+
+/// 技能铭只能改自己棋手的技能。四个变体也必须是四种不同性质，不能重复。
+#[test]
+fn 技能铭各改自家技能且形态不重复() {
+    use std::collections::HashSet;
+    use tog_config::meta::{InscriptionLayer, MetaEffect, PilotId, SkillVariant};
+
+    let c = config();
+    let mut variants: HashSet<SkillVariant> = HashSet::new();
+    for pilot in PilotId::ALL {
+        let sig = c
+            .meta
+            .inscriptions
+            .iter()
+            .find(|i| i.pilot == pilot && i.layer == InscriptionLayer::Signature)
+            .unwrap_or_else(|| panic!("{pilot:?} 没有技能铭"));
+        match sig.effect {
+            MetaEffect::AlterSkill { skill, variant } => {
+                assert_eq!(skill, pilot.skill(), "{pilot:?} 的技能铭改错了技能");
+                assert!(
+                    variants.insert(variant),
+                    "{variant:?} 被两位棋手共用：技能铭要的是四种不同的改写性质"
+                );
+            }
+            other => panic!("{pilot:?} 的技能铭不是 AlterSkill：{other:?}"),
+        }
+    }
+    assert_eq!(variants.len(), 4);
+}
+
+/// 符文池解锁数必须等于符文枚数，且三档是 4/3/3。
+///
+/// 原配置 4+4+6=14，D7 付 600 神格买不到任何东西——因为符文只有 10 枚。
+#[test]
+fn 符文池解锁数等于符文枚数() {
+    let c = config();
+    let m = &c.meta;
+    assert_eq!(m.rune_count(), 10, "通用符文应为十枚");
+    assert_eq!(
+        m.unlocked_rune_total(),
+        m.rune_count() as u32,
+        "解锁总数与符文枚数不符：多出来的档位是空头支票"
+    );
+
+    let tiers: Vec<u32> = m
+        .branches
+        .iter()
+        .flat_map(|b| b.nodes.iter())
+        .filter_map(|n| match n.effect {
+            tog_config::meta::MetaEffect::UnlockRuneCount(n) => Some(n),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tiers, vec![4, 3, 3], "三档解锁应为 4/3/3");
+}
+
+/// 32 节点的价格合计必须等于节奏表的 `total_cost`。
+#[test]
+fn 天赋树总价与节奏表一致() {
+    let c = config();
+    let m = &c.meta;
+    let nodes: usize = m.branches.iter().map(|b| b.nodes.len()).sum();
+    assert_eq!(nodes, 32, "天赋树应为 4 支 × 8 节点");
+    assert_eq!(
+        m.node_cost_total(),
+        m.pacing.total_cost,
+        "节点价格合计与 pacing.total_cost 不符"
+    );
+}
+
+/// 铭文单价与条数必须落在局外消费清单里，不能只是文档里的 150×12。
+#[test]
+fn 铭文单价与条数进消费清单() {
+    let c = config();
+    let sink = c
+        .economy
+        .essence
+        .sink
+        .iter()
+        .find(|s| s.id == "inscription")
+        .expect("局外消费清单缺 inscription");
+    assert_eq!(
+        sink.count as usize,
+        c.meta.inscriptions.len(),
+        "清单条数与铭文枚数不一致"
+    );
+    assert_eq!(sink.unit_cost, 150, "铭文单价应为 150 神格");
+    assert_eq!(sink.total, sink.unit_cost * sink.count);
 }
