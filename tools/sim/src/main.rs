@@ -498,6 +498,24 @@ struct Params {
     /// 主 C 满级后，溢出等级是否流向最低级队友（docs/09 提出的修法）
     redirect_overflow: bool,
 
+    /// **等级差上限**（I8 候选 C 的测量旋钮）：`主C 有效等级 ≤ k × 全队均级`。
+    ///
+    /// `f64::INFINITY` 表示不限，此时折算恒等，全部历史数字可原样复现。
+    ///
+    /// # 为什么卡在「折算」而不是「发级」
+    /// 如果在上游（发级/分香火）就拦截，超出的等级会被**作废**——总等级下降，
+    /// 于是「集中度变低」和「总量变低」两个效应混在一起，测出来的差值无法归因。
+    /// 卡在 PV 折算这一层，等级经济完全不动，只改「同样的等级能换多少战力」，
+    /// 这正是 C′ 这条规则的语义：超出均级 k 倍的部分不计入战力。
+    ///
+    /// 折算同时作用于战斗属性分摊与碾压判定（都读「有效等级」），
+    /// 因为两者都是「等级→战力」的同一条换算，拆开会让规则半生不熟。
+    ///
+    /// # 为什么均级用原始等级算
+    /// 用有效等级算均级会自指：压下来的均级更低，上限更低，再压低……收敛到一个
+    /// 与初值无关的退化点。用原始等级做基准只有一次求值，结果确定、可复现。
+    level_gap: f64,
+
     // ── 掉落节奏 ──
     drops_battle: u8,
     drops_elite: u8,
@@ -554,6 +572,9 @@ impl Default for Params {
             draft_size: 3,
             dev_w: 0.0,
             redirect_overflow: true,
+
+            // 默认不限：候选 C 尚未裁决，测量旋钮的默认值必须是「关」
+            level_gap: f64::INFINITY,
 
             drops_battle: 1,
             drops_elite: 2,
@@ -667,6 +688,12 @@ struct RunResult {
     failed_at: Option<u8>,
     final_lv_avg: f64,
     final_lv_main: u16,
+    /// 折算后的主 C 等级与全队均级，两者分开存。
+    ///
+    /// 存分量而不是存比值，是为了与 `主C/均` 那一列用**同一个估计量**（比值之和），
+    /// 否则 `k = ∞` 时两列会差 0.01，读表的人会以为规则开了却看不出差异。
+    final_eff_main: f64,
+    final_eff_avg: f64,
     tags_collected: usize,
     tags_needed: usize,
     formed: bool,
@@ -694,12 +721,40 @@ struct RunResult {
 // 战力
 // ─────────────────────────────────────────────────────────────
 
-fn team_pv(gods: &[GodState; 6], gear: &[u8; 3], synergy: f64, dev_w: f64) -> f64 {
+/// 有效等级：超出 `gap × 全队均级` 的部分不计。
+///
+/// `gap = ∞`（默认）时恒等返回原始等级，一分不差——所以这个旋钮关掉时，
+/// 所有历史数字仍然可比。
+///
+/// 均级取**原始等级**的均值（理由见 [`Params::level_gap`]）。
+fn effective_levels(gods: &[GodState; 6], gap: f64) -> [u16; 6] {
+    let mut out = [1u16; 6];
+    for (i, g) in gods.iter().enumerate() {
+        out[i] = g.lv;
+    }
+    if !gap.is_finite() {
+        return out;
+    }
+    let mean = gods.iter().map(|g| f64::from(g.lv)).sum::<f64>() / 6.0;
+    let cap = (gap * mean).floor().max(1.0);
+    for slot in &mut out {
+        if f64::from(*slot) > cap {
+            *slot = cap as u16;
+        }
+    }
+    out
+}
+
+fn team_pv(gods: &[GodState; 6], gear: &[u8; 3], synergy: f64, dev_w: f64, gap: f64) -> f64 {
     //   avg  = 全员平均倍率（所有人都参与战斗，弱者会被先清掉）
     //   max  = 最强单位（单核流的核心：强者可以补弱者的输出空缺）
     //   eff  = avg + dev_w × (max − avg)
     // dev_w 是本模型最不可靠的假设，真实值只能靠实机校准（见 docs/09 §4）
-    let mults: Vec<f64> = gods.iter().map(|g| level_mult(g.lv)).collect();
+    //
+    // 等级差上限作用在**取倍率之前**：有效等级一路走到这里才开始换算战力，
+    // 上游一切（香火、赠级、溢出）都不受影响。
+    let eff_lv = effective_levels(gods, gap);
+    let mults: Vec<f64> = eff_lv.iter().map(|&lv| level_mult(lv)).collect();
     let avg = mults.iter().sum::<f64>() / 6.0;
     let hi = mults.iter().cloned().fold(0.0f64, f64::max);
     let eff = avg + dev_w * (hi - avg);
@@ -862,14 +917,19 @@ fn build_combatants(
     team_pv: f64,
     enemy_total: f64,
     room: &RoomDef,
+    gap: f64,
 ) -> Combatants {
-    let mults: Vec<f64> = gods.iter().map(|g| level_mult(g.lv)).collect();
+    // 分摊与碾压都读「有效等级」：等级差上限是「等级→战力」的换算规则，
+    // 不是战斗层的判定规则。若分摊压了、碾压不压，主 C 会既掉战力又保留 ×3，
+    // 测出来的就不是这条规则的单独效应。
+    let eff_lv = effective_levels(gods, gap);
+    let mults: Vec<f64> = eff_lv.iter().map(|&lv| level_mult(lv)).collect();
     let sum: f64 = mults.iter().sum::<f64>().max(1e-9);
     let mut player_pv = [0.0f64; 6];
     let mut player_level = [1u16; 6];
     for i in 0..6 {
         player_pv[i] = team_pv * mults[i] / sum;
-        player_level[i] = gods[i].lv;
+        player_level[i] = eff_lv[i];
     }
     Combatants {
         player_pv,
@@ -1089,7 +1149,7 @@ fn simulate(p: &Params, lo: &Loadout, rng: &mut Rng) -> RunResult {
             // ③ 流派引擎
             apply_engine(&mut gods, &tags, lo, p, &mut fs, rng, room.act);
             // ④ 战斗判定（真实扣血，不再是 PV 与需求比大小）
-            let pv_base = team_pv(&gods, &gear, p.synergy, p.dev_w);
+            let pv_base = team_pv(&gods, &gear, p.synergy, p.dev_w, p.level_gap);
             let pv_mult = 1.0 + p.avatar_pv * fs.avatars as f64;
             let freeze = 1.0 - p.frost_pv * fs.frost as f64;
             // 失败重打折扣与霜蚀削的是**敌人**，所以乘在敌方而不是乘在"需求"上。
@@ -1102,7 +1162,8 @@ fn simulate(p: &Params, lo: &Loadout, rng: &mut Rng) -> RunResult {
             last_ratio = if need > 0.0 { pv / need } else { 0.0 };
             let old_win = pv >= need;
 
-            let combat = build_combatants(&gods, pv, room.enemy_pv() * enemy_scale, room);
+            let combat =
+                build_combatants(&gods, pv, room.enemy_pv() * enemy_scale, room, p.level_gap);
             let outcome = resolve_battle(&combat);
             waves_tested += 1;
             if old_win {
@@ -1155,6 +1216,7 @@ fn simulate(p: &Params, lo: &Loadout, rng: &mut Rng) -> RunResult {
                         lo,
                         last_ratio,
                         (waves_tested, old_wins, new_wins),
+                        p.level_gap,
                     );
                 }
                 room_failed = true;
@@ -1177,6 +1239,7 @@ fn simulate(p: &Params, lo: &Loadout, rng: &mut Rng) -> RunResult {
                 lo,
                 last_ratio,
                 (waves_tested, old_wins, new_wins),
+                p.level_gap,
             );
         }
 
@@ -1216,6 +1279,7 @@ fn simulate(p: &Params, lo: &Loadout, rng: &mut Rng) -> RunResult {
         lo,
         last_ratio,
         (waves_tested, old_wins, new_wins),
+        p.level_gap,
     )
 }
 
@@ -1233,8 +1297,12 @@ fn finish(
     lo: &Loadout,
     pv_ratio: f64,
     tally: (u32, u32, u32),
+    gap: f64,
 ) -> RunResult {
     let avg = gods.iter().map(|g| g.lv as f64).sum::<f64>() / 6.0;
+    let eff_lv = effective_levels(gods, gap);
+    let eff_avg = eff_lv.iter().map(|&lv| f64::from(lv)).sum::<f64>() / 6.0;
+    let eff_main = f64::from(eff_lv[lo.main]);
     let max_tier = *gear.iter().max().unwrap();
     let essence = if cleared {
         (room.id as u32) * 8 + 3 * 15 + 3 * 40 + 100
@@ -1249,6 +1317,8 @@ fn finish(
         failed_at,
         final_lv_avg: avg,
         final_lv_main: gods[lo.main].lv,
+        final_eff_main: eff_main,
+        final_eff_avg: eff_avg,
         tags_collected: tags.len(),
         tags_needed: needed,
         formed: formed_room.is_some(),
@@ -1388,6 +1458,9 @@ struct Stats {
     formed_count: u32,
     lv_avg_sum: f64,
     lv_main_sum: u64,
+    /// 折算后的有效等级之和（主 C 与全队分开）
+    eff_main_sum: f64,
+    eff_avg_sum: f64,
     t5: u32,
     tags_sum: u64,
     essence_sum: u64,
@@ -1431,6 +1504,8 @@ impl Stats {
         }
         self.lv_avg_sum += r.final_lv_avg;
         self.lv_main_sum += r.final_lv_main as u64;
+        self.eff_main_sum += r.final_eff_main;
+        self.eff_avg_sum += r.final_eff_avg;
         if r.t5_achieved {
             self.t5 += 1;
         }
@@ -1673,10 +1748,202 @@ fn pearson(xs: &[f64], ys: &[f64]) -> f64 {
     num / (dx2.sqrt() * dy2.sqrt())
 }
 
+// ─────────────────────────────────────────────────────────────
+// I8 候选 C 的测量：等级差上限扫描
+// ─────────────────────────────────────────────────────────────
+
+/// 扫描档位。`∞` 必须留在第一位：它是「没有这条规则」的对照组，
+/// 也是全部历史数字可复现的锚点。
+///
+/// 档位是照着**实测集中度**选的，不是照整数选的：八流派的主C/均 落在 1.22–2.49
+/// （`docs/14 §3`），所以 2.5 以上等于没开、1.5 以下等于要求人人等值。
+/// 真正有信息量的区间就是 1.5–2.5，中间取密一些。
+const GAP_SCAN: [f64; 9] = [
+    f64::INFINITY,
+    2.40,
+    2.20,
+    2.00,
+    1.90,
+    1.80,
+    1.70,
+    1.60,
+    1.50,
+];
+
+/// 每档每流派的局数。
+///
+/// 与 ⑩ 定案表**同局数、同种子**（见 `run_suite`）：`k = ∞` 这一档是把折算换成恒等，
+/// 逐局结果与 ⑩ 逐字相同，于是「扫描的对照组 = 已发布基线」可以被机器验证，
+/// 而不是靠"看着差不多"。配对样本同时把跨档比较的方差抵消掉，
+/// 所以极差的差分是可信的，即使单档胜率还有 ±1pp 的抽样噪声。
+const GAP_RUNS: u32 = N_RUNS;
+
+/// 打印一行 8 流派的同一个指标。
+fn gap_row(label: &str, vals: &[f64], extra: &str) {
+    let mut nums = Vec::with_capacity(8);
+    for v in vals.iter().take(8) {
+        nums.push(format!("{:>7.1}", v));
+    }
+    if extra.is_empty() {
+        println!("  {:>6} {}", label, nums.join(""));
+    } else {
+        println!("  {:>6} {} | {}", label, nums.join(""), extra);
+    }
+}
+
+/// 打印一行 8 流派的 PV/需求。小数位比胜率多一位——
+/// 这八个数的整体量级都在 0.7–1.1，一位小数会被压成同一排「0.9」。
+fn gap_ratio_row(label: &str, vals: &[f64]) {
+    let mut nums = Vec::with_capacity(8);
+    for v in vals.iter().take(8) {
+        nums.push(format!("{v:>8.2}"));
+    }
+    println!("  {:>6} {}", label, nums.join(""));
+}
+
+/// 候选 C 的扫描：只拧「等级差上限」这一个数，其余全部不动。
+///
+/// # 为什么不重解标定
+/// 标定器看到「PV/需求」掉了，会加更多香火把集中型补回来——这正是
+/// `docs/14 §4.3` 记录的偏差：补偿把问题解决了两次，也就把测量毁了。
+/// 所以这里固定 1.10 线的解，让 k 成为唯一变量。
+///
+/// # 这个扫描能回答什么
+/// - 若极差随 k 收紧而明显收窄 → 100pp 里**集中度贡献了多少**有数了
+/// - 若收到 1.5 极差仍大 → 说明还有第二根轴，得看 A（选靶）而不是继续压等级
+/// - 副作用读数：PV/需求 一起掉多少 → 这条规则吃掉多少「数值」而非「结构」
+fn run_gap_scan(runs: u32) {
+    // 定案基线：1.10 线 + 0.80 总闸（docs/14 §3）。
+    //
+    // 标定在这里**现解一次**，之后九档共用。不能每档重解（会把集中型用香火补回去，
+    // 正是 §4.3 的偏差）；也不能直接用 `Params::default()` 里的常量——那是上一轮的解，
+    // 与 ⑩ 现解的值差 1%（养猪 1.2136 vs 1.2256），对照行就会对不上定案表。
+    // 现解一次约 3 秒，换「对照行 = 已发布基线」可以被逐格核对，值得。
+    let mut base = Params::default();
+    for i in 0..8 {
+        base.calib[i] = solve_calib_to_ratio(&Params::default(), i, CALIB_TARGET, 16, 200);
+    }
+    base.engine_scale = FINAL_SCALE;
+    let los = loadouts();
+
+    println!("\n{}", "═".repeat(118));
+    println!("⑨ 候选 C 扫描：等级差上限（有效等级 ≤ k × 全队均级）");
+    println!(
+        "  每档每流派 {} 局 · 与 ⑩ 定案表同种子 · 标定按 1.10 线现解一次后固定（不逐档重解）",
+        runs
+    );
+    println!("  标定系数：{:?}", base.calib);
+    println!("  判据：极差随 k 收窄多少，就是「集中度」在 100pp 里占多少");
+    println!("{}", "═".repeat(118));
+    println!(
+        "  {:>6} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} | {:>7} {:>6} {:>8}",
+        "k",
+        "轮回",
+        "单核",
+        "养猪",
+        "礼序",
+        "英灵",
+        "化身",
+        "霜蚀",
+        "归化",
+        "中位",
+        "极差",
+        "有效集中"
+    );
+
+    let mut ratio_table: Vec<(String, Vec<f64>)> = Vec::new();
+    let mut conc_table: Vec<(String, f64, f64)> = Vec::new();
+
+    for &k in &GAP_SCAN {
+        let mut p = base;
+        p.level_gap = k;
+        let mut rates = Vec::with_capacity(8);
+        let mut ratios = Vec::with_capacity(8);
+        let mut raw_conc = 0.0f64;
+        let mut eff_conc = 0.0f64;
+        for lo in &los {
+            let mut st = Stats::default();
+            for i in 0..runs {
+                // 与 `run_suite` 完全相同的种子配方：k = ∞ 那一档必须逐局复现 ⑩ 定案表
+                let mut rng = Rng::new(
+                    0x5EED_1234 ^ ((i as u64) << 17) ^ (lo.idx as u64 * 7919) ^ ((i as u64) * 31),
+                );
+                st.add(&simulate(&p, lo, &mut rng));
+            }
+            rates.push(st.pct(st.cleared));
+            ratios.push(st.pv_ratio_sum / st.runs.max(1) as f64);
+            // 单核（idx 1）是这条规则的主要受力点，单独记它的集中度
+            if lo.idx == 1 {
+                raw_conc = if st.lv_avg_sum > 0.0 {
+                    st.lv_main_sum as f64 / st.lv_avg_sum
+                } else {
+                    0.0
+                };
+                // 与 `主C/均` 同一估计量（比值之和），否则 k = ∞ 时两列会差 0.01
+                eff_conc = if st.eff_avg_sum > 0.0 {
+                    st.eff_main_sum / st.eff_avg_sum
+                } else {
+                    0.0
+                };
+            }
+        }
+
+        let mut sorted = rates.clone();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let med = (sorted[3] + sorted[4]) / 2.0;
+        let lo_v = sorted.iter().cloned().fold(f64::INFINITY, f64::min);
+        let hi_v = sorted.iter().cloned().fold(0.0f64, f64::max);
+        let label = if k.is_finite() {
+            format!("{k:.2}")
+        } else {
+            "∞".to_string()
+        };
+        gap_row(
+            &label,
+            &rates,
+            &format!("{:>7.1} {:>5.0}pp {:>8.2}", med, hi_v - lo_v, eff_conc),
+        );
+        ratio_table.push((label.clone(), ratios));
+        conc_table.push((label, raw_conc, eff_conc));
+    }
+
+    println!("\n  PV/需求（同一批局。掉下去的部分 = 这条规则吃掉的「数值」，不是「结构」）");
+    println!(
+        "  {:>6} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8}",
+        "k", "轮回", "单核", "养猪", "礼序", "英灵", "化身", "霜蚀", "归化"
+    );
+    for (label, ratios) in &ratio_table {
+        gap_ratio_row(label, ratios);
+    }
+
+    println!("\n  单核的集中度：原始 vs 折算后（差距 = 规则咬合的深度）");
+    println!("  {:>6} {:>10} {:>10}", "k", "原始主C/均", "有效主C/均");
+    for (label, raw, eff) in &conc_table {
+        println!("  {label:>6} {raw:>10.2} {eff:>10.2}");
+    }
+
+    println!("\n  注：k = ∞ 那一行是 0.80 总闸下的定案基线，应与 ⑩ 表逐格相同——");
+    println!(
+        "      同局数、同种子、同标定，唯一的差别是折算恒等。若不一致，先查种子配方与 calib。"
+    );
+}
+
 fn main() {
     if let Err(e) = init_config() {
         eprintln!("✖ 配置加载失败：{e}");
         std::process::exit(1);
+    }
+    // 子命令：只跑 I8 候选 C 的扫描，不跑整条 ⓪–⑧ 流水线。
+    // 带数字参数（流派序号）的旧用法不受影响——"gap" 解析成数字会失败，走不进这里。
+    if let Some(arg) = std::env::args().nth(1)
+        && (arg == "gap" || arg == "scan-gap")
+    {
+        let runs = std::env::args()
+            .nth(2)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(GAP_RUNS);
+        run_gap_scan(runs);
+        return;
     }
     println!(
         "╔══════════════════════════════════════════════════════════════════════════════════════════════════════════╗"
@@ -2103,4 +2370,46 @@ fn main() {
 
     println!("\n{}", "═".repeat(126));
     println!("判定标准由 docs/10 §9 与 docs/11 §6 共同定义。模型局限见 docs/12 §7。");
+}
+
+#[cfg(test)]
+mod gap_tests {
+    use super::*;
+
+    fn gods(lvs: [u16; 6]) -> [GodState; 6] {
+        let mut out = [GodState { lv: 1, xp: 0.0 }; 6];
+        for (slot, &lv) in out.iter_mut().zip(lvs.iter()) {
+            slot.lv = lv;
+        }
+        out
+    }
+
+    /// 旋钮关掉时必须恒等——否则全部历史数字（docs/09、12、14）都失去可比性。
+    #[test]
+    fn 不限时与原始等级相同() {
+        let g = gods([60, 8, 8, 8, 8, 8]);
+        assert_eq!(effective_levels(&g, f64::INFINITY), [60, 8, 8, 8, 8, 8]);
+    }
+
+    /// 只压超出的那一个，其余不动。均级 60/6=10，1.5 倍即 15。
+    #[test]
+    fn 只压超出均级倍数的单位() {
+        let g = gods([20, 8, 8, 8, 8, 8]);
+        assert_eq!(effective_levels(&g, 1.5), [15, 8, 8, 8, 8, 8]);
+    }
+
+    /// 均级取**原始**等级：85/6×2 = 28.33 → 28。
+    /// 若改用折算后的均级，函数会自指收敛，这条断言就是那个 bug 的探针。
+    #[test]
+    fn 均级按原始等级算() {
+        let g = gods([60, 5, 5, 5, 5, 5]);
+        assert_eq!(effective_levels(&g, 2.0)[0], 28);
+    }
+
+    /// 全员同等级时上限不该生效：人人 1 级、k=1.0 也不能把人压到 0 级。
+    #[test]
+    fn 全员同级时不上限也不归零() {
+        let g = gods([1, 1, 1, 1, 1, 1]);
+        assert_eq!(effective_levels(&g, 1.0), [1, 1, 1, 1, 1, 1]);
+    }
 }
