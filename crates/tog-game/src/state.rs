@@ -190,9 +190,21 @@ fn begin_battle(
     data: Res<GameData>,
     mut log: ResMut<BattleLog>,
     mut phase: ResMut<NextState<TurnPhase>>,
+    mut next: ResMut<NextState<AppState>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
+    // 空阵容不能开战。
+    //
+    // 这里必须把状态推回 `Ready`：`flow_hotkeys` 已经把状态切成 `Battle`，
+    // 直接 `return` 会留下一个"在战斗状态里、但没有 BattleSession"的死局，
+    // 空格按不出任何东西，玩家只能关窗口。
+    if roster.gods.is_empty() {
+        log.push("! 阵容为空：先点击手牌，再点己方格布阵");
+        next.set(AppState::Ready);
+        return;
+    }
+
     let rules = &data.rules;
     let mults: Vec<f32> = roster
         .gods

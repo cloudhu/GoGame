@@ -63,7 +63,7 @@ const ROSTER_PANTHEONS: [&str; 3] = ["Confucian", "Buddhist", "Daoist"];
 ///
 /// 名字来自配置，颜色来自本文件的调色表——颜色是表现参数，
 /// 让策划在 RON 里调十六进制色值只会增加沟通成本。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PantheonView {
     /// 阵营 id（与配置一致）。
     pub id: String,
@@ -101,31 +101,102 @@ pub(crate) fn pantheon_color(id: &str) -> Color {
 }
 
 /// 一名神祇的完整状态。规则层的镜像，不参与战斗结算。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GodEntry {
+    /// 稳定标识。
+    ///
+    /// **不要用 `Vec` 下标当身份**：上阵/下阵会改变顺序，`GodRoot` 里存下标的话，
+    /// 撤掉前排一个，后面所有模型的索引全部错位——症状是"点这个、亮那个"，
+    /// 而且只在增删之后复现。id 只增不减，增删多少次都不会撞。
+    pub id: u32,
     /// 中文名（来自配置）。
     pub name: String,
     /// 所属阵营。
     pub pantheon: PantheonView,
     /// 等级。
     pub level: u16,
-    /// 阵位行。
+    /// 阵位行（**相对行**，0 = 己方最前排）。
     pub row: u8,
     /// 阵位列。
     pub col: u8,
 }
 
-/// 队伍状态。选中索引也放这里——它是"整备阶段"的唯一可变输入。
+/// 队伍状态。整备阶段唯一的可变输入。
+///
+/// # 容量为什么在 Roster 上
+/// `rooms.board.max_deployed` 是平衡数值（配置），但"还能不能再上一尊"这个判定
+/// 属于阵容自己的不变量。放在资源里，测试可以构造一个容量 2 的 Roster 直接验证拒绝路径，
+/// 不必拉起一个 App 读配置。
 #[derive(Resource)]
 pub struct Roster {
     /// 上阵神祇。
     pub gods: Vec<GodEntry>,
     /// 当前选中下标。
     pub selected: usize,
+    /// 上阵上限。
+    pub capacity: usize,
+    /// 下一个可用 id。
+    next_id: u32,
 }
 
 impl Roster {
-    /// 按配置生成初始阵容：儒 / 释 / 道 各取 1 尊核心（前排）与 1 尊辅助（后排）。
+    /// 该格上站着谁。
+    #[must_use]
+    pub fn occupant(&self, row: u8, col: u8) -> Option<&GodEntry> {
+        self.gods.iter().find(|g| g.row == row && g.col == col)
+    }
+
+    /// 按 id 找下标。
+    ///
+    /// 线性查找是刻意的：上阵上限是个位数，哈希表带来的分配与维护成本
+    /// 远大于省下的几次比较。
+    #[must_use]
+    pub fn find(&self, id: u32) -> Option<usize> {
+        self.gods.iter().position(|g| g.id == id)
+    }
+
+    /// 还能不能再上一尊。
+    #[must_use]
+    pub fn has_room(&self) -> bool {
+        self.gods.len() < self.capacity
+    }
+
+    /// 上阵。返回新 id；位置被占或已满时返回 `None`。
+    ///
+    /// 这里同时挡掉"同格重复"与"超编"两种非法状态，调用方就不必先查一遍再插——
+    /// 先查后插的写法在两个系统里各写一次时，迟早有一处忘了查。
+    pub fn deploy(&mut self, mut god: GodEntry) -> Option<u32> {
+        if !self.has_room() || self.occupant(god.row, god.col).is_some() {
+            return None;
+        }
+        god.id = self.next_id;
+        self.next_id += 1;
+        let id = god.id;
+        self.gods.push(god);
+        Some(id)
+    }
+
+    /// 下阵。返回被撤下的那一尊。
+    pub fn undeploy(&mut self, id: u32) -> Option<GodEntry> {
+        let index = self.find(id)?;
+        let god = self.gods.remove(index);
+        // 删掉中间一个之后，选中下标可能越界或指到别人身上。
+        // 夹到末尾是唯一不会让 UI 指空的处理方式。
+        self.selected = self.selected.min(self.gods.len().saturating_sub(1));
+        Some(god)
+    }
+}
+
+impl Roster {
+    /// 按配置生成初始阵容。
+    ///
+    /// # 起手为什么只有 3 尊
+    /// 上阵上限是 6，如果开局就满员，"打出"这个动作永远没有落点——
+    /// 玩家买了卡也放不上去，卡牌系统等于死路。起手 3 尊留出 3 个空位，
+    /// 第一回合就有"把牌打上去"的空间。
+    ///
+    /// `TOG_DEMO_LEVELS` 下仍起手 6 尊：截图要一次对比全部质变档位，
+    /// 少了三尊就少三个档。这是唯一一处演示路径与试玩路径分叉的地方。
     ///
     /// # Panics
     /// 配置缺少这三个阵营之一时 panic。这是启动期不变量：
@@ -161,21 +232,55 @@ impl Roster {
             }
         }
 
-        let gods = picks
-            .into_iter()
-            .zip(ROSTER_SEATS)
-            .map(|((name, pantheon), (row, col))| GodEntry {
+        let demo = std::env::var("TOG_DEMO_LEVELS").is_ok();
+        if !demo {
+            picks.truncate(START_SEATS.len());
+        }
+        let seats: Vec<(u8, u8)> = if demo {
+            ROSTER_SEATS.to_vec()
+        } else {
+            START_SEATS.to_vec()
+        };
+
+        let mut roster = Self {
+            gods: Vec::new(),
+            selected: 0,
+            capacity: usize::from(config.rooms.board.max_deployed),
+            next_id: 0,
+        };
+        for ((name, pantheon), (row, col)) in picks.into_iter().zip(seats) {
+            roster.deploy(GodEntry {
+                id: 0,
                 name,
                 pantheon,
                 level: 1,
                 row,
                 col,
-            })
-            .collect();
-
-        Self { gods, selected: 0 }
+            });
+        }
+        roster
     }
 }
+
+#[cfg(test)]
+impl Roster {
+    /// 空阵容，供布阵逻辑的单测直接构造。生产路径只走 [`Roster::from_config`]。
+    pub(crate) fn empty(capacity: usize) -> Self {
+        Self {
+            gods: Vec::new(),
+            selected: 0,
+            capacity,
+            next_id: 0,
+        }
+    }
+}
+
+/// 起手三尊的阵位，`(相对行, 列)`。
+///
+/// **两翼前排 + 中轴后排**的正三角形。8 列的中轴落在 3 与 4 之间，
+/// 三尊并排必然偏半格，只有"2 / 5 夹角 + 中轴"这种排法是对称的——
+/// 队伍看起来是"摆出来的"，而不是"摆歪了"。
+const START_SEATS: [(u8, u8); 3] = [(0, 2), (0, 5), (1, 3)];
 
 /// 上阵六尊的阵位，`(相对行, 列)`。
 ///
@@ -256,6 +361,63 @@ impl BoardShape {
         )
     }
 
+    /// 世界坐标（XZ 平面）→ 格子。返回**世界行号**与列号。
+    ///
+    /// 这是 `cell_center` 的逆运算，也是布阵点击的唯一入口。
+    /// 两个半场各用一套反算公式：河界是**间隙**而不是格子，用一条直线公式
+    /// 统一映射的话，河带附近会算出一行"不存在的格子"，
+    /// 点河面就意外上阵一尊——这种错不会 panic，只会让人觉得"点歪了也认"。
+    ///
+    /// 判定用 `round` 后回验：落在格子边缘 0.5 格内算命中，出界或落在河带返回 `None`。
+    #[must_use]
+    pub fn cell_at(&self, x: f32, z: f32) -> Option<(u8, u8)> {
+        let col_f = x / CELL + (f32::from(self.cols) - 1.0) * 0.5;
+        let col = col_f.round();
+        if col < 0.0 || col > f32::from(self.cols.saturating_sub(1)) {
+            return None;
+        }
+        if (col_f - col).abs() > 0.5 {
+            return None;
+        }
+
+        let half_depth = self.depth() * 0.5;
+        let per_side = self.rows_per_side();
+        let last_row = f32::from(self.rows.saturating_sub(1));
+
+        // 上半场（蓝方，z 为负）：从远端边线往里推 (r + 0.5) 格
+        let up = (z + half_depth) / CELL - 0.5;
+        let up_r = up.round();
+        if up_r >= 0.0 && up_r <= f32::from(per_side.saturating_sub(1)) && (up - up_r).abs() <= 0.5
+        {
+            return Some((up_r as u8, col as u8));
+        }
+
+        // 下半场（红方，z 为正）：从近端边线往里推 (rows-1-r + 0.5) 格
+        let down = last_row - ((half_depth - z) / CELL - 0.5);
+        let down_r = down.round();
+        if down_r >= f32::from(per_side) && down_r <= last_row && (down - down_r).abs() <= 0.5 {
+            return Some((down_r as u8, col as u8));
+        }
+
+        None
+    }
+
+    /// 世界坐标 → **己方**相对行。敌方半场、河带、棋盘外一律 `None`。
+    ///
+    /// 布阵只能落在自己这半边（`docs/02 §7.1.2` 的整备约束）。
+    /// 把"是不是己方"收进这里，点击处理就不必再记一次行号换算。
+    #[must_use]
+    pub fn player_cell_at(&self, x: f32, z: f32) -> Option<(u8, u8)> {
+        let (world, col) = self.cell_at(x, z)?;
+        let per_side = self.rows_per_side();
+        if world < per_side {
+            None
+        } else {
+            // `world_row` 是 `per_side + row`，所以减回去就是相对行
+            Some((world - per_side, col))
+        }
+    }
+
     /// 行军目标：向河界推进一步，最多推进到自家河岸。
     ///
     /// "只在战斗时过界"的落地方式：整备阶段所有人站在 `seat()`；
@@ -284,8 +446,8 @@ impl BoardShape {
 /// 神祇根实体。部件通过 `ChildOf` 挂在它下面。
 #[derive(Component)]
 pub struct GodRoot {
-    /// 对应 `Roster::gods` 的下标。
-    pub index: usize,
+    /// 对应 `GodEntry::id`。**不是 `Vec` 下标**——增删会让下标失效。
+    pub id: u32,
 }
 
 /// 神祇部件。`Crown` 会随等级改变发光。
@@ -297,6 +459,97 @@ pub enum GodPart {
     Head,
     /// 冠：质变的视觉锚点。
     Crown,
+}
+
+/// 神祇三个部件的网格句柄。
+///
+/// 之前每次 `setup_board` 现算一份就够了；现在"打出"会在运行期随时生成模型，
+/// 每上阵一尊都 `meshes.add` 一遍，`Assets<Mesh>` 里会累积一串没人引用的网格。
+#[derive(Resource, Clone)]
+pub(crate) struct GodAssets {
+    pub(crate) body: Handle<Mesh>,
+    pub(crate) head: Handle<Mesh>,
+    pub(crate) crown: Handle<Mesh>,
+}
+
+/// 生成一尊神祇的表现体，返回根实体。
+///
+/// 起手阵容与"打出上阵"共用这一个函数。分开写两份的后果不是多几行代码，
+/// 而是有一处加了新部件、另一处没加——玩家会看到两种长得不一样的神，
+/// 而且只有其中一种会随等级发光。
+pub(crate) fn spawn_god(
+    commands: &mut Commands,
+    assets: &GodAssets,
+    materials: &mut Assets<StandardMaterial>,
+    shape: &BoardShape,
+    god: &GodEntry,
+) -> Entity {
+    let base = shape.seat(Side::Player, god.row, god.col);
+    let color = god.pantheon.color;
+
+    let root = commands
+        .spawn((
+            GodRoot { id: god.id },
+            // 初始就按基准缩放：`apply_level_visuals` 只在 `Roster` 变化时跑，
+            // 第一帧之前若不设，会闪一下"人跟格子一样高"的原尺寸。
+            Transform::from_translation(base).with_scale(Vec3::splat(GOD_BASE_SCALE)),
+            Visibility::default(),
+        ))
+        .id();
+
+    // 躯干
+    commands.spawn((
+        Mesh3d(assets.body.clone()),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: color,
+            perceptual_roughness: 0.7,
+            ..default()
+        })),
+        Transform::from_xyz(0.0, 0.65, 0.0),
+        GodPart::Body,
+        ChildOf(root),
+    ));
+
+    // 头
+    commands.spawn((
+        Mesh3d(assets.head.clone()),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: Color::srgb(0.90, 0.82, 0.68),
+            perceptual_roughness: 0.8,
+            ..default()
+        })),
+        Transform::from_xyz(0.0, 1.58, 0.0),
+        GodPart::Head,
+        ChildOf(root),
+    ));
+
+    // 冠：唯一随等级发光的部件，作为"变强"的视觉锚点
+    commands.spawn((
+        Mesh3d(assets.crown.clone()),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: Color::srgb(0.95, 0.84, 0.45),
+            emissive: LinearRgba::rgb(0.0, 0.0, 0.0),
+            perceptual_roughness: 0.3,
+            ..default()
+        })),
+        Transform::from_xyz(0.0, 2.02, 0.0),
+        GodPart::Crown,
+        ChildOf(root),
+    ));
+
+    root
+}
+
+/// 己方格子。挂 `Pickable`，点击时由 `deploy.rs` 的 observer 接手。
+///
+/// 存的是**相对行**（0 = 贴河那一排），与 `BoardPos` 同一套，
+/// 布阵逻辑不需要再减一次 `rows_per_side`。
+#[derive(Component, Clone, Copy)]
+pub struct CellTile {
+    /// 相对行。
+    pub row: u8,
+    /// 列。
+    pub col: u8,
 }
 
 /// 选中环。移动它表示当前选中的神祇。
@@ -423,11 +676,25 @@ fn setup_board(
             } else {
                 red_tile.clone()
             };
-            commands.spawn((
-                Mesh3d(tile_mesh.clone()),
-                MeshMaterial3d(mat),
-                Transform::from_xyz(pos.x, 0.0, pos.z),
-            ));
+            let tile = commands
+                .spawn((
+                    Mesh3d(tile_mesh.clone()),
+                    MeshMaterial3d(mat),
+                    Transform::from_xyz(pos.x, 0.0, pos.z),
+                ))
+                .id();
+            // 只有己方格可拾取：敌方格能点但点了没语义，挂上去只会让
+            // "为什么点敌人格子没反应"变成一个需要解释的问题。
+            // 挂 `Pickable` 之后，UI 在上层会先吃掉点击，布阵不必自己判断"是不是点在面板上"。
+            if row >= per_side {
+                commands.entity(tile).insert((
+                    CellTile {
+                        row: row - per_side,
+                        col,
+                    },
+                    Pickable::default(),
+                ));
+            }
         }
     }
 
@@ -476,68 +743,20 @@ fn setup_board(
         ));
     }
 
-    // ⑤ 神祇
-    let body_mesh = meshes.add(Cylinder::new(0.36, 1.3));
-    let head_mesh = meshes.add(Sphere::new(0.28));
-    let crown_mesh = meshes.add(Cone {
-        radius: 0.24,
-        height: 0.42,
-    });
-
-    for (index, god) in roster.gods.iter().enumerate() {
-        let base = shape.seat(Side::Player, god.row, god.col);
-        let color = god.pantheon.color;
-
-        let root = commands
-            .spawn((
-                GodRoot { index },
-                // 初始就按基准缩放：`apply_level_visuals` 只在 `Roster` 变化时跑，
-                // 第一帧之前若不设，会闪一下"人跟格子一样高"的原尺寸。
-                Transform::from_translation(base).with_scale(Vec3::splat(GOD_BASE_SCALE)),
-                Visibility::default(),
-            ))
-            .id();
-
-        // 躯干
-        commands.spawn((
-            Mesh3d(body_mesh.clone()),
-            MeshMaterial3d(materials.add(StandardMaterial {
-                base_color: color,
-                perceptual_roughness: 0.7,
-                ..default()
-            })),
-            Transform::from_xyz(0.0, 0.65, 0.0),
-            GodPart::Body,
-            ChildOf(root),
-        ));
-
-        // 头
-        commands.spawn((
-            Mesh3d(head_mesh.clone()),
-            MeshMaterial3d(materials.add(StandardMaterial {
-                base_color: Color::srgb(0.90, 0.82, 0.68),
-                perceptual_roughness: 0.8,
-                ..default()
-            })),
-            Transform::from_xyz(0.0, 1.58, 0.0),
-            GodPart::Head,
-            ChildOf(root),
-        ));
-
-        // 冠：唯一随等级发光的部件，作为"变强"的视觉锚点
-        commands.spawn((
-            Mesh3d(crown_mesh.clone()),
-            MeshMaterial3d(materials.add(StandardMaterial {
-                base_color: Color::srgb(0.95, 0.84, 0.45),
-                emissive: LinearRgba::rgb(0.0, 0.0, 0.0),
-                perceptual_roughness: 0.3,
-                ..default()
-            })),
-            Transform::from_xyz(0.0, 2.02, 0.0),
-            GodPart::Crown,
-            ChildOf(root),
-        ));
+    // ⑤ 神祇。网格句柄缓存进资源：上阵时再用，不能每次都 `meshes.add`，
+    //    否则买卖十几次之后 Assets 里堆着一串没人引用的网格。
+    let assets = GodAssets {
+        body: meshes.add(Cylinder::new(0.36, 1.3)),
+        head: meshes.add(Sphere::new(0.28)),
+        crown: meshes.add(Cone {
+            radius: 0.24,
+            height: 0.42,
+        }),
+    };
+    for god in &roster.gods {
+        spawn_god(&mut commands, &assets, &mut materials, &shape, god);
     }
+    commands.insert_resource(assets);
 
     // ⑥ 选中环。Bevy 的 Torus 默认就平躺在 XZ 平面（轴沿 Y），
     // 不要再绕 X 轴转 90°——那样会把它立起来。
@@ -576,7 +795,7 @@ fn march_out(
     mut commands: Commands,
 ) {
     for (entity, root) in &roots {
-        if let Some(god) = roster.gods.get(root.index) {
+        if let Some(god) = roster.find(root.id).and_then(|i| roster.gods.get(i)) {
             commands.entity(entity).insert(March(shape.march_target(
                 Side::Player,
                 god.row,
@@ -594,7 +813,7 @@ fn march_home(
     mut commands: Commands,
 ) {
     for (entity, root) in &roots {
-        if let Some(god) = roster.gods.get(root.index) {
+        if let Some(god) = roster.find(root.id).and_then(|i| roster.gods.get(i)) {
             commands
                 .entity(entity)
                 .insert(March(shape.seat(Side::Player, god.row, god.col)));
@@ -730,15 +949,15 @@ fn apply_level_visuals(
     }
     let max_level = f32::from(data.rules.level.range().max).max(1.0);
 
-    // ① 根实体缩放，同时建立 实体 → 神祇索引 的映射，供部件反查
-    let mut index_by_entity: HashMap<Entity, usize> = HashMap::new();
+    // ① 根实体缩放，同时建立 实体 → 神祇 id 的映射，供部件反查
+    let mut id_by_entity: HashMap<Entity, u32> = HashMap::new();
     for (entity, root, mut transform) in roots.iter_mut() {
-        let Some(god) = roster.gods.get(root.index) else {
+        let Some(god) = roster.find(root.id).and_then(|i| roster.gods.get(i)) else {
             continue;
         };
         let t = f32::from(god.level) / max_level;
         transform.scale = Vec3::splat(GOD_BASE_SCALE * (1.0 + t * 0.35));
-        index_by_entity.insert(entity, root.index);
+        id_by_entity.insert(entity, root.id);
     }
 
     // ② 冠的发光：按质变档位阶跃
@@ -746,10 +965,10 @@ fn apply_level_visuals(
         if *part != GodPart::Crown {
             continue;
         }
-        let Some(&index) = index_by_entity.get(&child_of.0) else {
+        let Some(&id) = id_by_entity.get(&child_of.0) else {
             continue;
         };
-        let Some(god) = roster.gods.get(index) else {
+        let Some(god) = roster.find(id).and_then(|i| roster.gods.get(i)) else {
             continue;
         };
         let (glow, r, g, b) = grade_visual(&data.rules.grades, god.level);
@@ -849,6 +1068,78 @@ mod tests {
             let enemy = s.march_target(Side::Enemy, row, 3);
             assert!(player.z >= limit - 1e-4, "红方第 {row} 行推到 {}", player.z);
             assert!(enemy.z <= -limit + 1e-4, "蓝方第 {row} 行推到 {}", enemy.z);
+        }
+    }
+
+    /// 拾取必须与摆模型同源：每个格心反算回来必须还是它自己。
+    /// 一旦两边各写一套公式，症状是"点右边的格子，人站到左边"——
+    /// 而且只在河界附近偏，越靠边越明显。
+    #[test]
+    fn 格心反算回自己() {
+        let s = shape();
+        for world in 0..s.rows {
+            for col in 0..s.cols {
+                let p = s.cell_center(world, col);
+                assert_eq!(
+                    s.cell_at(p.x, p.z),
+                    Some((world, col)),
+                    "世界行 {world} 列 {col} 反算失败（格心 {p:?}）"
+                );
+            }
+        }
+    }
+
+    /// 布阵只认己方半场；敌方格子在画面上点得到，但不该能往上放人。
+    #[test]
+    fn 只有己方半场能被点中() {
+        let s = shape();
+        for row in 0..s.rows_per_side() {
+            for col in 0..s.cols {
+                let mine = s.cell_center(s.world_row(Side::Player, row), col);
+                assert_eq!(
+                    s.player_cell_at(mine.x, mine.z),
+                    Some((row, col)),
+                    "己方相对行 {row} 列 {col}"
+                );
+                let theirs = s.cell_center(s.world_row(Side::Enemy, row), col);
+                assert_eq!(
+                    s.player_cell_at(theirs.x, theirs.z),
+                    None,
+                    "敌方相对行 {row} 列 {col} 不该可放置"
+                );
+            }
+        }
+    }
+
+    /// 河带不是格子。如果反算用一条直线覆盖整块棋盘，
+    /// 河心会被算成"第 4 行"，点水面就凭空上阵一尊。
+    #[test]
+    fn 河带与棋盘外不落格() {
+        let s = shape();
+        for z in [-0.30, -0.15, 0.0, 0.15, 0.30] {
+            assert_eq!(s.cell_at(0.0, z), None, "河带 z={z} 不该命中");
+        }
+        let mid = s.cell_center(4, 4);
+        assert_eq!(s.cell_at(mid.x, -s.depth()), None, "远端之外");
+        assert_eq!(s.cell_at(mid.x, s.depth()), None, "近端之外");
+        assert_eq!(s.cell_at(s.width(), mid.z), None, "右侧之外");
+        assert_eq!(s.cell_at(-s.width(), mid.z), None, "左侧之外");
+    }
+
+    /// 格内偏移（不到半格）仍归本格——拾取不能要求点得正中。
+    #[test]
+    fn 格内偏移仍归属本格() {
+        let s = shape();
+        let p = s.cell_center(6, 4);
+        // CELL = 1.3，半格 0.65；±0.6 还在格内
+        for dx in [-0.6f32, -0.2, 0.2, 0.6] {
+            for dz in [-0.6f32, 0.2, 0.6] {
+                assert_eq!(
+                    s.cell_at(p.x + dx, p.z + dz),
+                    Some((6, 4)),
+                    "偏移 ({dx}, {dz}) 应仍属本格"
+                );
+            }
         }
     }
 

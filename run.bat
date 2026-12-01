@@ -107,6 +107,7 @@ echo   [2]  ui_shop.png     shop open, 5 cards in hand
 echo   [3]  ui_hand8.png    8 cards, folded hand
 echo   [4]  ui_battle.png   crossing the river
 echo   [5]  ui_round2.png   auto flow into next round
+echo   [6]  deploy_start.png  fresh run: 3 gods, 2 cards
 echo   [0]  Back
 echo  ------------------------------------------------------------
 echo.
@@ -119,6 +120,7 @@ if "%SEL%"=="2" goto CAP_SHOP
 if "%SEL%"=="3" goto CAP_HAND8
 if "%SEL%"=="4" goto CAP_BATTLE
 if "%SEL%"=="5" goto CAP_ROUND2
+if "%SEL%"=="6" goto CAP_DEPLOY
 echo  Invalid selection.
 timeout /t 2 >nul
 goto CAPTURE_MENU
@@ -165,6 +167,13 @@ set "TOG_AUTOBATTLE=1"
 set "TOG_AUTOFLOW=1"
 set "TOG_CAPTURE=screenshots/ui_round2.png"
 set "TOG_CAPTURE_DELAY=7"
+goto DO_CAPTURE
+
+:CAP_DEPLOY
+call :CLEAR_ENV
+call :NEED_CARGO
+set "TOG_CAPTURE=screenshots/deploy_start.png"
+set "TOG_CAPTURE_DELAY=3.0"
 goto DO_CAPTURE
 
 :DO_CAPTURE

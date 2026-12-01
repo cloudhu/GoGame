@@ -17,8 +17,9 @@
 //! 3. `Startup` 跑规则层自检、建 3D 场景
 //!
 //! # 模块
-//! - [`board`]：九宫阵、神祇组装体、等级视觉、选择交互
+//! - [`board`]：8×8 双半场棋盘、神祇组装体、等级视觉、选择交互
 //! - [`cards`]：卡牌栏、卡牌商店、体力（回合内的数量决策）
+//! - [`deploy`]：把手牌打到棋盘上（布阵 / 撤回）
 //! - [`data`]：配置加载与规则参数包
 //! - [`state`]：`AppState` + `TurnPhase` 双层状态机、战斗推进、战报缓冲
 //! - [`hud`]：把等级 / 倍率 / 档位 / 战报搬上屏幕
@@ -26,6 +27,7 @@
 mod board;
 mod cards;
 mod data;
+mod deploy;
 mod hud;
 mod state;
 
@@ -36,6 +38,7 @@ use bevy::render::view::screenshot::{Screenshot, save_to_disk};
 use board::BoardPlugin;
 use cards::CardPlugin;
 use data::GameData;
+use deploy::DeployPlugin;
 use hud::HudPlugin;
 use state::FlowPlugin;
 
@@ -59,6 +62,9 @@ fn main() -> AppExit {
             }),
             ..default()
         }))
+        // 3D 拾取：己方格子挂了 `Pickable`，点击由 `deploy` 的 observer 接手。
+        // UI 与 3D 的优先级由 picking 统一仲裁——布阵因此不需要自己判断"是不是点在面板上"。
+        .add_plugins(MeshPickingPlugin)
         .insert_resource(ClearColor(Color::srgb(0.04, 0.05, 0.08)))
         .insert_resource(data)
         .add_plugins((
@@ -67,6 +73,7 @@ fn main() -> AppExit {
             FlowPlugin,
             HudPlugin,
             CardPlugin,
+            DeployPlugin,
             DevCapturePlugin,
         ))
         .add_systems(Startup, setup_camera)

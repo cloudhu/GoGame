@@ -271,11 +271,26 @@ fn refresh_hud(
         status.push_str(&format!("   {} 胜 / {} 场", log.wins, log.fights));
     }
 
-    let hint = "空格 开战/继续    1-6 选神    +/- 调级    Tab 跳档位    B 商店    F 刷新    A 买卡";
+    // 布阵是这一版的主交互，放在提示行最前——玩家第一次打开游戏时，
+    // "怎么让手里那张牌上场"是唯一会卡住他的问题。
+    //
+    // 分阶段给提示：交战中还挂着"点击布阵"，玩家会以为战斗里也能补人。
+    let hint = match state.get() {
+        AppState::Ready => {
+            "点击手牌 → 点己方格布阵 · Enter 放首位 · 点单位撤下 · 空格 开战 · B 商店 · F 刷新 · A 买卡"
+        }
+        AppState::Battle => "交战中 · 空格 继续",
+        AppState::Reward => "空格 进入下一回合（体力 +3）",
+    };
 
     // ② 选中卡片：标题单独上强调色
     let (title, card) = roster.gods.get(roster.selected).map_or_else(
-        || ("（无神祇）".to_string(), String::new()),
+        || {
+            (
+                "（空阵容）".to_string(),
+                "点击手牌，再点己方格布阵".to_string(),
+            )
+        },
         |g| {
             (
                 format!("{}（{}系）", g.name, g.pantheon.name),
@@ -285,7 +300,7 @@ fn refresh_hud(
     );
 
     // ③ 全队
-    let mut team = String::from("全队\n");
+    let mut team = format!("全队 {}/{}\n", roster.gods.len(), roster.capacity);
     for (i, g) in roster.gods.iter().enumerate() {
         // 用 ASCII 的 `>` 而不是 `▶`：后者会被系统按彩色 emoji 渲染，在深色面板上很刺眼。
         let mark = if i == roster.selected { ">" } else { " " };

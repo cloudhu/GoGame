@@ -28,6 +28,7 @@ use bevy::prelude::*;
 
 use crate::board::pantheon_color;
 use crate::data::GameData;
+use crate::deploy::Deploy;
 use crate::hud::{INK, INK_DIM, INK_HOT, LINE, PANEL, text_style};
 use crate::state::AppState;
 
@@ -60,6 +61,11 @@ const CARD_NAME: Color = Color::srgb(0.97, 0.96, 0.93);
 pub struct Card {
     /// 神名。
     pub name: String,
+    /// 阵营 id（`Confucian` / `Buddhist` …）。
+    ///
+    /// 卡面显示的是单字名，但"打出到棋盘"要构造 `PantheonView`（需要 id 查配色），
+    /// 单字名反查会撞名——8 个阵营的单字在改动后不一定唯一。
+    pub pantheon_id: String,
     /// 阵营单字名（儒 / 释 / 道 …）。
     pub pantheon: String,
     /// 阵营全名（礼乐·儒门）——底部色带用。
@@ -92,6 +98,24 @@ impl Card {
 #[derive(Resource)]
 pub struct CardPool(Vec<Card>);
 
+impl CardPool {
+    /// 按神名反查原始卡。
+    ///
+    /// 下阵要把单位还原成卡，而 `GodEntry` 只留了上阵必需字段（名字/阵营/等级/位置）。
+    /// 卡面要显示的词条、共鸣、说明都在卡池里——不在这里查，就得把卡的全部字段
+    /// 复制进 `GodEntry`，两处副本迟早不一致。
+    pub(crate) fn by_name(&self, name: &str) -> Option<&Card> {
+        self.0.iter().find(|c| c.name == name)
+    }
+}
+
+#[cfg(test)]
+impl CardPool {
+    pub(crate) fn for_test(cards: Vec<Card>) -> Self {
+        Self(cards)
+    }
+}
+
 /// 卡牌栏。固定 `hand_slots` 格，空格用 `None` 表示。
 ///
 /// 存储仍是定长槽位：**槽位是规则，卡面是表现**。玩家看得见的只有手里那几张，
@@ -105,18 +129,34 @@ pub struct Hand {
 
 impl Hand {
     /// 第一个空槽。
-    fn free_slot(&self) -> Option<usize> {
+    pub(crate) fn free_slot(&self) -> Option<usize> {
         self.slots.iter().position(Option::is_none)
     }
 
     /// 手里的实牌，按槽位顺序。
-    fn cards(&self) -> impl Iterator<Item = &Card> {
+    pub(crate) fn cards(&self) -> impl Iterator<Item = &Card> {
         self.slots.iter().filter_map(Option::as_ref)
     }
 
     /// 已占用的格数。
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.cards().count()
+    }
+
+    /// 取走某一槽的卡（打出）。
+    pub(crate) fn take(&mut self, slot: usize) -> Option<Card> {
+        self.slots.get_mut(slot).and_then(Option::take)
+    }
+
+    /// 放回一张卡（下阵回收）。满时返回 `false`，卡不落地。
+    pub(crate) fn push(&mut self, card: Card) -> bool {
+        match self.free_slot() {
+            Some(slot) => {
+                self.slots[slot] = Some(card);
+                true
+            }
+            None => false,
+        }
     }
 
     /// 手牌的内容指纹。变了才重建卡面。
@@ -175,7 +215,7 @@ pub struct Toast {
 
 impl Toast {
     /// 显示一条提示。
-    fn show(&mut self, text: impl Into<String>) {
+    pub(crate) fn show(&mut self, text: impl Into<String>) {
         self.text = text.into();
         self.ttl = 2.6;
     }
@@ -217,8 +257,11 @@ struct ShopRow;
 struct HandRoot;
 
 /// 手牌卡根实体。重建时要按它清场——只清卡，不清栏。
+///
+/// 带槽位索引：点击要回写"哪一格被选中"，而卡面是按实牌顺序铺的，
+/// 中间可能有空槽，不能用铺排序号当槽位。
 #[derive(Component)]
-struct HandCard;
+struct HandCard(usize);
 
 /// 商店按钮。
 #[derive(Component)]
@@ -270,6 +313,7 @@ fn init_cards(mut commands: Commands, data: Res<GameData>) {
         for god in &pantheon.gods {
             pool.push(Card {
                 name: god.name.clone(),
+                pantheon_id: pantheon.id.clone(),
                 pantheon: pantheon.name.clone(),
                 pantheon_full: pantheon.full_name.clone(),
                 role: role_name(&god.role),
@@ -294,11 +338,13 @@ fn init_cards(mut commands: Commands, data: Res<GameData>) {
         data.config.economy.shop.candidates as usize,
     );
 
-    // 起手带一张：不是"送卡"，是让卡牌栏在空手牌和有卡之间有个中间态——
-    // 全空时玩家看不到"手牌栏长什么样"，全靠买第一张来发现，反馈太晚。
+    // 起手两张：一张只够看清"手牌栏长什么样"，两张才有取舍——
+    // 棋盘留了 3 个空位，手里有 2 张时玩家第一回合就要决定"先上哪一尊"。
     let mut slots = vec![None; usize::from(cfg.hand_slots)];
-    if let Some(first) = pool.first() {
-        slots[0] = Some(first.clone());
+    for (i, slot) in slots.iter_mut().take(2).enumerate() {
+        if let Some(card) = pool.get(i) {
+            *slot = Some(card.clone());
+        }
     }
     // 开发期开关：`TOG_DEMO_HAND=n` 直接塞 n 张不同的牌。
     // 折叠只在 7~8 张时才发生，而"买到 8 张"要按 7 次 A——人手验证可以，
@@ -490,6 +536,7 @@ fn spawn_card(
     affordable: bool,
     margin_left: f32,
     offer: Option<usize>,
+    selected: bool,
 ) -> Entity {
     let m = CardMetrics::of(w);
 
@@ -500,12 +547,18 @@ fn spawn_card(
                 height: Val::Px(m.h),
                 margin: UiRect::left(Val::Px(margin_left)),
                 flex_direction: FlexDirection::Column,
-                border: UiRect::all(Val::Px(1.0)),
+                border: UiRect::all(Val::Px(if selected { 2.0 } else { 1.0 })),
                 border_radius: BorderRadius::all(Val::Px(7.0)),
                 ..default()
             },
             BackgroundColor(if affordable { CARD_BG } else { POOR_BG }),
-            BorderColor::all(shade(card.color, 0.95)),
+            // 选中用金色描边 + 加粗：折叠状态下每张卡只露出 80% 宽，
+            // 换个底色反而看不出来，边框是唯一"每张都完整可见"的边。
+            BorderColor::all(if selected {
+                INK_HOT
+            } else {
+                shade(card.color, 0.95)
+            }),
             Pickable::default(),
         ))
         .id();
@@ -692,7 +745,7 @@ fn hand_step(n: usize, w: f32) -> f32 {
 }
 
 /// 把当前手牌铺进栏里。调用前必须先清掉旧的卡（见 [`refresh_card_ui`]）。
-fn fill_hand(commands: &mut Commands, root: Entity, hand: &Hand) {
+fn fill_hand(commands: &mut Commands, root: Entity, hand: &Hand, selected: Option<usize>) {
     let n = hand.len();
     if n == 0 {
         commands.spawn((
@@ -705,12 +758,28 @@ fn fill_hand(commands: &mut Commands, root: Entity, hand: &Hand) {
     }
 
     let step = hand_step(n, HAND_CARD_W);
-    for (i, card) in hand.cards().enumerate() {
+    let mut shown = 0usize;
+    for (slot, card) in hand.slots.iter().enumerate() {
+        let Some(card) = card else {
+            continue;
+        };
         // 折叠的落地方式是**负外边距**，不是把卡缩小：
         // 卡宽一致，字就不会一张大一张小；叠起来只压住右缘，名字仍然露着。
-        let margin = if i == 0 { 0.0 } else { step - HAND_CARD_W };
-        let card_e = spawn_card(commands, card, HAND_CARD_W, true, margin, None);
-        commands.entity(card_e).insert((ChildOf(root), HandCard));
+        let margin = if shown == 0 { 0.0 } else { step - HAND_CARD_W };
+        let card_e = spawn_card(
+            commands,
+            card,
+            HAND_CARD_W,
+            true,
+            margin,
+            None,
+            selected == Some(slot),
+        );
+        commands
+            .entity(card_e)
+            .insert((ChildOf(root), HandCard(slot)))
+            .observe(click_hand_card);
+        shown += 1;
     }
 }
 
@@ -727,6 +796,7 @@ fn fill_shop(commands: &mut Commands, row: Entity, shop: &Shop, stamina: &Stamin
                     card.cost <= stamina.current,
                     0.0,
                     Some(i),
+                    false,
                 );
                 commands.entity(card_e).insert(ChildOf(row));
             }
@@ -944,6 +1014,41 @@ fn card_hotkeys(
     }
 }
 
+/// 点手牌 = 选中/取消选中。
+///
+/// 选中之后点棋盘格子才会放置；这是两段式，而不是"点一下牌直接飞到一个空位"——
+/// 自走棋的乐趣在站位，替玩家选位置等于把这一步删掉。
+fn click_hand_card(
+    event: On<PointerClick>,
+    cards: Query<&HandCard>,
+    state: Res<State<AppState>>,
+    hand: Res<Hand>,
+    mut deploy: ResMut<Deploy>,
+    mut toast: ResMut<Toast>,
+) {
+    if *state.get() != AppState::Ready {
+        return;
+    }
+    let Ok(card) = cards.get(event.entity) else {
+        return;
+    };
+    // 重建之后旧实体的 observer 已经随实体消失，这里再验一次槽位，
+    // 防止"点了一张已经被打出去的牌"把选中态指回空槽。
+    if hand.slots.get(card.0).and_then(Option::as_ref).is_none() {
+        return;
+    }
+    deploy.selected = if deploy.selected == Some(card.0) {
+        None
+    } else {
+        Some(card.0)
+    };
+    toast.show(if deploy.selected.is_some() {
+        "已选中 · 点击己方格布阵"
+    } else {
+        "已取消选择"
+    });
+}
+
 /// 点商店按钮 = 按 B。
 fn click_shop_button(_: On<PointerClick>, mut shop: ResMut<Shop>, mut toast: ResMut<Toast>) {
     toggle_shop(&mut shop, &mut toast);
@@ -979,6 +1084,7 @@ fn click_offer(
 fn refresh_card_ui(
     shop: Res<Shop>,
     hand: Res<Hand>,
+    deploy: Res<Deploy>,
     stamina: Res<Stamina>,
     toast: Res<Toast>,
     mut sig: ResMut<UiSig>,
@@ -1004,13 +1110,15 @@ fn refresh_card_ui(
     }
 
     // ② 手牌：内容变了就整行重建
-    let hand_sig = hand.signature();
+    // 选中态进指纹：它只改变其中一张卡的描边，但卡面是整行重建的，
+    // 不把选中算进指纹就永远等不到重建。
+    let hand_sig = format!("{}#{:?}", hand.signature(), deploy.selected);
     if sig.hand.as_deref() != Some(hand_sig.as_str()) {
         for entity in &hand_cards {
             commands.entity(entity).despawn();
         }
         if let Some(root_entity) = hand_root.iter().next() {
-            fill_hand(&mut commands, root_entity, &hand);
+            fill_hand(&mut commands, root_entity, &hand, deploy.selected);
             sig.hand = Some(hand_sig);
         }
     }
@@ -1110,6 +1218,7 @@ mod tests {
     fn card(cost: u32) -> Card {
         Card {
             name: "试".to_string(),
+            pantheon_id: "Confucian".to_string(),
             pantheon: "儒".to_string(),
             pantheon_full: "礼乐·儒门".to_string(),
             role: "核心".to_string(),
