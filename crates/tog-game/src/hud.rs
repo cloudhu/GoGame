@@ -256,7 +256,13 @@ fn refresh_talent_panel(
         } else {
             "（未实装 · 本局不生效）"
         };
-        text.push_str(&format!("\n  {}　{}{}\n      {}\n", i + 1, t.name, mark, t.desc));
+        text.push_str(&format!(
+            "\n  {}　{}{}\n      {}\n",
+            i + 1,
+            t.name,
+            mark,
+            t.desc
+        ));
     }
     if !pilot.taken.is_empty() {
         let names: Vec<&str> = pilot

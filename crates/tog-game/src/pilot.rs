@@ -309,7 +309,10 @@ impl Pilot {
                 draft.take(item.id.clone());
             }
         }
-        let picks = config.pilot.tier_rule(tier).map_or(3, |r| usize::from(r.picks));
+        let picks = config
+            .pilot
+            .tier_rule(tier)
+            .map_or(3, |r| usize::from(r.picks));
         let mut state = talent_seed(level, self.taken.len());
         let mut roll = |upper: usize| -> usize {
             if upper == 0 {
@@ -593,7 +596,10 @@ mod tests {
         let mut back = base(100.0);
         bonus.apply(&mut back, false);
         assert!((back.atk - 100.0).abs() < 1e-4, "后排不该吃到先锋");
-        assert!((back.crit_rate - 8.0).abs() < 1e-4, "暴击率对全队，不分前后");
+        assert!(
+            (back.crit_rate - 8.0).abs() < 1e-4,
+            "暴击率对全队，不分前后"
+        );
 
         // 空账必须是恒等：否则"没拿天赋"的局会凭空变强一点，
         // 而那点偏差会一路滚进曲线标定。

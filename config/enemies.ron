@@ -3,6 +3,25 @@
 // 对应文档：docs/06-数值总表.md §3
 // 公式：E(n) = base_act × 1.19^(slot-1) × type_coeff
 // 玩家需求 = E(n) × 1.15
+//
+// 【2026-12-02 标定：BaseAct ×1.15（100→115 / 240→276 / 560→644）】
+// 这次不是按 U8 记的 ×1.1 拍的，而是用 `tog-sim run` 在**新的玩家口径**下重量：
+// 人口做成表达式、天赋接线之后，玩家在幕一 BOSS 时的真实状态是
+// 「4 尊 + 2 张银档天赋」（棋手 Lv3，`pilot.ron` 的 deploy_cap=4），不再是起手那 2 尊。
+// 量具实测（每神 1 件装备，即 `TOG_AUTO_EQUIP=3` 的起手水平）：
+//   · 4 尊 + 2 天赋，k=1.00：BOSS 血线 64% → 判为"偏松"，与 U8 的判断一致；
+//   · 抬到 ×1.15 后同一口径 46%，2 尊极端口径（"只布了两尊就开战"）从 28% 变成
+//     "第一次输、烧一点神火重打后 32% 过"——曲线重新咬住了。
+//
+// 为什么是 1.15 而不是更高：**第 1 波的天花板卡死了它**。
+// `config_contract::起手不白送等级且第一波打得过` 要求第 1 波敌人 ≤ 一支 Lv1 满编队的
+// PV（base_stats.atk × LvMult(1) × 1.15 = 115）。115 就是上限，再高就是起手必输局。
+// 而"第 1 波不动、只抬后面几波"会撞上第二条约束：`run.rs` 的幕间回落 ≤25%——
+// 幕一 BOSS 一抬，幕二首房必须跟着抬，一路传到幕三。两条约束夹出来的解就是等比 ×1.15。
+//
+// 未标定的部分：幕三。量具的玩家侧只穿"每神 1–2 件 T1"，而真实玩家在幕三手里是
+// T3–T5——用这个量具去定幕三等于用测速仪量体温。幕三只做了等比平移（保持曲线形状），
+// 它的绝对值等装备阶位接入量具后再定。
 
 (
     schema_version: 1,
@@ -21,23 +40,23 @@
     // ── 逐房敌人战力（预计算，供策划直接查）─────────────────
     // 单一数据源：改 curve 参数后必须重跑生成本表
     rooms: [
-        (room: 1,  act: 1, slot: 1, type: "battle", base: 100,  coeff: 1.0, pv: 100,  need: 115, element: Some(Wood)),
-        (room: 2,  act: 1, slot: 2, type: "battle", base: 119,  coeff: 1.0, pv: 119,  need: 137, element: Some(Fire)),
-        (room: 3,  act: 1, slot: 3, type: "elite",  base: 142,  coeff: 1.4, pv: 198,  need: 228, element: Some(Water)),
-        (room: 4,  act: 1, slot: 4, type: "none",   base: 169,  coeff: 0.0, pv: 0,    need: 0, element: None),
-        (room: 5,  act: 1, slot: 5, type: "boss",   base: 201,  coeff: 1.5, pv: 301,  need: 346, element: Some(Earth)),
+        (room: 1,  act: 1, slot: 1, type: "battle", base: 115,  coeff: 1.0, pv: 115,  need: 132, element: Some(Wood)),
+        (room: 2,  act: 1, slot: 2, type: "battle", base: 137,  coeff: 1.0, pv: 137,  need: 158, element: Some(Fire)),
+        (room: 3,  act: 1, slot: 3, type: "elite",  base: 163,  coeff: 1.4, pv: 228,  need: 262, element: Some(Water)),
+        (room: 4,  act: 1, slot: 4, type: "none",   base: 194,  coeff: 0.0, pv: 0,    need: 0, element: None),
+        (room: 5,  act: 1, slot: 5, type: "boss",   base: 231,  coeff: 1.5, pv: 347,  need: 399, element: Some(Earth)),
 
-        (room: 6,  act: 2, slot: 1, type: "battle", base: 240,  coeff: 1.0, pv: 240,  need: 276, element: Some(Fire)),
-        (room: 7,  act: 2, slot: 2, type: "battle", base: 286,  coeff: 1.0, pv: 286,  need: 329, element: Some(Metal)),
-        (room: 8,  act: 2, slot: 3, type: "elite",  base: 340,  coeff: 1.4, pv: 476,  need: 547, element: Some(Wood)),
-        (room: 9,  act: 2, slot: 4, type: "none",   base: 405,  coeff: 0.0, pv: 0,    need: 0, element: None),
-        (room: 10, act: 2, slot: 5, type: "boss",   base: 481,  coeff: 1.5, pv: 722,  need: 830, element: Some(Water)),
+        (room: 6,  act: 2, slot: 1, type: "battle", base: 276,  coeff: 1.0, pv: 276,  need: 317, element: Some(Fire)),
+        (room: 7,  act: 2, slot: 2, type: "battle", base: 328,  coeff: 1.0, pv: 328,  need: 377, element: Some(Metal)),
+        (room: 8,  act: 2, slot: 3, type: "elite",  base: 390,  coeff: 1.4, pv: 546,  need: 628, element: Some(Wood)),
+        (room: 9,  act: 2, slot: 4, type: "none",   base: 464,  coeff: 0.0, pv: 0,    need: 0, element: None),
+        (room: 10, act: 2, slot: 5, type: "boss",   base: 552,  coeff: 1.5, pv: 828,  need: 952, element: Some(Water)),
 
-        (room: 11, act: 3, slot: 1, type: "battle", base: 560,  coeff: 1.0, pv: 560,  need: 644, element: Some(Earth)),
-        (room: 12, act: 3, slot: 2, type: "battle", base: 666,  coeff: 1.0, pv: 666,  need: 766, element: Some(Metal)),
-        (room: 13, act: 3, slot: 3, type: "elite",  base: 793,  coeff: 1.4, pv: 1110, need: 1277, element: Some(Fire)),
-        (room: 14, act: 3, slot: 4, type: "none",   base: 944,  coeff: 0.0, pv: 0,    need: 0, element: None),
-        (room: 15, act: 3, slot: 5, type: "boss",   base: 1123, coeff: 1.5, pv: 1685, need: 1938, element: Some(Earth)),
+        (room: 11, act: 3, slot: 1, type: "battle", base: 644,  coeff: 1.0, pv: 644,  need: 741, element: Some(Earth)),
+        (room: 12, act: 3, slot: 2, type: "battle", base: 766,  coeff: 1.0, pv: 766,  need: 881, element: Some(Metal)),
+        (room: 13, act: 3, slot: 3, type: "elite",  base: 912,  coeff: 1.4, pv: 1277, need: 1469, element: Some(Fire)),
+        (room: 14, act: 3, slot: 4, type: "none",   base: 1085, coeff: 0.0, pv: 0,    need: 0, element: None),
+        (room: 15, act: 3, slot: 5, type: "boss",   base: 1291, coeff: 1.5, pv: 1937, need: 2228, element: Some(Earth)),
     ],
 
     // ── 单位构成 ───────────────────────────────────────────

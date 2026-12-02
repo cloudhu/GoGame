@@ -101,11 +101,7 @@ fn 五行各行二十余将且都有核心() {
     //   ③ 中立的占位 `element`（Metal）会让"五行各一"变成"金有两个"。
     // 用 `.elemental()` 而不是 `filter(|p| p.id != "Neutral")`：后者是拿 id
     // 字符串当类型用，改名即失效。
-    assert_eq!(
-        c.factions.elemental().count(),
-        5,
-        "应是五行，不是八神系"
-    );
+    assert_eq!(c.factions.elemental().count(), 5, "应是五行，不是八神系");
     assert_eq!(c.factions.neutral().map(|p| p.gods.len()), Some(8));
 
     let mut total = 0;
@@ -1633,10 +1629,7 @@ fn 五行羁绊的三档在设计区间内() {
         invested, 9,
         "基础 6 + 天赋树三格 = 9——这是设计案里\"有的棋手能到 9 人\"的那条线"
     );
-    assert!(
-        invested >= 7,
-        "修正后仍然够不到 7，第三档羁绊就是死配置"
-    );
+    assert!(invested >= 7, "修正后仍然够不到 7，第三档羁绊就是死配置");
 
     // 配置里真的存在这些正修正，不是测试里凭空写的 [1,1,1]。
     // 正修正总数 = 天赋树 3 格 + 符文「兵符」1 格 = 4，顶到 10 人。
@@ -1965,13 +1958,7 @@ fn 人口是表达式且两端被夹住() {
     // ①-b 祭司真正的代价不是"少一份战力"，是**掉一个档位**。
     // 人多不加战力（god_pv 除以人数），所以那一格的痛点在羁绊：
     // 满级 5 席够得着第二档（5），永远够不着第三档（7）。
-    let tier3 = c
-        .factions
-        .resonance
-        .tiers
-        .last()
-        .expect("有三档")
-        .count;
+    let tier3 = c.factions.resonance.tiers.last().expect("有三档").count;
     assert!(
         base - 1 < tier3,
         "祭司满级 {}(=6-1) 席仍够到第三档（{tier3}），那它的代价就白写了",
@@ -2022,7 +2009,11 @@ fn 天赋聚合账只认已实装效果且分前后排() {
     // 先锋：**只给前排**。这条的方向由 `pick_target` 与 `BoardShape::seat` 共同定义。
     let b = pf.talent_bonus(&["gold_vanguard"]);
     assert_eq!(b.stat_pct(true, StatKind::Atk), 20, "前排应拿到先锋的 +20%");
-    assert_eq!(b.stat_pct(false, StatKind::Atk), 0, "后排拿不到先锋——拿得到就是前后排写反了");
+    assert_eq!(
+        b.stat_pct(false, StatKind::Atk),
+        0,
+        "后排拿不到先锋——拿得到就是前后排写反了"
+    );
 
     // 后阵：只给后排。
     let b = pf.talent_bonus(&["gold_backline"]);
@@ -2094,7 +2085,10 @@ fn 天赋池排除已拿但保留待实装() {
 
     let after = c.pilot.talent_pool(TalentTier::Gold, &["gold_vanguard"]);
     assert_eq!(after.len(), 8);
-    assert!(after.iter().all(|t| t.id != "gold_vanguard"), "已拿的不该再出现");
+    assert!(
+        after.iter().all(|t| t.id != "gold_vanguard"),
+        "已拿的不该再出现"
+    );
 
     assert!(
         after.iter().any(|t| t.status == TalentStatus::Pending),

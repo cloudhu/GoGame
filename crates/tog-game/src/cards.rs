@@ -2132,7 +2132,9 @@ fn sync_talent_effects(
 
     // ③ 每波香火：写进 `Run` 而不是在结算后补一笔（见该字段的注释）。
     //    负数修正夹到 0：香火是累加量，"每波 −300" 没有意义。
-    session.run.set_faith_bonus_per_wave(u32::try_from(bonus.faith_per_wave.max(0)).unwrap_or(0));
+    session
+        .run
+        .set_faith_bonus_per_wave(u32::try_from(bonus.faith_per_wave.max(0)).unwrap_or(0));
 }
 
 /// 花体力买棋手经验（`E` 键）。
@@ -2640,8 +2642,8 @@ mod tests {
     /// 只有这样才能证明"接线接上了"，而不只是"加减法没写错"。
     #[test]
     fn 天赋的刷新价手牌格与香火会真的变() {
-        let c = tog_config::Config::load_dir(&tog_config::Config::default_dir())
-            .expect("配置应能加载");
+        let c =
+            tog_config::Config::load_dir(&tog_config::Config::default_dir()).expect("配置应能加载");
         let rules = c.rules().expect("grades.ron 应能折成规则包");
         let plan = c.run_plan(1).expect("幕一应能装配");
         let session = crate::run::Session {

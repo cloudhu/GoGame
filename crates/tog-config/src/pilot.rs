@@ -879,7 +879,10 @@ impl PilotFile {
         let mut bonus = TalentBonus::default();
         for id in taken {
             let Some(t) = self.talents.items.iter().find(|t| t.id == *id) else {
-                debug_assert!(false, "天赋 id「{id}」不在 pilot.ron：它不会生效，也没人会知道");
+                debug_assert!(
+                    false,
+                    "天赋 id「{id}」不在 pilot.ron：它不会生效，也没人会知道"
+                );
                 continue;
             };
             bonus.add(t.effect);

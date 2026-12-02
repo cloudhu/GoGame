@@ -888,11 +888,8 @@ impl Config {
         //   ① 装备的 `pantheon` 适配：中立行没有相性装备，装备写 Neutral 等于永远吃不到加成；
         //   ② 同系共鸣 `equipment.resonance` 的键：中立凑三件同系不该有回报。
         // 若不排除中立，第 ② 条会要求为中立再写一条共鸣——而那条共鸣永远不会触发。
-        let pantheon_ids: HashSet<&str> = self
-            .factions
-            .elemental()
-            .map(|p| p.id.as_str())
-            .collect();
+        let pantheon_ids: HashSet<&str> =
+            self.factions.elemental().map(|p| p.id.as_str()).collect();
         let mut gear_ids: HashSet<&str> = HashSet::new();
         // 同腿跨度超过这条线就报错。20 件实测 0–2%，留 20 倍余量正是因为
         // 这条线拦的不是"数字难看"，而是**百分比被改回绝对值**这类退化。

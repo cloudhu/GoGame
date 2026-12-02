@@ -703,12 +703,7 @@ mod tests {
         // 火克金：若中立被当成金（它的 `element` 占位就是 Metal），
         // 这里会写出「相克 金-10%」——于是玩家看到一条他无法归因的减益。
         assert_eq!(
-            counter_label(
-                &only_guest,
-                Some(tog_core::Element::Fire),
-                &c,
-                &rules
-            ),
+            counter_label(&only_guest, Some(tog_core::Element::Fire), &c, &rules),
             "",
             "中立出现在了相克提示里"
         );

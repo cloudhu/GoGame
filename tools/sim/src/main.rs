@@ -775,7 +775,33 @@ fn team_pv(gods: &[GodState; 6], gear: &[u8; 3], synergy: f64, dev_w: f64, gap: 
 const SIM_DT: f32 = 0.5;
 
 /// 玩家阵位：前排 3 + 后排 3（与 `board.rs` 的上阵名单同构）。
-const PLAYER_POS: [(u8, u8); 6] = [(0, 0), (0, 1), (0, 2), (2, 0), (2, 1), (2, 2)];
+///
+/// 【2026-12-02 扩到 10 席】前 6 项**一字不动**——`units` / `gap` / `probe_battle`
+/// 以及 docs/09、12、14 的全部历史数字都建立在这六项上，动一项就全部失去可比性。
+/// 后 4 项是人口表达式的产物：基础 6 + 天赋树 3 + 符文 1 = 峰值 10（docs/19 §12）。
+///
+/// 排序不是随手排的：**先补满前排，再补后排**。第 7–9 尊落在 row 1（仍是前排，
+/// 因为本方 4 行里 row 0–1 是前排），第 10 尊才落到 row 3。若按"前排 3 / 后排 3"
+/// 轮流补，第 7 尊会被塞进后排——那会让"第 7 个人值不值"掺进一个阵位效应，
+/// 而这里要量的是人口本身。
+const PLAYER_POS: [(u8, u8); 10] = [
+    (0, 0),
+    (0, 1),
+    (0, 2),
+    (2, 0),
+    (2, 1),
+    (2, 2),
+    (1, 0),
+    (1, 1),
+    (1, 2),
+    (3, 0),
+];
+
+/// 本方前排的行数（row 0–1）。与 `board.rs` 里 `rows_per_side() / 2` 同一个数。
+///
+/// 写死而不是从配置推，是因为量具只装配 4 行的盘面；哪天真改成 5 行，
+/// 这个常量会在"天赋前后排"上出错，而错法是静默的——所以下面用断言把它钉住。
+const PLAYER_FRONT_ROWS: u8 = 2;
 
 /// 一次战斗的双方输入。
 struct Combatants {
@@ -4155,7 +4181,43 @@ fn run_run() {
     // 用来量**五行羁绊**：默认的金行两张是"2"，够不到第一档（3），
     // 于是"+6% 到底值不值"在默认量具里量不出来。
     // 写成 `行:角色位` 而不是写神名：改名、换阵容时它不会静默失效。
-    let shape_note = if let Ok(shape) = std::env::var("SIM_SHAPE") {
+    // `SIM_GODS=guansheng,linchong,...`：按**神 id** 直接组阵容。
+    //
+    // 为什么已有的 `SIM_SHAPE` 不够：它只认「行:角色位」，而 `god_by_role`
+    // 每行每个角色位只返回**第一尊**。金行的 Tactic 位实际有林冲 / 秦明 / 花荣三尊，
+    // 想凑"同阵营 7 尊吃三档"时 `SIM_SHAPE` 凑不出来——它会给你同一尊神七八次
+    // （然后被同名折叠吞掉）。这不是疏忽，是这个开关当初只服务于
+    // "三系 Core 各一尊"那个问题；人口变成表达式之后，第 7、第 8 尊是谁本身是变量。
+    //
+    // 两个开关同时给是**口径矛盾**，直接 panic 而不是让后一个静默覆盖前一个：
+    // 那种覆盖不会报错，只会让下一次读表的人不知道自己量的是哪套阵容。
+    assert!(
+        !(std::env::var("SIM_GODS").is_ok() && std::env::var("SIM_SHAPE").is_ok()),
+        "SIM_GODS 与 SIM_SHAPE 不能同时给：两套阵容口径会互相覆盖，结论无法归因"
+    );
+    let shape_note = if let Ok(list) = std::env::var("SIM_GODS") {
+        let mut out: Vec<Starter> = Vec::new();
+        for id in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let (p, g) = cfg
+                .factions
+                .pantheons
+                .iter()
+                .find_map(|p| p.gods.iter().find(|g| g.id == id).map(|g| (p, g)))
+                .unwrap_or_else(|| panic!("SIM_GODS 引用了不存在的 id {id}"));
+            // 同名折叠与起手牌同一条规则：同一个神上两次阵就是同一尊（走合成）。
+            if out.iter().any(|s| s.name == g.name) {
+                continue;
+            }
+            out.push(Starter {
+                pantheon: p.id.clone(),
+                name: g.name.clone(),
+                proto: g.proto,
+                art: g.art.to_art(),
+            });
+        }
+        starters = out;
+        format!("阵容来自 SIM_GODS（{} 尊）", starters.len())
+    } else if let Ok(shape) = std::env::var("SIM_SHAPE") {
         let mut out = Vec::new();
         for part in shape.split(',') {
             let (pid, role) = part
@@ -4183,6 +4245,46 @@ fn run_run() {
         format!("阵容 = 起手牌摊开（shop.ron 的 start_deck，同名折叠）{units_note}")
     };
 
+    // 第 11 尊会静默落在第 10 席上，量出来是"10 个人干活、11 份战力摊薄"，
+    // 而不是报错。这类错不掉、只让数字悄悄偏一点，必须在这里挡住。
+    assert!(
+        starters.len() <= PLAYER_POS.len(),
+        "阵容 {} 尊超过量具的 {} 个阵位：人口峰值 10，先扩 PLAYER_POS",
+        starters.len(),
+        PLAYER_POS.len()
+    );
+
+    // `SIM_TALENT=silver_forge,silver_edge,...`：本局已拿的天赋。
+    //
+    // sim 一直没有棋手等级路径，所以它的血线是"**一张天赋都没拿**"的口径
+    // （docs/19 §14.6 记过这个缺口）。人口与天赋接线之后，这个口径已经不代表玩家：
+    // 满状态玩家带着 9 尊、三档羁绊、5 张天赋上场，而五道乘区的最后一道
+    // 在量具里根本不存在。拿这个数去标定曲线，会把"玩家变强"误读成"曲线太松"。
+    //
+    // 这里**不猜玩家会拿什么**——排他性设计意味着不存在"默认 build"。
+    // 量具只回答"给我这组 id，血线是多少"：聚合走 `PilotFile::talent_bonus`，
+    // 落账走 `TalentBonus::apply`，与 `state.rs::layered_stats` 是同一份代码。
+    // 想量区间就换 id 跑两遍，想量单条就拿一条——结论由调用者负责，量具不代劳。
+    let talent_ids: Vec<String> = std::env::var("SIM_TALENT")
+        .map(|s| {
+            s.split(',')
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let talent_refs: Vec<&str> = talent_ids.iter().map(String::as_str).collect();
+    let talent = cfg.pilot.talent_bonus(&talent_refs);
+    // 香火类天赋（「什一税」）只在结算时兑现，必须写进 `Run`——
+    // 光算属性表会让它变成一条卡面上有、量具里没有的规则。
+    let talent_faith = u32::try_from(talent.faith_per_wave.max(0)).unwrap_or(0);
+    let talent_note = if talent_ids.is_empty() {
+        "天赋 0 张（未给 SIM_TALENT）".to_string()
+    } else {
+        format!("天赋 {} 张：{}", talent_ids.len(), talent_ids.join("+"))
+    };
+
     // 每尊神一件装备——**这一步是在复现游戏，不是在给量具加特权**。
     //
     // 第一版没做这一步，量出来 k=1.0 第 7 波全灭；而同一个 k 在游戏里
@@ -4203,21 +4305,40 @@ fn run_run() {
             ))
         })
         .collect();
+    // `SIM_GEAR=n`：每尊最多穿 n 件（默认 1，即历史口径）。
+    //
+    // 这个开关是**为曲线标定加的**，理由是一个必须承认的事实：
+    // "每神 1 件"不是幕一的真实装备水平。起手 `TOG_AUTO_EQUIP=3` 就已经 3 件，
+    // 走到幕一 BOSS（第 5 房）通常有 6–8 件，四尊人均近 2 件。
+    // 实测这个差值是**断崖级**的：4 尊 + 2 银在 k=1.0 下，
+    // 每神 1 件是 64% 零重打，裸装则是重打 2 次才 46% 过。
+    // 用"每神 1 件"当玩家真实血线，会把曲线标得偏松一大截。
+    let gear_per = std::env::var("SIM_GEAR")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(1)
+        .clamp(1, 3);
     let mut used = vec![false; gear_pool.len()];
     let mut worn: Vec<Vec<Standing>> = Vec::with_capacity(starters.len());
     for s in &starters {
         let proto = s.proto;
-        let pick = gear_pool
-            .iter()
-            .enumerate()
-            .position(|(i, (p, _))| !used[i] && *p == proto);
-        match pick {
-            Some(i) => {
-                used[i] = true;
-                worn.push(gear_pool[i].1.clone());
+        let mut mine: Vec<Standing> = Vec::new();
+        // 逐件按原型匹配，一件只能穿一次（与 `GearPool::auto_equip` 同一条规则）。
+        // 同原型没货就少穿，不借用别人的——借用会让"哪个原型吃香"这件事失真。
+        for _ in 0..gear_per {
+            let pick = gear_pool
+                .iter()
+                .enumerate()
+                .position(|(i, (p, _))| !used[i] && *p == proto);
+            match pick {
+                Some(i) => {
+                    used[i] = true;
+                    mine.extend(gear_pool[i].1.iter().copied());
+                }
+                None => break,
             }
-            None => worn.push(Vec::new()),
         }
+        worn.push(mine);
     }
 
     /// 一波的记录。
@@ -4323,6 +4444,9 @@ fn run_run() {
             // 而它恰恰会改变止步波——一个不重打的量具会把"第 9 波止步"
             // 报成一个比真实更难的结论。
             .with_flame(flame);
+        // 天赋的每波香火与波次香火在 `settle` 里同一行入账——量具若漏掉这一句，
+        // 「什一税」这类天赋就只在卡面上存在。每局重开一次，计数器不跨局累积。
+        run.set_faith_bonus_per_wave(talent_faith);
         let mut rows = Vec::new();
         let mut retries = 0u32;
         while let Some(w) = run.current().copied() {
@@ -4386,6 +4510,17 @@ fn run_run() {
                     stats
                 } else {
                     apply_standing(stats, &worn[i])
+                };
+                // 天赋是第五道乘区，排在装备**之后**——与 `layered_stats` 同序。
+                // 顺序不是风格问题：天赋的语义是"把你现在这套东西整体抬高 x%"，
+                // 若放在原型那一层，+10% 会随装备一起被稀释，最先拿到的银档
+                // 反而最不值。前后排由阵位决定（本方 row 0–1 是前排）。
+                let stats = if talent.is_empty() {
+                    stats
+                } else {
+                    let mut s = stats;
+                    talent.apply(&mut s, row < PLAYER_FRONT_ROWS);
+                    s
                 };
                 let unit = Unit::new(
                     u32::try_from(i).unwrap_or(0) + 1,
@@ -4493,12 +4628,24 @@ fn run_run() {
         "  量具开关：起手香火 {} · 神火 {flame} · 装备 {} · 战技 {} · 羁绊 +{:.0}%",
         start_faith,
         if no_gear {
-            "全卸（裸装）"
+            "全卸（裸装）".to_string()
+        } else if gear_per == 1 {
+            "每神 1 件".to_string()
         } else {
-            "每神 1 件"
+            format!("每神至多 {gear_per} 件")
         },
         if no_arts { "全关" } else { "开" },
         f64::from(res_pct) * 100.0
+    );
+    // 天赋这一行必须单独印：它是唯一一个"血线高低取决于调用者给了什么"的量具开关。
+    // 与人口、羁绊不同——那两样由阵容决定，阵容写在上面那一行里。
+    println!(
+        "  {talent_note}{}",
+        if talent_faith > 0 {
+            format!(" · 每波香火 +{talent_faith}")
+        } else {
+            String::new()
+        }
     );
 
     // ── ① 逐波明细（k = 1.0，配置原值）──
@@ -4552,10 +4699,14 @@ fn run_run() {
     println!();
     println!("【难度扫描】k = 敌人 PV 的整体乘数");
     println!(
-        "  {:>5}  {:<10}{:>5}{:>14}{:>8}",
-        "k", "结果", "波数", "最低血线", "终局Lv"
+        "  {:>5}  {:<10}{:>5}{:>14}{:>8}{:>6}",
+        "k", "结果", "波数", "最低血线", "终局Lv", "重打"
     );
     let mut first_fail: Option<f32> = None;
+    // 首次"必须烧神火"的档位。这是比血线更稳的标定点：
+    // 血线是连续量，会被量具缺装备这类系统性偏差整体推移；
+    // "跨没跨过重打门槛"是布尔量，偏差要被读到才能翻转它。
+    let mut first_retry: Option<f32> = None;
     let mut sweet: Vec<f32> = Vec::new();
     let mut k = 0.8f32;
     while k <= 2.001 {
@@ -4565,6 +4716,9 @@ fn run_run() {
         let won = out == Outcome::Cleared;
         if !won && first_fail.is_none() {
             first_fail = Some(k);
+        }
+        if retried > 0 && first_retry.is_none() {
+            first_retry = Some(k);
         }
         // "好难度"的判据：**打得完，但有一波血线掉到 60% 以下**。
         // 全程 80% 通关说明玩家没感到压力；早早全灭说明曲线断了。
@@ -4579,14 +4733,19 @@ fn run_run() {
             "止步".to_string()
         };
         println!(
-            "  {:>5}  {:<10}{:>5}{:>14}{:>8}",
-            format!("{k:.1}"),
+            "  {:>5}  {:<10}{:>5}{:>14}{:>8}{:>6}",
+            format!("{k:.2}"),
             verdict,
             rows.len(),
             format!("{low:.0}%（第 {at} 波）"),
-            rows.last().map_or(0, |r| r.level)
+            rows.last().map_or(0, |r| r.level),
+            if retried > 0 {
+                retried.to_string()
+            } else {
+                "—".to_string()
+            }
         );
-        k += 0.1;
+        k += 0.05;
     }
     println!();
     println!("  读法：");
@@ -4614,8 +4773,13 @@ fn run_run() {
         }
         _ => println!("  · **没有找到有压力的区间**：要么全程轻松，要么一崩到底，中间没有过渡"),
     }
+    if let Some(k) = first_retry {
+        // 这一行是标定的落点。上面那条"有压力的区间"跨了十来档，
+        // 宽到无法用来定一个数；而"从哪一档开始要烧神火"只有一个答案。
+        println!("  · 首次需要烧神火的档位（标定落点）：k = {k:.2}");
+    }
     if let Some(k) = first_fail {
-        println!("  · 首次打出 GG 的档位：k = {k:.1}");
+        println!("  · 首次打出 GG 的档位：k = {k:.2}");
     }
 
     // ── ③ 起手香火扫描 ──
@@ -5163,6 +5327,43 @@ fn run_units() {
 #[cfg(test)]
 mod gap_tests {
     use super::*;
+
+    /// 前 6 席是**历史口径**，一字都不许动。
+    ///
+    /// docs/09、12、14 的每一个数都建立在这 6 个坐标上：动一项，
+    /// "同一套阵容为什么少上一个人更强"这类结论就失去可比性，
+    /// 而输出看起来完全正常——这正是最该被断言挡住的那种错。
+    #[test]
+    fn 历史六席一字不动() {
+        assert_eq!(
+            &PLAYER_POS[..6],
+            &[(0, 0), (0, 1), (0, 2), (2, 0), (2, 1), (2, 2)],
+            "前 6 席是历史基线，改它等于让 docs/09、12、14 全部失效"
+        );
+    }
+
+    /// 第 7–10 席必须**先补满前排再补后排**，且不许与前 6 席重合。
+    ///
+    /// 重合会让两尊神叠在一格上（`pick_target` 只认行/列，不看是谁），
+    /// 而"第 10 个人"的边际收益会被算成"第 9 个人重复一次"。
+    #[test]
+    fn 后四席先补前排且不重叠() {
+        for (i, a) in PLAYER_POS.iter().enumerate() {
+            for b in &PLAYER_POS[i + 1..] {
+                assert_ne!(a, b, "阵位 {a:?} 被两个单位共用：人口口径会算重");
+            }
+            assert!(a.0 < 4, "行号 {a:?} 超出本方 4 行");
+            assert!(a.1 < 8, "列号 {a:?} 超出 8 列");
+        }
+        // 第 7–9 席（下标 6..9）落在 row 1，仍属前排；第 10 席才去后排。
+        for pos in &PLAYER_POS[6..9] {
+            assert!(
+                pos.0 < PLAYER_FRONT_ROWS,
+                "{pos:?} 是第 7–9 席，应当在补满前排之前不下后排"
+            );
+        }
+        assert!(PLAYER_POS[9].0 >= PLAYER_FRONT_ROWS, "第 10 席应当已经落到后排");
+    }
 
     fn gods(lvs: [u16; 6]) -> [GodState; 6] {
         let mut out = [GodState { lv: 1, xp: 0.0 }; 6];
