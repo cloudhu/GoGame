@@ -176,10 +176,16 @@ fn flow_hotkeys(
     keys: Res<ButtonInput<KeyCode>>,
     state: Res<State<AppState>>,
     roster: Res<Roster>,
+    pilot: Res<crate::pilot::Pilot>,
     mut toast: ResMut<crate::cards::Toast>,
     mut next: ResMut<NextState<AppState>>,
 ) {
     if !keys.just_pressed(KeyCode::Space) {
+        return;
+    }
+    // 天赋没选完不许开战：否则这一波在面板底下打完，
+    // 而天赋的效果一行都没进战斗。
+    if crate::pilot::talent_locked(&pilot) {
         return;
     }
     match state.get() {
@@ -232,6 +238,7 @@ fn restart_run(
     mut deploy: ResMut<crate::deploy::Deploy>,
     pool: Res<crate::cards::CardPool>,
     mut gear: ResMut<GearPool>,
+    mut pilot: ResMut<crate::pilot::Pilot>,
     mut log: ResMut<BattleLog>,
     mut next: ResMut<NextState<AppState>>,
 ) {
@@ -262,6 +269,19 @@ fn restart_run(
     // 换成起手那三张——留着旧槽位号，玩家点一下格子就会上阵一个他没选过的人。
     deploy.cancel_pending();
     crate::run::apply_levels(&mut roster, &session, &data.rules);
+
+    // 棋手也要退回开局。
+    //
+    // 这一行补的是一个**一直存在**的漏洞：上面把阵容、手牌、体力、商店、装备
+    // 全部重置了，唯独漏了棋手。于是第二局一起手就带着上一局的等级——
+    // 而等级直接给人口与商店阶位，"第二局特别容易"会被归因成数值问题。
+    // 天赋接进来之后这条更贵：上一局抽的牌会跟着进新的一局。
+    //
+    // 顺序放在 `reset_run_start` 之前：后者要把体力/手牌设回起手值，
+    // 而 `sync_talent_effects` 会在棋手变动后按"已拿天赋为空"重算这两样。
+    // 反过来的话，这一帧内会先按旧天赋算一次，再被重置覆盖——数值对，
+    // 但会多打一行自相矛盾的日志。
+    pilot.reset_for_new_run(&data.config);
 
     // 手牌、体力、商店一起回到起手状态。三者是同一次"开局"的三个面，
     // 分开重置会让第二局的第一次商店刷新用上一局的保底计数。
@@ -320,6 +340,54 @@ fn auto_advance(
     }
 }
 
+/// 一尊己方单位的最终属性：**原型 → 战技切出 → 装备 → 觉醒 → 天赋**。
+///
+/// # 为什么收成一个函数
+///
+/// 五道乘区的先后决定了"谁先把谁抬高"，而顺序写错的症状只是数值偏一点——
+/// 没人会在战报里发现。收成函数之后它才**可测**：`属性五道乘区一道都不许漏`
+/// 直接调它，而不是启动一整个 Bevy 世界去打一场。
+///
+/// # 顺序为什么是这个顺序
+///
+/// - **战技切出在装备之前**：切的是*原型的属性*，不是装备的。反过来的话，
+///   "每 3 击 ×1.6"会把玩家花体力买来的那件装备一起削一截，
+///   而卡面上写的是"每 3 击"，没人会读出"顺便削弱装备"这层意思。
+/// - **觉醒在装备之后**：等于"金身让你身上的每一件装备都更值钱"。
+/// - **天赋在最后**：它的语义是"把你现在这套整体抬高 x%"。
+///   放在前面会被装备与觉醒摊薄——银档是最先抽到的两张，
+///   却变成越到后期越不值钱，而卡面上写着固定的 +10%。
+///
+/// 前四道都是"乘在同一个数上"，所以它们的先后在**数值上**可交换；
+/// 真正会变的是将来某一道改成加法（例如"固定 +50 攻"）的时候。
+/// 那时候顺序就是结论，而这个函数是唯一要改的地方。
+#[allow(clippy::too_many_arguments)]
+fn layered_stats(
+    base: tog_core::combat::Stats,
+    art: tog_core::Art,
+    kind: tog_core::combat::DamageKind,
+    carve_ratio: f32,
+    standing: &[tog_core::gear::Standing],
+    awake: bool,
+    awake_mult: f32,
+    talent: &tog_config::pilot::TalentBonus,
+    is_front: bool,
+) -> tog_core::combat::Stats {
+    let stats = match art.carve(kind, carve_ratio) {
+        Some(cut) => cut.apply(base),
+        None => base,
+    };
+    let stats = tog_core::gear::apply_standing(stats, standing);
+    let stats = if awake {
+        tog_core::gear::awaken(stats, awake_mult)
+    } else {
+        stats
+    };
+    let mut stats = stats;
+    talent.apply(&mut stats, is_front);
+    stats
+}
+
 /// 整备 → 交战：把**单局推进给出的那一波**造成一场战斗。
 ///
 /// **打法**：队伍战力 = `基准 × 平均倍率 × 余量（enemies.ron）`，
@@ -335,6 +403,7 @@ fn begin_battle(
     shape: Res<BoardShape>,
     data: Res<GameData>,
     gear: Res<GearPool>,
+    pilot: Res<crate::pilot::Pilot>,
     session: Res<crate::run::Session>,
     mut log: ResMut<BattleLog>,
     mut phase: ResMut<NextState<TurnPhase>>,
@@ -357,6 +426,14 @@ fn begin_battle(
     // 逐人战力，**含阵营共鸣**。与整备面板上那个"我 XXX"共用 `run::god_pv`：
     // 两处各写一遍，迟早会变成"面板说优势、打起来是劣势"。
     let pvs = crate::run::god_pv(&roster, rules, &data.config);
+    // 天赋的属性账，整场只算一次：它是十几个枚举的匹配，
+    // 逐尊重算不慢，但"每尊各算一次"会让将来加一条带条件的属性加成
+    // （比如按人数加）时，漏改某一种单位类型而不自知。
+    let talent = pilot.talent_bonus(&data.config);
+    // 前线的判据：**本方 row 0 靠河**（`BoardShape::seat` 把 row 0 摆在河岸），
+    // 而 `pick_target` 取同列 row 最小者。两处合起来只有一个答案，
+    // 所以"前排"= 前半场那几行，不是后半场。写反过一次，见 `StatScope` 的注释。
+    let front_rows = shape.rows_per_side() / 2;
     // 战报/日志上那个"我方 N" = 逐人之和。与整备面板的 `run::team_pv`
     // 是同一个数（它就是逐人之和），这里不重新算一遍公式。
     let team_pv: f32 = pvs.iter().sum();
@@ -397,34 +474,18 @@ fn begin_battle(
         // 整场不变的东西没有理由每帧重算；更重要的是这样 `combat::step` 里
         // 那些 `attacker.stats.atk_speed` 的读取一行都不用改，分流点保持只有一处。
         let standing = gear.standing_for_god(god.id);
-        // ① 原型属性（由这一尊的 PV 摊出来）
-        let stats = proto.stats(pv);
-        // ② 战技的**切出**：先从原型属性里扣掉战技等价的那一份，再由触发器按节拍还回来。
-        //
-        // 顺序放在装备之前是刻意的：切的是**原型的属性**，不是装备的。
-        // 反过来的话，"每 3 击 ×1.6"会把玩家花体力买来的那件装备也一起削一截，
-        // 而卡面上写的是"每 3 击"，没人会读出"顺便削弱装备"这层意思。
-        //
-        // 数值上两个乘子落在同一条腿上时乘积可交换，所以这里的选择不影响结果——
-        // 影响的是**将来**：一旦某个战技切的是别条腿（例如"铁壁"切生命），
-        // 顺序就会决定装备的收益被不被牵连。
-        let stats = match god
-            .art
-            .carve(proto.kind(), data.config.factions.arts.carve_ratio)
-        {
-            Some(cut) => cut.apply(stats),
-            None => stats,
-        };
-        // ③ 装备整场加成
-        let stats = tog_core::gear::apply_standing(stats, &standing);
-        // ④ 觉醒乘区放在**装备之后**。顺序有意义：先装备后乘区，等于"金身让你
-        // 身上的每一件装备都更值钱"；反过来（先乘后加装备）会让觉醒的收益
-        // 随装备数量被稀释，越到后期越像没觉醒。
-        let stats = if god.awake {
-            tog_core::gear::awaken(stats, session.awake_mult)
-        } else {
-            stats
-        };
+        // 五道乘区一次性算完，顺序见 `layered_stats` 的注释。
+        let stats = layered_stats(
+            proto.stats(pv),
+            god.art,
+            proto.kind(),
+            data.config.factions.arts.carve_ratio,
+            &standing,
+            god.awake,
+            session.awake_mult,
+            &talent,
+            god.row < front_rows,
+        );
         let unit_id = u32::try_from(i).unwrap_or(0) + 1;
         player_ids.push(unit_id);
         units.push(
@@ -829,4 +890,106 @@ fn cleanup_battle(mut commands: Commands, enemies: Query<Entity, With<EnemyView>
         commands.entity(entity).despawn();
     }
     commands.remove_resource::<BattleSession>();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tog_config::pilot::{StatKind, StatScope, TalentBonus, TalentEffect};
+
+    fn base(atk: f32) -> tog_core::combat::Stats {
+        tog_core::combat::Stats {
+            atk,
+            mag: 100.0,
+            max_hp: 1000.0,
+            def: 100.0,
+            res: 100.0,
+            atk_speed: 1.0,
+            crit_rate: 0.0,
+            crit_dmg: 1.5,
+            pen: 0.0,
+        }
+    }
+
+    fn atk_talent(pct: i16, scope: StatScope) -> TalentBonus {
+        let mut b = TalentBonus::default();
+        b.add(TalentEffect::Stats {
+            scope,
+            stat: StatKind::Atk,
+            pct,
+        });
+        b
+    }
+
+    /// 五道乘区一道都不许漏，且天赋的两个前后排分支都要真的落地。
+    ///
+    /// `carve_ratio = 0.0` 让战技切出成为恒等（切出比例乘 0），
+    /// 于是这条测的只是"装备 + 觉醒 + 天赋三层叠起来等于逐层相乘"，
+    /// 而不是某个战技的定价——那是 `tog-core` 的事。
+    #[test]
+    fn 属性五道乘区一道都不许漏() {
+        use tog_core::Art;
+        use tog_core::combat::DamageKind;
+        use tog_core::gear::{GearStat, Standing};
+
+        let gear = [Standing::new(GearStat::Atk, 0.50)]; // +50%
+        let awake_mult = 2.0; // ×2
+        let talent = atk_talent(20, StatScope::All); // +20%
+
+        let s = layered_stats(
+            base(100.0),
+            Art::Cleave,
+            DamageKind::Physical,
+            0.0,
+            &gear,
+            true,
+            awake_mult,
+            &talent,
+            true,
+        );
+        // 100 × 1.5 × 2 × 1.2 = 360
+        assert!(
+            (s.atk - 360.0).abs() < 1e-3,
+            "三层应当逐层相乘，实得 {}",
+            s.atk
+        );
+        // 没有战技切出时，别的腿只被觉醒碰（×2），不该被天赋的 ATK 载重影响。
+        assert!((s.mag - 200.0).abs() < 1e-3, "天赋的 ATK 不该串到 MAG");
+    }
+
+    /// 天赋的前后排分支：同一份账，前排吃到、后排吃不到。
+    ///
+    /// 这条钉的是 `is_front` 的传参有没有接反——接反的症状是
+    /// 「先锋」加给了后排，而所有数值都对、日志也正常。
+    #[test]
+    fn 天赋的前后排由阵位决定() {
+        use tog_core::Art;
+        use tog_core::combat::DamageKind;
+
+        let talent = atk_talent(20, StatScope::Front);
+        let front = layered_stats(
+            base(100.0),
+            Art::Cleave,
+            DamageKind::Physical,
+            0.0,
+            &[],
+            false,
+            1.0,
+            &talent,
+            true,
+        );
+        let back = layered_stats(
+            base(100.0),
+            Art::Cleave,
+            DamageKind::Physical,
+            0.0,
+            &[],
+            false,
+            1.0,
+            &talent,
+            false,
+        );
+        assert!((front.atk - 120.0).abs() < 1e-3, "前排应 +20%");
+        assert!((back.atk - 100.0).abs() < 1e-3, "后排不该 +20%");
+    }
 }

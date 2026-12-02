@@ -26,8 +26,8 @@
 
 use bevy::prelude::*;
 use tog_config::Config;
-use tog_config::pilot::PilotId;
-use tog_core::pilot::{LevelUp, MAX_LEVEL, PilotProgress};
+use tog_config::pilot::{PilotId, TalentBonus, TalentTier};
+use tog_core::pilot::{Draft, LevelUp, MAX_LEVEL, PilotProgress};
 
 /// 棋手资源。
 #[derive(Resource)]
@@ -43,6 +43,44 @@ pub struct Pilot {
     /// 界面才能说清"棋手·祭司 −1"。这也是 `sync_roster_capacity`
     /// 敢允许容量下降的前提——可见的代价才是代价。
     pub capacity_mods: Vec<CapacityMod>,
+    /// 本局已拿的天赋 id（按拿到的顺序）。
+    ///
+    /// 存 id 而不是存整条 [`TalentCfg`]：天赋的数值口径只能有一份，
+    /// 那就是 `pilot.ron`。缓存整条配置之后，改一次数值就会出现
+    /// "本局拿的还是旧版本"的幽灵——而它只在跨版本读档时才看得见。
+    pub taken: Vec<String>,
+    /// 待选的天赋（升级时排队，选一张就弹出队首）。
+    ///
+    /// 用队列而不是单个字段：一次加经验可能连升两级（`add_xp` 返回 `Vec`），
+    /// 而界面一次只显示三张。用一个字段会让第二次升级**覆盖**第一次，
+    /// 症状是"连升两级只给了一次天赋"，且没有任何东西会报。
+    pub offers: Vec<TalentOffer>,
+}
+
+/// 一次天赋三选一。
+#[derive(Debug, Clone)]
+pub struct TalentOffer {
+    /// 哪一档。
+    pub tier: TalentTier,
+    /// 触发它的等级（界面写"Lv4 金档"用）。
+    pub level: u8,
+    /// 候选天赋 id，长度 = 该档的 `picks`（池子不足时更短）。
+    pub ids: Vec<String>,
+}
+
+/// 一次选择的结果（提示与日志用）。
+#[derive(Debug, Clone)]
+pub struct PickedTalent {
+    /// id。
+    pub id: String,
+    /// 中文名。
+    pub name: String,
+    /// 档位。
+    pub tier: TalentTier,
+    /// 是否已实装。`false` 的牌这一局不会产生任何效果。
+    pub live: bool,
+    /// 一句话说明。
+    pub desc: String,
 }
 
 /// 一条人口修正。
@@ -72,6 +110,8 @@ impl Pilot {
             id,
             progress: PilotProgress::new(),
             capacity_mods: Vec::new(),
+            taken: Vec::new(),
+            offers: Vec::new(),
         };
         // 棋手自带的代价与收益在装配时就落进修正表。
         //
@@ -162,10 +202,141 @@ impl Pilot {
         self.progress.remaining(&curve)
     }
 
-    /// 加经验，返回升级事件。调用方负责把事件转成提示与天赋三选一。
+    /// 加经验，返回升级事件。每次升级顺手把三选一排进队列。
+    ///
+    /// # 为什么排队写在这里，而不是各个调用点
+    ///
+    /// 「加经验」有三个入口：每波保底（`start_round`）、花体力买（`buy_pilot_xp`）、
+    /// 将来的事件牌。任何一个入口漏掉排队，那一级的天赋就静默消失——
+    /// 玩家只会觉得"这次升级没给我东西"，而日志里看不出任何异常。
+    /// 收敛到这一个函数之后，新增入口**不可能**漏。
     pub fn add_xp(&mut self, amount: u32, config: &Config) -> Vec<LevelUp> {
         let curve = xp_curve(config);
-        self.progress.add_xp(amount, &curve)
+        let ups = self.progress.add_xp(amount, &curve);
+        for up in &ups {
+            if let Some(offer) = self.make_offer(config, up.level) {
+                self.offers.push(offer);
+            }
+        }
+        ups
+    }
+
+    /// 本局已拿天赋的聚合账。
+    ///
+    /// 每次调用都重算，不缓存：账的成本是十几条枚举的匹配，
+    /// 而缓存要维护"什么时候失效"——失效漏一处的症状是
+    /// "新拿的天赋不生效，重进一次才生效"，最难复现的一类。
+    #[must_use]
+    pub fn talent_bonus(&self, config: &Config) -> TalentBonus {
+        let ids: Vec<&str> = self.taken.iter().map(String::as_str).collect();
+        config.pilot.talent_bonus(&ids)
+    }
+
+    /// 是否有一张待选的天赋。为真时其它输入应当锁住。
+    ///
+    /// 不锁的后果不是崩溃，是玩家能在选天赋的同时开战——
+    /// 于是这一波打完了、天赋还没选，而面板还挂着。
+    #[must_use]
+    pub fn has_pending_talent(&self) -> bool {
+        !self.offers.is_empty()
+    }
+
+    /// 队首那次三选一。
+    #[must_use]
+    pub fn pending_talent(&self) -> Option<&TalentOffer> {
+        self.offers.first()
+    }
+
+    /// 选队首那次三选一里的第 `idx` 张。
+    ///
+    /// 越界或没有待选时返回 `None`（不改任何状态）：界面可能因为
+    /// 一帧的时序差异点到一个已经弹出的面板，拒绝比 `panic` 合适。
+    pub fn pick_talent(&mut self, idx: usize, config: &Config) -> Option<PickedTalent> {
+        let offer = self.offers.first()?;
+        let id = offer.ids.get(idx)?.clone();
+        let tier = offer.tier;
+        // 配置里查不到这张：说明 id 的来源与 `pilot.ron` 脱节了。
+        // 这种时候**不能**默默把 offer 弹掉——那等于白送一次升级。
+        let cfg = config
+            .pilot
+            .talents
+            .items
+            .iter()
+            .find(|t| t.id == id)
+            .unwrap_or_else(|| panic!("天赋 id「{id}」不在 pilot.ron（候选池从哪里来的？）"));
+        let picked = PickedTalent {
+            id: id.clone(),
+            name: cfg.name.clone(),
+            tier,
+            live: cfg.status == tog_config::pilot::TalentStatus::Live,
+            desc: cfg.desc.clone(),
+        };
+        self.taken.push(id);
+        self.offers.remove(0);
+        Some(picked)
+    }
+
+    /// 这一级该给哪一档的三张候选。
+    ///
+    /// 抽不满时返回剩下的那几张（`Draft::offer` 不重复凑数）——
+    /// 金档 9 条里有 6 条还没实装，但**仍在池子里**：
+    /// 滤掉它们会让 Lv4 只剩两行候选、Lv6 一张都抽不出，
+    /// 那等于用一个看不见的规则告诉玩家"你的升级没了"。
+    fn make_offer(&self, config: &Config, level: u8) -> Option<TalentOffer> {
+        let tier = config.pilot.level(level).talent_tier?;
+        let full: Vec<String> = config
+            .pilot
+            .talent_pool(tier, &[])
+            .into_iter()
+            .map(|t| t.id.clone())
+            .collect();
+        let mut draft: Draft<String> = Draft::new();
+        // 已拿的、**以及队列里还没选的那几组候选**，都算已占用。
+        //
+        // 为什么队列里的也要占位：一次加经验可能连升两级，两次候选在同一轮里
+        // 生成，而 `taken` 要到玩家点选才变。不排除的话，第一组和第二组可能
+        // 同时出现「淬火」——玩家从第一组选走它，第二组还摆着一张已经拿过的，
+        // 选它就是拿第二遍。
+        //
+        // 代价是第二组从略小的池子里抽（银档 10 条少 3 条，仍然够三选一），
+        // 换来的是"同一时刻不存在两张重复候选"这个硬保证。
+        let queued = || self.offers.iter().flat_map(|o| o.ids.iter());
+        for item in &config.pilot.talents.items {
+            if item.tier != tier {
+                continue;
+            }
+            if self.taken.contains(&item.id) || queued().any(|q| *q == item.id) {
+                draft.take(item.id.clone());
+            }
+        }
+        let picks = config.pilot.tier_rule(tier).map_or(3, |r| usize::from(r.picks));
+        let mut state = talent_seed(level, self.taken.len());
+        let mut roll = |upper: usize| -> usize {
+            if upper == 0 {
+                return 0;
+            }
+            // splitmix64 的一步：常数来自参考实现，不自己编。
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            usize::try_from((z ^ (z >> 31)) % upper as u64).unwrap_or(0)
+        };
+        let ids = draft.offer(&full, picks, &mut roll);
+        if ids.is_empty() {
+            return None;
+        }
+        Some(TalentOffer { tier, level, ids })
+    }
+
+    /// 退回开局状态。新一局必须调用。
+    ///
+    /// 之前 `restart_run` 重置了阵容、手牌、体力、商店、装备，**唯独没有重置棋手**。
+    /// 症状是第二局一起手就带着上一局的等级——而等级直接给人口与商店阶位，
+    /// 于是"第二局特别容易"会被归因成数值问题，永远查不到这行漏掉的重置。
+    /// 天赋加进来之后这条更贵：上一局抽的牌会跟着进新的一局。
+    pub fn reset_for_new_run(&mut self, config: &Config) {
+        *self = Self::for_pilot(config, self.id);
     }
 }
 
@@ -173,6 +344,34 @@ impl Pilot {
 #[must_use]
 pub fn xp_curve(config: &Config) -> Vec<u32> {
     config.pilot.levels.iter().map(|l| l.xp_to_next).collect()
+}
+
+/// 天赋三选一没选完时，锁住其它输入。
+///
+/// # 为什么必须锁
+///
+/// 不只是"体验上应该锁"。`board.rs` 的 `handle_input` 用**数字键 1–6 选神**，
+/// 而三选一也用 1/2/3。不锁的话按一次 `1` 会同时做两件事：选中场上第一尊，
+/// 并从三张里挑走第一张——玩家以为自己只是在选天赋，回头发现选中的神变了。
+///
+/// 这类"两个系统抢同一个键"的冲突，症状是"偶尔选错"，最难归因的一类。
+#[must_use]
+pub fn talent_locked(pilot: &Pilot) -> bool {
+    pilot.has_pending_talent()
+}
+
+/// 三选一的种子。
+///
+/// 与商店同一条约定：**固定**。种子固定意味着同一级永远抽到同一组候选，
+/// 于是截图、录像、复现 bug 都对得上。代价是"每局的升级顺序一样"——
+/// 一个 Demo 阶段可以接受，等有正式的 run seed 时换成它即可（只需改这一行）。
+///
+/// 分量是 `(等级, 已拿张数)`：只用等级不行——同一级可能因为连升被排两次，
+/// 两次给同一组候选等于三选一变成"二选一 + 一张废牌"。
+fn talent_seed(level: u8, taken: usize) -> u64 {
+    let mut s = 0x7A1E_57C0_DEAD_BEEFu64 ^ u64::from(level);
+    s = s.wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ taken as u64;
+    s ^ (s >> 29)
 }
 
 /// 调试开关：`TOG_DEMO_PILOT_LV=n`。
@@ -202,6 +401,8 @@ mod tests {
             id: PilotId::Ascetic,
             progress: PilotProgress::new(),
             capacity_mods: Vec::new(),
+            taken: Vec::new(),
+            offers: Vec::new(),
         };
         assert_eq!(me.deploy_cap(&c), 3, "Lv1 人口上限应与 pilot.ron 一致");
         assert_eq!(me.rank_cap(&c), 2, "Lv1 只出 1–2 阶");
@@ -211,6 +412,8 @@ mod tests {
             id: PilotId::Ascetic,
             progress: PilotProgress::at_level(MAX_LEVEL),
             capacity_mods: Vec::new(),
+            taken: Vec::new(),
+            offers: Vec::new(),
         };
         assert_eq!(max.deploy_cap(&c), 6, "满级应能铺满 6 格");
         assert_eq!(max.to_next(&c), None);
@@ -223,6 +426,8 @@ mod tests {
             id: PilotId::Ascetic,
             progress: PilotProgress::new(),
             capacity_mods: Vec::new(),
+            taken: Vec::new(),
+            offers: Vec::new(),
         };
         // 4 经验 = Lv1→Lv2（曲线首项），刚好一级
         let ups = me.add_xp(4, &c);
@@ -265,5 +470,151 @@ mod tests {
         assert_eq!(me.deploy_cap(&c), 9, "基础 6 + 三格天赋 = 9");
         me.set_capacity_mod("天赋·阵位扩展 I", 1);
         assert_eq!(me.deploy_cap(&c), 9, "同来源应覆盖，不是叠加");
+    }
+
+    /// 升级会排一次三选一，档位跟着等级表走。
+    #[test]
+    fn 升级排一次三选一且档位跟着等级() {
+        let c = config();
+        let mut me = Pilot::for_pilot(&c, PilotId::Ascetic);
+        assert!(me.offers.is_empty(), "Lv1 不该有待选");
+
+        let ups = me.add_xp(4, &c); // Lv1→Lv2
+        assert_eq!(ups.len(), 1);
+        assert_eq!(me.offers.len(), 1, "升一级应排一次");
+        let offer = me.pending_talent().expect("应有一次待选");
+        assert_eq!(offer.tier, TalentTier::Silver, "Lv2 给银档");
+        assert_eq!(offer.ids.len(), 3, "三选一 = 三张候选");
+        assert_eq!(offer.level, 2);
+    }
+
+    /// 连升两级要排两次，而且两组候选**不许重叠**。
+    ///
+    /// 重叠的后果不是崩溃：玩家从第一组选走「淬火」，第二组还摆着一张淬火，
+    /// 选它就是拿第二遍——而"同档不重复"是设计里的一条硬规则。
+    #[test]
+    fn 连升两级排两次且两组候选不重叠() {
+        let c = config();
+        let mut me = Pilot::for_pilot(&c, PilotId::Ascetic);
+        // Lv1→Lv2 需 4，Lv2→Lv3 需 6
+        let ups = me.add_xp(10, &c);
+        assert_eq!(ups.len(), 2, "10 点经验应连升两级");
+        assert_eq!(me.offers.len(), 2, "两级应排两次，不许互相覆盖");
+
+        let a = &me.offers[0].ids;
+        let b = &me.offers[1].ids;
+        let overlap: Vec<&String> = a.iter().filter(|id| b.contains(id)).collect();
+        assert!(overlap.is_empty(), "两次候选出现重叠：{overlap:?}");
+    }
+
+    /// 选一张：入账、出队、并立刻进入聚合账。
+    #[test]
+    fn 选一张会记账并出队() {
+        let c = config();
+        let mut me = Pilot::for_pilot(&c, PilotId::Ascetic);
+        me.add_xp(4, &c);
+
+        let before = me.offers.len();
+        let picked = me.pick_talent(0, &c).expect("应能选中");
+        assert_eq!(me.taken, vec![picked.id.clone()], "选中的 id 必须入账");
+        assert_eq!(me.offers.len(), before - 1, "选完应出队");
+
+        // 账要立刻反映出来：不需要"再启动一次"才生效。
+        let bonus = me.talent_bonus(&c);
+        let any = bonus.crit_pp != 0
+            || bonus.faith_per_wave != 0
+            || bonus.reroll_delta != 0
+            || bonus.hand_delta != 0
+            || bonus.stat_pct(true, tog_config::pilot::StatKind::Atk) != 0
+            || bonus.stat_pct(true, tog_config::pilot::StatKind::Mag) != 0
+            || bonus.stat_pct(true, tog_config::pilot::StatKind::Def) != 0
+            || bonus.stat_pct(true, tog_config::pilot::StatKind::Res) != 0
+            || bonus.stat_pct(true, tog_config::pilot::StatKind::Hp) != 0
+            || bonus.stat_pct(true, tog_config::pilot::StatKind::AtkSpeed) != 0;
+        assert!(any, "刚拿的天赋在账上是空的：{}", picked.name);
+    }
+
+    /// 拿过的银档不会再出现在银档候选里（跨档不受影响——但本作 id 不跨档）。
+    #[test]
+    fn 同档不会重复给已拿的() {
+        let c = config();
+        let mut me = Pilot::for_pilot(&c, PilotId::Ascetic);
+        me.add_xp(4, &c);
+        let taken = me.pick_talent(0, &c).expect("应能选中").id;
+
+        // 越过金档直接再要一组银档候选：它不该包含已经拿过的那张。
+        let again = me.make_offer(&c, 2).expect("银档池子还够");
+        assert!(
+            again.ids.iter().all(|id| *id != taken),
+            "已拿的「{taken}」又出现在候选里"
+        );
+    }
+
+    /// 天赋乘区真的落到属性上，且前排/后排各拿各的。
+    ///
+    /// 这条测的是"接上了"，不是"数值对不对"——数值在 config 的契约测试里。
+    /// 两处分开的理由：乘区写错（比如乘成加法）在配置层看不出来。
+    #[test]
+    fn 天赋乘区落到属性且分前后排() {
+        use tog_config::pilot::TalentBonus;
+        use tog_core::combat::Stats;
+
+        let c = config();
+        let mut bonus = TalentBonus::default();
+        // 直接用配置里的两条真效果，不手编数字：手编的数字会和配置漂开。
+        for id in ["gold_vanguard", "silver_edge"] {
+            let t = c
+                .pilot
+                .talents
+                .items
+                .iter()
+                .find(|t| t.id == id)
+                .expect("配置里应有这条");
+            bonus.add(t.effect);
+        }
+
+        let base = |atk: f32| Stats {
+            atk,
+            mag: 0.0,
+            max_hp: 100.0,
+            def: 0.0,
+            res: 0.0,
+            atk_speed: 1.0,
+            crit_rate: 0.0,
+            crit_dmg: 1.5,
+            pen: 0.0,
+        };
+
+        let mut front = base(100.0);
+        bonus.apply(&mut front, true);
+        assert!((front.atk - 120.0).abs() < 1e-4, "前排应 +20% ATK");
+        assert!((front.crit_rate - 8.0).abs() < 1e-4, "暴击率是绝对百分点");
+
+        let mut back = base(100.0);
+        bonus.apply(&mut back, false);
+        assert!((back.atk - 100.0).abs() < 1e-4, "后排不该吃到先锋");
+        assert!((back.crit_rate - 8.0).abs() < 1e-4, "暴击率对全队，不分前后");
+
+        // 空账必须是恒等：否则"没拿天赋"的局会凭空变强一点，
+        // 而那点偏差会一路滚进曲线标定。
+        let mut plain = base(100.0);
+        TalentBonus::default().apply(&mut plain, true);
+        assert!((plain.atk - 100.0).abs() < 1e-6);
+        assert!((plain.crit_rate - 0.0).abs() < 1e-6);
+    }
+
+    /// 新一局必须把棋手退回开局：等级、天赋都要清。
+    #[test]
+    fn 重开一局会清掉等级与天赋() {
+        let c = config();
+        let mut me = Pilot::for_pilot(&c, PilotId::Ascetic);
+        me.add_xp(10, &c);
+        let _ = me.pick_talent(0, &c);
+        assert!(me.level() > 1 && !me.taken.is_empty());
+
+        me.reset_for_new_run(&c);
+        assert_eq!(me.level(), 1, "重开应回到 Lv1");
+        assert!(me.taken.is_empty(), "重开应清掉天赋");
+        assert!(me.offers.is_empty(), "重开应清掉待选");
     }
 }

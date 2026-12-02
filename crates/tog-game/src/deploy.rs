@@ -548,13 +548,17 @@ fn handle_play_requests(
     mut hand: ResMut<Hand>,
     mut deploy: ResMut<Deploy>,
     mut toast: ResMut<Toast>,
+    pilot: Res<crate::pilot::Pilot>,
     roots: Query<(Entity, &GodRoot)>,
     mut commands: Commands,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
     // 不在整备阶段就把队列读空：留着的话，下一轮整备会突然补上一张牌，
     // 玩家会看到"我什么都没点，怎么多了一尊"。
-    let ready = *state.get() == AppState::Ready;
+    // 三选一没选完时也走"不可用"这条路——但**仍然要把消息读掉**：
+    // 留在队列里，选完天赋的那一帧会一次性补上两三次布阵，
+    // 而玩家看到的是"我没点，怎么多了两尊"。
+    let ready = *state.get() == AppState::Ready && !crate::pilot::talent_locked(&pilot);
     let ctx = session.deploy_ctx();
     for req in requests.read() {
         if !ready {
@@ -789,11 +793,15 @@ fn hotkey_deploy(
     mut hand: ResMut<Hand>,
     mut deploy: ResMut<Deploy>,
     mut toast: ResMut<Toast>,
+    pilot: Res<crate::pilot::Pilot>,
     roots: Query<(Entity, &GodRoot)>,
     mut commands: Commands,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
     if *state.get() != AppState::Ready || !keys.just_pressed(KeyCode::Enter) {
+        return;
+    }
+    if crate::pilot::talent_locked(&pilot) {
         return;
     }
     let ctx = session.deploy_ctx();
@@ -1448,6 +1456,10 @@ mod tests {
             .insert_resource(hand)
             .insert_resource(Deploy::default())
             .insert_resource(Toast::default())
+            // `handle_play_requests` 读棋手来判断"天赋三选一是否还没选完"，
+            // 所以夹具里必须有一个棋手——没有它，系统参数校验就会失败，
+            // 而那堆报错里不会出现"Pilot"三个字（Bevy 的 Resource 校验只说"不存在"）。
+            .insert_resource(crate::pilot::Pilot::from_config(&c))
             // `spawn_god` 会为躯干/头/冠各建一份材质，所以这个 `Assets` 必须在场。
             .insert_resource(Assets::<StandardMaterial>::default())
             .insert_resource(State::new(AppState::Ready))

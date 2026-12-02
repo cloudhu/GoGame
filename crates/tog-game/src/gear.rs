@@ -402,12 +402,18 @@ fn gear_hotkeys(
     keys: Res<ButtonInput<KeyCode>>,
     state: Res<State<crate::state::AppState>>,
     data: Res<crate::data::GameData>,
+    pilot: Res<crate::pilot::Pilot>,
     roster: Res<Roster>,
     pool: Option<ResMut<GearPool>>,
     mut toast: ResMut<crate::cards::Toast>,
 ) {
     use crate::state::AppState;
     if *state.get() != AppState::Ready {
+        return;
+    }
+    // 三选一的面板在正中，装备面板在右侧——两者同时响应按键会让
+    // "选天赋"和"换装备"混成一件事。
+    if crate::pilot::talent_locked(&pilot) {
         return;
     }
     let Some(mut pool) = pool else { return };

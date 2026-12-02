@@ -174,6 +174,13 @@ pub struct Run {
     flame: u8,
     /// 起手神火。重开一局由构造新 `Run` 恢复，不在结算里回填。
     flame_max: u8,
+    /// 每波额外香火（天赋「什一税」这类）。
+    ///
+    /// 挂在 `Run` 上而不是在结算之后由界面补一笔：`faith` 同时是
+    /// **神威等级的输入**（`level_for`）。补在 `settle` 之后，等级就会按
+    /// 旧香火算一级，而玩家看到的是新香火——"香火够了但等级没跟上"，
+    /// 这类偏差不会报错，只会让配平表慢慢失真。
+    faith_bonus_per_wave: u32,
     /// 本房已经重打了几次。
     ///
     /// 它决定"神火庇佑"的力度：每重打一次，这一波敌人少 15%。
@@ -225,8 +232,27 @@ impl Run {
             max_level: range.max,
             flame: 0,
             flame_max: 0,
+            faith_bonus_per_wave: 0,
             retry_stacks: 0,
         })
+    }
+
+    /// 设定每波额外香火（天赋给的）。
+    ///
+    /// 用 setter 而不是构造参数：天赋是在**局中**抽到的，构造时还不知道。
+    /// 每次已拿天赋变化时都应重设一次（游戏层由 `sync_talent_effects` 负责），
+    /// 传 0 即撤销——所以它必须能减，否则洗点或改配置后会一直带着旧加成。
+    pub fn set_faith_bonus_per_wave(&mut self, amount: u32) {
+        self.faith_bonus_per_wave = amount;
+    }
+
+    /// 当前设定的每波额外香火。界面写"香火 +300/波"用。
+    ///
+    /// 没有这个读法，`set_` 就成了单向写入：写错了、写重了都看不出来，
+    /// 只有"香火怎么涨得这么快"这一种模糊症状。
+    #[must_use]
+    pub fn faith_bonus_per_wave(&self) -> u32 {
+        self.faith_bonus_per_wave
     }
 
     /// 给这一局配上神火（局内容错次数）。
@@ -361,7 +387,10 @@ impl Run {
         // 赢了就恢复原难度：庇佑是"这一波打不过"的补偿，
         // 不该跟着玩家走进下一波——否则重打一次，整房都变简单了。
         self.retry_stacks = 0;
-        self.faith += u64::from(wave.faith);
+        // 天赋加成与波次香火在**同一行**入账。分成两次加会让 `faith_gained`
+        // （战报与 HUD 读的那个数）少报一截，而香火是玩家唯一能对账的资源。
+        let gained = u64::from(wave.faith) + u64::from(self.faith_bonus_per_wave);
+        self.faith += gained;
         self.level = level_for(&self.xp, self.faith, self.min_level, self.max_level);
         self.cursor += 1;
 
@@ -378,7 +407,7 @@ impl Run {
         };
 
         Step {
-            faith_gained: u64::from(wave.faith),
+            faith_gained: gained,
             level_before: before,
             level_after: self.level,
             room_cleared,
@@ -747,5 +776,32 @@ mod tests {
         assert_eq!(resonance_tier(3, &tiers), 1);
         assert_eq!(resonance_tier(6, &tiers), 2);
         assert_eq!(resonance_tier(7, &tiers), 3);
+    }
+
+    /// 天赋的每波香火加成必须进**同一次**结算。
+    ///
+    /// 如果它在 `settle` 之后由界面补一笔，`faith_gained`（战报与 HUD 读的那个数）
+    /// 会少报一截，而 `level_for` 也会按旧香火算一级——"香火够了但神威等级没跟上"。
+    /// 这类偏差不报错，只让配平表慢慢失真。
+    #[test]
+    fn 天赋香火加成进同一次结算() {
+        let mut run = Run::new(
+            vec![wave(1, 1, 2, 500), wave(1, 2, 2, 600)],
+            xp(),
+            &curve(),
+            0,
+        )
+        .expect("两波应能开");
+
+        run.set_faith_bonus_per_wave(300);
+        let step = run.settle(true);
+        assert_eq!(step.faith_gained, 800, "500 + 300 应一起入账");
+        assert_eq!(run.faith(), 800);
+
+        // 加成必须**可撤**：洗点或改配置后传 0 就该归零，而不是一路累加。
+        run.set_faith_bonus_per_wave(0);
+        let step = run.settle(true);
+        assert_eq!(step.faith_gained, 600, "撤掉加成后应只剩波次香火");
+        assert_eq!(run.faith(), 1400);
     }
 }

@@ -418,6 +418,7 @@ impl Plugin for CardPlugin {
                 (
                     card_hotkeys,
                     buy_pilot_xp,
+                    sync_talent_effects,
                     sync_roster_capacity,
                     refresh_card_ui,
                     sync_selection,
@@ -1513,6 +1514,10 @@ fn card_hotkeys(
     if *state.get() != AppState::Ready {
         return;
     }
+    // 三选一优先：面板挂着时，B/F/A 都先不响应。
+    if crate::pilot::talent_locked(&pilot) {
+        return;
+    }
     if keys.just_pressed(KeyCode::KeyB) {
         shop.open = !shop.open;
         toast.show(if shop.open {
@@ -2081,6 +2086,55 @@ fn grant_stamina(
     }
 }
 
+/// 把已拿天赋的**非战斗**部分落到运行时上：刷新价、手牌格、每波香火。
+///
+/// # 为什么是一个"重算"系统，而不是"选的时候加一点"
+///
+/// 选天赋时加一次，听起来更省事，但它把**基数**藏进了当前值里：
+/// 抽到「节用」把刷新价 1 → 0，再抽到第二条同类就会在 0 上继续减，
+/// 而配置里的基数从未参与。洗点、改配置、重开一局之后，
+/// 这些增量会一层层叠上去，且没有任何东西会报错。
+///
+/// 所以这里每次都从配置的基数重算（`base + Σ`）。代价是每次天赋变动
+/// 都要重算一遍，收益是**只有一个真源**。
+///
+/// # 只扩不缩的那一处
+///
+/// 手牌格是唯一不能无条件重算的：缩小会丢牌。天赋里没有负的手牌修正，
+/// 所以现在只走"扩"分支；若将来出现 −N 的手牌天赋，
+/// 正确的做法是"缩到目标，但先确认空槽够用"，而不是直接 `truncate`。
+fn sync_talent_effects(
+    pilot: Res<Pilot>,
+    data: Res<GameData>,
+    mut stamina: ResMut<Stamina>,
+    mut hand: ResMut<Hand>,
+    mut session: ResMut<crate::run::Session>,
+) {
+    if !pilot.is_changed() {
+        return;
+    }
+    let bonus = pilot.talent_bonus(&data.config);
+
+    // ① 刷新价：基数来自 `economy.ron`，下限 0（免费刷新是合法状态，
+    //    负数会让"刷新还倒赚体力"成为可能）。
+    let base_reroll = i32::try_from(data.config.economy.stamina.reroll_cost).unwrap_or(1);
+    let reroll = (base_reroll + i32::from(bonus.reroll_delta)).max(0);
+    stamina.reroll_cost = u32::try_from(reroll).unwrap_or(0);
+
+    // ② 手牌格：只扩不缩。空槽是 `None`，扩格不产生任何实体，
+    //    卡面的重建由 `refresh_card_ui` 的签名变化驱动。
+    let base_slots = i32::from(data.config.economy.stamina.hand_slots);
+    let want = (base_slots + i32::from(bonus.hand_delta)).max(1);
+    let want = usize::try_from(want).unwrap_or(usize::from(data.config.economy.stamina.hand_slots));
+    while hand.slots.len() < want {
+        hand.slots.push(None);
+    }
+
+    // ③ 每波香火：写进 `Run` 而不是在结算后补一笔（见该字段的注释）。
+    //    负数修正夹到 0：香火是累加量，"每波 −300" 没有意义。
+    session.run.set_faith_bonus_per_wave(u32::try_from(bonus.faith_per_wave.max(0)).unwrap_or(0));
+}
+
 /// 花体力买棋手经验（`E` 键）。
 ///
 /// 这是"公共投资 vs 私兵"在操作层的落点：按一次 E 就少买一张牌。
@@ -2093,6 +2147,9 @@ fn buy_pilot_xp(
     mut toast: ResMut<Toast>,
 ) {
     if !keys.just_pressed(KeyCode::KeyE) {
+        return;
+    }
+    if crate::pilot::talent_locked(&pilot) {
         return;
     }
     let cfg = &data.config.economy.stamina;
@@ -2571,5 +2628,80 @@ mod tests {
         assert_eq!(stamina.current, 12, "背水 = 补满");
         assert_eq!(r.gained, 10);
         assert!(r.refilled);
+    }
+
+    /// 天赋的三条非战斗效果必须真的落到运行时：刷新价、手牌格、每波香火。
+    ///
+    /// 这三条曾经是"配置里写着 Live、代码里没人读"的典型：
+    /// `TalentEffect::is_live` 判它们能承接，但没有任何系统去读。
+    /// 症状是玩家抽到「节用」之后刷新还是要 1 点体力，而界面说降了。
+    ///
+    /// 这条测试跑的是**系统本身**（不是它内部的算式）：
+    /// 只有这样才能证明"接线接上了"，而不只是"加减法没写错"。
+    #[test]
+    fn 天赋的刷新价手牌格与香火会真的变() {
+        let c = tog_config::Config::load_dir(&tog_config::Config::default_dir())
+            .expect("配置应能加载");
+        let rules = c.rules().expect("grades.ron 应能折成规则包");
+        let plan = c.run_plan(1).expect("幕一应能装配");
+        let session = crate::run::Session {
+            run: crate::run::build_run(&plan, &rules),
+            plan,
+            merge_levels: c.shop.pools.same_name_levels,
+            merge_max: c.shop.pools.same_name_max_stacks,
+            awake_mult: c.shop.pools.awake_pv_mult,
+            rallied: false,
+        };
+
+        let base_reroll = c.economy.stamina.reroll_cost;
+        let base_slots = usize::from(c.economy.stamina.hand_slots);
+
+        let mut pilot = Pilot::for_pilot(&c, tog_config::pilot::PilotId::Ascetic);
+        pilot.taken = vec![
+            "silver_thrift".to_string(), // 刷新 −1
+            "silver_slot".to_string(),   // 手牌 +2
+            "silver_tithe".to_string(),  // 每波香火 +300
+        ];
+
+        let mut app = App::new();
+        app.insert_resource(crate::data::GameData {
+            config: c.clone(),
+            rules,
+            dir: tog_config::Config::default_dir(),
+        })
+        .insert_resource(pilot)
+        .insert_resource(Stamina {
+            current: 8,
+            max: 12,
+            per_turn: 3,
+            reroll_cost: base_reroll,
+        })
+        .insert_resource(Hand {
+            slots: vec![None; base_slots],
+        })
+        .insert_resource(session)
+        .add_systems(Update, sync_talent_effects);
+        app.update();
+
+        let stamina = app.world().resource::<Stamina>();
+        assert_eq!(
+            stamina.reroll_cost,
+            base_reroll - 1,
+            "「节用」应把刷新价降 1"
+        );
+
+        let hand = app.world().resource::<Hand>();
+        assert_eq!(
+            hand.slots.len(),
+            base_slots + 2,
+            "「扩席」应加两格，且原有格不许动"
+        );
+
+        let s = app.world().resource::<crate::run::Session>();
+        assert_eq!(
+            s.run.faith_bonus_per_wave(),
+            300,
+            "「什一税」的每波香火应写进 Run，而不是在结算后补一笔"
+        );
     }
 }

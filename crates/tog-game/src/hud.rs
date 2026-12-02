@@ -49,6 +49,10 @@ pub(crate) const INK_HOT: Color = Color::srgb(1.00, 0.82, 0.42);
 /// 面板圆角。
 const RADIUS: f32 = 6.0;
 
+/// 模态面板底色。比 `PANEL` 更不透明：它盖在棋盘正中，
+/// 0.78 会让底下的神像透上来，三行字直接读不清。
+const MODAL: Color = Color::srgba(0.03, 0.04, 0.07, 0.96);
+
 /// 「开战」按钮。只用来给观察者挂事件，没有状态。
 ///
 /// `pub(crate)` 是为了让 `input_sim` 能找到它并合成一次点击——
@@ -61,8 +65,19 @@ pub struct HudPlugin;
 
 impl Plugin for HudPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, setup_hud)
-            .add_systems(Update, (refresh_hud, probe_ui));
+        app.add_systems(Startup, (setup_hud, setup_talent_panel))
+            // 三选一的两个系统必须排在 `refresh_hud` 之后：
+            // 面板显隐与 HUD 文本在同一帧写，谁先谁后决定玩家看到的是
+            // "升级了"还是"升到一半"。显式 `after` 比依赖注册顺序稳。
+            .add_systems(
+                Update,
+                (
+                    refresh_hud,
+                    refresh_talent_panel.after(refresh_hud),
+                    pick_talent_keys.after(refresh_talent_panel),
+                    probe_ui,
+                ),
+            );
     }
 }
 
@@ -149,6 +164,186 @@ fn panel_right(top: f32, width: f32, padding: f32) -> (Node, BackgroundColor, Bo
         BackgroundColor(PANEL),
         BorderColor::all(LINE),
     )
+}
+
+/// 天赋三选一的面板根节点（全屏居中容器）。
+///
+/// 用"常驻 + 切 `Display`"而不是"每次升级 spawn 一次"：
+/// `Text` 一 spawn 就要重排版整段，而升级是密集发生的（一波可能连升两级）。
+/// 常驻节点只改字符串，省掉实体增删的那一帧抖动——截图里最难看的就是那帧。
+#[derive(Component)]
+struct TalentRoot;
+
+/// 面板里的正文。
+#[derive(Component)]
+struct TalentBody;
+
+fn setup_talent_panel(mut commands: Commands) {
+    commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(0.0),
+                right: Val::Px(0.0),
+                top: Val::Px(0.0),
+                bottom: Val::Px(0.0),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                display: Display::None,
+                ..default()
+            },
+            // 根节点不挡点击：面板本身挡（见子节点）。
+            // 根节点铺满全屏，若它可拾取，玩家点棋盘边缘都会被它吃掉，
+            // 而症状是"某些格子点不动"——极难归因。
+            Pickable::IGNORE,
+            TalentRoot,
+        ))
+        .with_children(|root| {
+            root.spawn((
+                Node {
+                    width: Val::Px(540.0),
+                    padding: UiRect::all(Val::Px(18.0)),
+                    flex_direction: FlexDirection::Column,
+                    row_gap: Val::Px(6.0),
+                    border: UiRect::all(Val::Px(1.0)),
+                    border_radius: BorderRadius::all(Val::Px(RADIUS)),
+                    ..default()
+                },
+                BackgroundColor(MODAL),
+                BorderColor::all(INK_HOT),
+            ))
+            .with_children(|panel| {
+                panel.spawn((Text::new(""), text_style(13.0, INK), TalentBody));
+            });
+        });
+}
+
+/// 有待选天赋就显示面板，选完就收起。
+fn refresh_talent_panel(
+    pilot: Res<crate::pilot::Pilot>,
+    data: Res<GameData>,
+    mut root: Query<&mut Node, With<TalentRoot>>,
+    mut body: Query<&mut Text, With<TalentBody>>,
+) {
+    let want = if pilot.has_pending_talent() {
+        Display::Flex
+    } else {
+        Display::None
+    };
+    for mut node in &mut root {
+        if node.display != want {
+            node.display = want;
+        }
+    }
+    let Some(offer) = pilot.pending_talent() else {
+        return;
+    };
+
+    let mut text = format!(
+        "【升级 · Lv{} · {}档】按 1 / 2 / 3 选一张\n",
+        offer.level,
+        offer.tier.name()
+    );
+    for (i, id) in offer.ids.iter().enumerate() {
+        let Some(t) = data.config.pilot.talents.items.iter().find(|t| &t.id == id) else {
+            continue;
+        };
+        // `Pending` 必须当场标出来。这张牌**留在池子里**是刻意的
+        // （金档只有 2 条已实装、彩档一条都没有，滤掉会让 Lv4 只剩两行、Lv6 全空），
+        // 但它这一局什么都不会做——不写清楚，玩家会以为自己选了个强的。
+        let mark = if t.status == tog_config::pilot::TalentStatus::Live {
+            ""
+        } else {
+            "（未实装 · 本局不生效）"
+        };
+        text.push_str(&format!("\n  {}　{}{}\n      {}\n", i + 1, t.name, mark, t.desc));
+    }
+    if !pilot.taken.is_empty() {
+        let names: Vec<&str> = pilot
+            .taken
+            .iter()
+            .filter_map(|id| {
+                data.config
+                    .pilot
+                    .talents
+                    .items
+                    .iter()
+                    .find(|t| &t.id == id)
+                    .map(|t| t.name.as_str())
+            })
+            .collect();
+        text.push_str(&format!("\n已拿：{}", names.join("、")));
+    }
+
+    for mut t in &mut body {
+        // 内容没变就不写：重写会触发整段文本重排，而本系统每帧都在跑。
+        if t.0 != text {
+            t.0 = text.clone();
+        }
+    }
+}
+
+/// 数字键 1/2/3 选取。
+///
+/// 为什么是键盘而不是三个按钮：这一版没有按钮的 hover/press 视觉，
+/// 一个"看起来能点但没有反馈"的方块比一行"按 1/2/3"更让人犹豫。
+/// 等有按钮样式时再把这三个按键映射到点击上即可，规则不用改。
+fn pick_talent_keys(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut pilot: ResMut<crate::pilot::Pilot>,
+    data: Res<GameData>,
+    mut toast: ResMut<crate::cards::Toast>,
+) {
+    if !pilot.has_pending_talent() {
+        return;
+    }
+    let pressed = keys.get_just_pressed().find_map(|k| match k {
+        KeyCode::Digit1 | KeyCode::Numpad1 => Some(0),
+        KeyCode::Digit2 | KeyCode::Numpad2 => Some(1),
+        KeyCode::Digit3 | KeyCode::Numpad3 => Some(2),
+        _ => None,
+    });
+    // 无人值守模式自动选第一张。
+    //
+    // 不这样做，`TOG_AUTOPLAY` / `TOG_SIM_INPUT` 会**卡死在这里**：
+    // 它们在整备页自动开战，而开战被三选一锁住，于是窗口停在面板上一动不动，
+    // 看起来像"游戏挂了"。这条只影响自动化开关，正常玩仍然要按键。
+    let idx = match pressed {
+        Some(i) => i,
+        None if auto_talent() => 0,
+        None => return,
+    };
+    let Some(picked) = pilot.pick_talent(idx, &data.config) else {
+        return;
+    };
+    if picked.live {
+        toast.show(format!(
+            "天赋 · {}（{}档）：{}",
+            picked.name,
+            picked.tier.name(),
+            picked.desc
+        ));
+    } else {
+        toast.warn(format!(
+            "{}：{}档天赋还没实装，本局不生效",
+            picked.name,
+            picked.tier.name()
+        ));
+    }
+    println!(
+        "天赋：拿到「{}」（{}档·{}）· 已拿 {} 张",
+        picked.name,
+        picked.tier.name(),
+        picked.id,
+        pilot.taken.len()
+    );
+}
+
+/// 无人值守模式：自动选天赋。
+fn auto_talent() -> bool {
+    std::env::var("TOG_AUTO_TALENT").is_ok()
+        || std::env::var("TOG_AUTOPLAY").is_ok()
+        || std::env::var("TOG_SIM_INPUT").is_ok()
 }
 
 fn setup_hud(mut commands: Commands) {

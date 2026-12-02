@@ -1999,3 +1999,106 @@ fn 人口是表达式且两端被夹住() {
         "苦修者的人口修正应为空（它的代价是香火 −30%），否则默认量具的读数会自己漂"
     );
 }
+
+/// 天赋的账只认「有落点」的效果，且前后排的方向不许写反。
+///
+/// 这条测试盯的是两类**不会报错**的错：
+/// ① 把 Pending 效果算进账 → 玩家拿到一张写着 +12% 但结算里没有的牌；
+/// ② 前后排判据反了 → 「先锋」加给站得最远的两排，数值全对、卡面也对，
+///    只有战报里的血量曲线看得出来。
+#[test]
+fn 天赋聚合账只认已实装效果且分前后排() {
+    use tog_config::pilot::{StatKind, TalentTier};
+
+    let c = config();
+    let pf = &c.pilot;
+
+    // 淬火：全队 ATK +10%（前后排一样）
+    let b = pf.talent_bonus(&["silver_forge"]);
+    assert_eq!(b.stat_pct(true, StatKind::Atk), 10);
+    assert_eq!(b.stat_pct(false, StatKind::Atk), 10);
+    assert_eq!(b.stat_pct(true, StatKind::Def), 0, "ATK 的账不该串到 DEF");
+
+    // 先锋：**只给前排**。这条的方向由 `pick_target` 与 `BoardShape::seat` 共同定义。
+    let b = pf.talent_bonus(&["gold_vanguard"]);
+    assert_eq!(b.stat_pct(true, StatKind::Atk), 20, "前排应拿到先锋的 +20%");
+    assert_eq!(b.stat_pct(false, StatKind::Atk), 0, "后排拿不到先锋——拿得到就是前后排写反了");
+
+    // 后阵：只给后排。
+    let b = pf.talent_bonus(&["gold_backline"]);
+    assert_eq!(b.stat_pct(false, StatKind::Mag), 20);
+    assert_eq!(b.stat_pct(true, StatKind::Mag), 0);
+
+    // 两条叠起来是相加，不是相乘：同一条腿上的百分比加成语义是"多给 30 个点"。
+    let b = pf.talent_bonus(&["silver_forge", "gold_vanguard"]);
+    assert_eq!(b.stat_pct(true, StatKind::Atk), 30);
+    assert_eq!(b.stat_pct(false, StatKind::Atk), 10);
+
+    // 未实装的一条都不许入账。`prism_twin`（复制最高单位）与
+    // `gold_resonance`（同阵营加成）都还是 Pending。
+    let b = pf.talent_bonus(&["gold_resonance", "prism_twin"]);
+    assert!(
+        b.is_empty(),
+        "Pending 效果进了账：{b:?}——玩家会拿到一张什么都没有的牌，而日志里没有痕迹"
+    );
+
+    // 非属性的三种也要真的记上，否则"香火/刷新/手牌"三条会静默失效。
+    let b = pf.talent_bonus(&["silver_tithe", "silver_thrift", "silver_slot"]);
+    assert_eq!(b.faith_per_wave, 300);
+    assert_eq!(b.reroll_delta, -1);
+    assert_eq!(b.hand_delta, 2);
+    let b = pf.talent_bonus(&["silver_edge"]);
+    assert_eq!(b.crit_pp, 8, "暴击率走绝对百分点，不是乘区");
+}
+
+/// 实装盘点是**可对账的常数**，不是"看起来差不多"。
+///
+/// 这三个数改一次就要在这里改一次，于是任何一条天赋的状态变化都会留下痕迹。
+/// 没有这条，把 Pending 悄悄改成 Live（或反过来）不会有任何东西报错——
+/// 而 `check_pilot_talents` 只校验 status 与 `is_live()` 自洽，
+/// 它不知道**总共有几条**该是 live 的。
+#[test]
+fn 天赋实装盘点是可对账的常数() {
+    use tog_config::pilot::{TalentStatus, TalentTier};
+
+    let c = config();
+    let live = |tier: TalentTier| {
+        c.pilot
+            .talents
+            .items
+            .iter()
+            .filter(|t| t.tier == tier && t.status == TalentStatus::Live)
+            .count()
+    };
+    assert_eq!(live(TalentTier::Silver), 10, "银档 10 条应全部实装");
+    assert_eq!(
+        live(TalentTier::Gold),
+        2,
+        "金档只有「先锋」「后阵」两条有落点——囤积因\"余额本来就全额结转\"已改回 Pending"
+    );
+    assert_eq!(
+        live(TalentTier::Prism),
+        0,
+        "彩档 5 条全部在等系统（复制/升级/连环/天关/赊账）"
+    );
+}
+
+/// 池子：排除已拿的，但**保留 Pending**。
+#[test]
+fn 天赋池排除已拿但保留待实装() {
+    use tog_config::pilot::{TalentStatus, TalentTier};
+
+    let c = config();
+    let all = c.pilot.talent_pool(TalentTier::Gold, &[]);
+    assert_eq!(all.len(), 9, "金档应有 9 条");
+
+    let after = c.pilot.talent_pool(TalentTier::Gold, &["gold_vanguard"]);
+    assert_eq!(after.len(), 8);
+    assert!(after.iter().all(|t| t.id != "gold_vanguard"), "已拿的不该再出现");
+
+    assert!(
+        after.iter().any(|t| t.status == TalentStatus::Pending),
+        "Pending 必须留在池子里：金档只有 2 条 live，滤掉之后三选一会变成二选一，\
+         而彩档会一张都抽不出来——那等于告诉玩家\"你的升级没了\""
+    );
+}

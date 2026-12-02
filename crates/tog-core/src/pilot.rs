@@ -163,12 +163,18 @@ impl PilotProgress {
 ///
 /// 所以每档持有一份自己的 `taken`。把三档合并成一个集合，等于凭空加了一条
 /// "跨档也不重复"的规则，而设计里没有这条。
+///
+/// # 为什么是 `Clone` 而不是 `Copy`
+///
+/// 天赋的池子是 `Vec<String>`（id 在配置里是字符串）。为了它把整条规则
+/// 改成"只能抽整数下标"，会让调用方去维护一张下标表——而那张表的失效方式
+/// 是静默的：配置里插入一条，所有下标右移一位，抽到的全是隔壁的牌。
 #[derive(Debug, Clone, Default)]
 pub struct Draft<T> {
     taken: Vec<T>,
 }
 
-impl<T: Copy + PartialEq> Draft<T> {
+impl<T: Clone + PartialEq> Draft<T> {
     /// 空记录。
     #[must_use]
     pub fn new() -> Self {
@@ -197,8 +203,8 @@ impl<T: Copy + PartialEq> Draft<T> {
     pub fn offer(&self, pool: &[T], n: usize, roll: &mut dyn FnMut(usize) -> usize) -> Vec<T> {
         let mut rest: Vec<T> = pool
             .iter()
-            .copied()
             .filter(|t| !self.taken.contains(t))
+            .cloned()
             .collect();
         let want = n.min(rest.len());
         // 部分洗牌：只洗前 want 个位置，剩下的顺序无关紧要。

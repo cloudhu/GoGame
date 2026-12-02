@@ -1095,7 +1095,16 @@ fn march(time: Res<Time>, mut units: Query<(&March, &mut Transform)>) {
 }
 
 /// 输入处理。整备阶段唯一的可变入口。
-fn handle_input(keys: Res<ButtonInput<KeyCode>>, mut roster: ResMut<Roster>, data: Res<GameData>) {
+fn handle_input(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut roster: ResMut<Roster>,
+    data: Res<GameData>,
+    pilot: Res<crate::pilot::Pilot>,
+) {
+    // 天赋三选一占用着 1/2/3，而这里用 1–6 选神——必须让路。
+    if crate::pilot::talent_locked(&pilot) {
+        return;
+    }
     let digit_keys = [
         KeyCode::Digit1,
         KeyCode::Digit2,

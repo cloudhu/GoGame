@@ -126,13 +126,22 @@ impl TalentTier {
 }
 
 /// 属性加成的适用范围。
+///
+/// # 前后排的判据是「行号小 = 靠河」
+///
+/// 这条曾经写反过（注释说前排是行 2–3）。真正的判据在 `combat::pick_target`：
+/// 它选目标时取**同列 row 最小**的那一个，而 `BoardShape::seat` 把本方 row 0
+/// 摆在最靠河的一行。两处合起来只有一个结论——**row 0 是前线**，吃了最多火力。
+///
+/// 写反的后果不是报错，是「先锋」变成一条后排卡的增益：
+/// 数值全对、卡面写着 +20% ATK、结算也确实加了，只是加给了站得最远的两排。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum StatScope {
     /// 全队。
     All,
-    /// 前排（行 2–3）。位置由 `board.rs` 的 `ROSTER_SEATS` 决定。
+    /// 前排（本方 row 0–1，靠河的那两行）。
     Front,
-    /// 后排（行 0–1）。
+    /// 后排（本方 row 2–3）。
     Back,
     /// 同阵营 ≥N 的那批单位。
     SamePantheon,
@@ -293,22 +302,43 @@ impl TalentEffect {
     ///
     /// 判据是"效果的数值语义能被现有字段或函数直接承接，不需要新增系统"：
     ///
-    /// - 属性与暴击率 → `PowerModel` 的乘区（`pv_of` 之前那一层）
-    /// - 香火 → `tools/sim` 的 `faith_pool`
-    /// - 刷新价 / 手牌 / 体力结转 → `economy.ron` 的 `stamina` 段
+    /// - 属性与暴击率 → 战斗单位的属性向量（`TalentBonus::apply`）
+    /// - 香火 → `Run` 的每波结算
+    /// - 刷新价 / 手牌 → `economy.ron` 的 `stamina` 段
     ///
-    /// 其余全部依赖尚未存在的东西（阵亡事件、减速、真伤通道、技能、商店）。
+    /// # 这条判据被收紧过两次，两次都是因为「声明」跑在了「实现」前面
+    ///
+    /// ① `Stats { scope: SamePantheon }`：同阵营判定要读阵中尊数，
+    ///    而聚合器只认全队/前/后三档。它曾被笼统地算作 live，
+    ///    于是配一条就静默 +0%。
+    /// ② `StaminaCarryOver`：字面意思是"没花完的体力按比例结转"，
+    ///    但**现有体力本来就是全额结转的**（`start_round` 只做
+    ///    `min(current + per_turn, max)`，从不丢弃余额）。给它标 live 等于
+    ///    让「囤积」这张牌描述一件本来就会发生的事——抽到它等于什么都没发生。
+    ///
+    /// 两次的教训同一条：**"这个字段能承接"不等于"已经有人在读它"**。
+    /// 上一个人（我）就是这样让 `DeployCap` 空转了两轮的。
     #[must_use]
     pub fn is_live(self) -> bool {
-        matches!(
-            self,
-            Self::Stats { .. }
-                | Self::CritRateFlat { .. }
-                | Self::FaithPerWave { .. }
-                | Self::RerollCost { .. }
-                | Self::HandSlots { .. }
-                | Self::StaminaCarryOver { .. }
-        )
+        match self {
+            Self::Stats { scope, .. } => scope != StatScope::SamePantheon,
+            Self::CritRateFlat { .. }
+            | Self::FaithPerWave { .. }
+            | Self::RerollCost { .. }
+            | Self::HandSlots { .. } => true,
+            Self::Resonance { .. }
+            | Self::StaminaCarryOver { .. }
+            | Self::OnDeathBuff { .. }
+            | Self::OnHitSlow { .. }
+            | Self::OnCritTrueDamage { .. }
+            | Self::SkillCdr { .. }
+            | Self::OffTierOffer { .. }
+            | Self::CloneHighest
+            | Self::AscendLowest { .. }
+            | Self::ChainOnDeath
+            | Self::TierCapBonus { .. }
+            | Self::BorrowStamina { .. } => false,
+        }
     }
 }
 
@@ -359,6 +389,140 @@ pub struct TalentsCfg {
     pub tiers: Vec<TalentTierCfg>,
     /// 全部条目。
     pub items: Vec<TalentCfg>,
+}
+
+// ══ 天赋的账：一局拿到的那几条，合起来改了什么 ═════════════
+
+/// 一局已拿天赋的**聚合账**。
+///
+/// # 为什么要有这一层
+///
+/// 天赋效果散成 19 种，每种要在**不同**的运行时落点生效（属性向量、暴击、
+/// 香火、刷新价、手牌）。如果每个落点自己去遍历一遍「已拿清单 + 效果枚举」，
+/// 就会有三份互不相认的 match：加一种效果时改了其中两份，第三份静默漏掉——
+/// 症状是「界面说有 +10%，结算里没有」，而且没有任何东西会报错。
+///
+/// 所以聚合成一个具体的账本：**谁要读谁就来问这本账**，
+/// 枚举不穷尽则编译不过（`add` 里的 match 是穷尽的，写 `_ => {}` 的地方只有一处，
+/// 且带 `debug_assert` 兜底）。
+///
+/// # 为什么逐条存而不合并成一个合计
+///
+/// 属性加成是按 `(范围, 属性)` 两维分开的：全队 ATK +10% 与 前排 ATK +20%
+/// 对同一尊单位是 +30%，对后排是 +10%。合并成一个「总加成」会把这个区别抹掉。
+/// 逐条留着还有一个副作用好处：界面能说清「+30% 里哪 10% 是哪张牌给的」。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TalentBonus {
+    /// 属性加成，逐条保留：`(范围, 属性, 百分点)`。
+    stats: Vec<(StatScope, StatKind, i16)>,
+    /// 暴击率，绝对百分点。
+    pub crit_pp: i16,
+    /// 每波额外香火。
+    pub faith_per_wave: i32,
+    /// 刷新费变化（负为降价）。
+    pub reroll_delta: i8,
+    /// 手牌上限变化。
+    pub hand_delta: i8,
+}
+
+impl TalentBonus {
+    /// 记一条效果。未实装的效果会被忽略——但只在它**确实**没标 live 时。
+    ///
+    /// 那句 `debug_assert` 是这一层唯一的价值所在：它把
+    /// 「枚举里有、但没有落点」从静默变成一次开发期崩溃。
+    /// `DeployCap` 空转两轮、`StaminaCarryOver` 谎报一轮，都是这个模式。
+    pub fn add(&mut self, effect: TalentEffect) {
+        match effect {
+            TalentEffect::Stats { scope, stat, pct } => {
+                // `SamePantheon` 需要"阵中同阵营尊数"这个上下文，
+                // 而聚合器拿不到阵容——`is_live` 因此把它判成未实装。
+                // 这里再挡一次：万一有人把它标成 Live，也不会悄悄按全队算。
+                debug_assert!(
+                    effect.is_live(),
+                    "效果 {effect:?} 标着 Live 却没有落点：加落点，或把它改回 Pending"
+                );
+                self.stats.push((scope, stat, pct));
+            }
+            TalentEffect::CritRateFlat { pp } => self.crit_pp = self.crit_pp.saturating_add(pp),
+            TalentEffect::FaithPerWave { amount } => {
+                self.faith_per_wave = self.faith_per_wave.saturating_add(amount);
+            }
+            TalentEffect::RerollCost { delta } => {
+                self.reroll_delta = self.reroll_delta.saturating_add(delta);
+            }
+            TalentEffect::HandSlots { delta } => {
+                self.hand_delta = self.hand_delta.saturating_add(delta);
+            }
+            // 其余全部是 Pending。静默跳过是**正确的**：它们本来就不该生效。
+            // 但下面这句保证"跳过"只发生在未实装的效果上。
+            other => debug_assert!(
+                !other.is_live(),
+                "效果 {other:?} 标着 Live 却没有落点：加落点，或把它改回 Pending"
+            ),
+        }
+    }
+
+    /// 某一尊单位的某项属性加成（百分点）。
+    ///
+    /// `is_front` 由调用方按阵位给出——见 [`StatScope`] 的注释：
+    /// **row 0 是前线**，判据与 `pick_target` 同源。
+    #[must_use]
+    pub fn stat_pct(&self, is_front: bool, stat: StatKind) -> i16 {
+        self.stats
+            .iter()
+            .filter(|(scope, s, _)| *s == stat && scope.hits(is_front))
+            .map(|(_, _, pct)| *pct)
+            .sum()
+    }
+
+    /// 把账落到一尊单位的属性上。
+    ///
+    /// # 为什么是乘区而不是加区
+    ///
+    /// 属性向量此刻已经过「原型 → 战技切出 → 装备 → 觉醒」四道，
+    /// 天赋排在最后并**乘**上去，语义是"把你现在这套东西整体抬高 10%"。
+    /// 若改成加在原型那一层，+10% ATK 会随装备一起被稀释，
+    /// 后期抽到银档等于浪费一次升级——而银档正是最先抽到的那两张。
+    ///
+    /// 暴击率是唯一走加法的一项：它是绝对百分点（0%→8%），不是倍率。
+    /// 混进乘区会变成 `0.0 × 1.08 = 0.0`，静默失效（`StatKind` 的注释写过同一件事）。
+    pub fn apply(&self, stats: &mut tog_core::combat::Stats, is_front: bool) {
+        let scale = |kind: StatKind| 1.0 + f32::from(self.stat_pct(is_front, kind)) / 100.0;
+        stats.atk *= scale(StatKind::Atk);
+        stats.mag *= scale(StatKind::Mag);
+        stats.max_hp *= scale(StatKind::Hp);
+        stats.def *= scale(StatKind::Def);
+        stats.res *= scale(StatKind::Res);
+        stats.atk_speed *= scale(StatKind::AtkSpeed);
+        stats.crit_rate += f32::from(self.crit_pp);
+    }
+
+    /// 账上有没有东西。空账时调用方可以整段跳过属性运算。
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.stats.is_empty()
+            && self.crit_pp == 0
+            && self.faith_per_wave == 0
+            && self.reroll_delta == 0
+            && self.hand_delta == 0
+    }
+}
+
+impl StatScope {
+    /// 这一档是否命中某尊单位。
+    ///
+    /// 判据只有三个分支，但必须集中在这里：散在聚合与界面两处，
+    /// 迟早会出现「界面预览按前排算、结算按全队算」的偏差。
+    #[must_use]
+    pub fn hits(self, is_front: bool) -> bool {
+        match self {
+            Self::All => true,
+            Self::Front => is_front,
+            Self::Back => !is_front,
+            // 需要阵容上下文；`is_live` 已把它判成未实装，走到这里说明配置被判错。
+            Self::SamePantheon => false,
+        }
+    }
 }
 
 // ══ 棋手的开局改写 ════════════════════════════════════════
@@ -687,6 +851,40 @@ impl PilotFile {
     #[must_use]
     pub fn skill(&self, id: SkillId) -> Option<&SkillCfg> {
         self.skills.iter().find(|s| s.id == id)
+    }
+
+    /// 某档还能抽的天赋（排除已拿的）。
+    ///
+    /// `Pending` **留在池子里**是设计，不是疏忽：
+    /// 金档 9 条里只有 2 条已实装、彩档 5 条一条都没有。把它们滤掉，
+    /// Lv4 的三选一会只剩两行候选、Lv6 会一张都抽不出来——
+    /// 那等于用一个看不见的规则告诉玩家"你的升级没了"。
+    /// 留着并在界面上标「未实装」，玩家至少知道自己选了什么、为什么没变化。
+    #[must_use]
+    pub fn talent_pool(&self, tier: TalentTier, taken: &[&str]) -> Vec<&TalentCfg> {
+        self.talents
+            .items
+            .iter()
+            .filter(|t| t.tier == tier && !taken.contains(&t.id.as_str()))
+            .collect()
+    }
+
+    /// 把一局已拿的天赋聚合成一本账。
+    ///
+    /// 未知 id 会被跳过并 `debug_assert`：它的来源只可能是配置或存档，
+    /// 两者都该在加载期对得上。release 下跳过而不是 panic，
+    /// 是因为"少一条天赋"比"整局打不开"更能接受。
+    #[must_use]
+    pub fn talent_bonus(&self, taken: &[&str]) -> TalentBonus {
+        let mut bonus = TalentBonus::default();
+        for id in taken {
+            let Some(t) = self.talents.items.iter().find(|t| t.id == *id) else {
+                debug_assert!(false, "天赋 id「{id}」不在 pilot.ron：它不会生效，也没人会知道");
+                continue;
+            };
+            bonus.add(t.effect);
+        }
+        bonus
     }
 
     /// 全部待实装的天赋（界面要显示"未生效"的那批）。
