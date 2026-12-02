@@ -17,6 +17,8 @@
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 
+use tog_config::combat::ProtoKeyCfg;
+
 use crate::board::{
     BoardShape, CELL, CellTile, GodEntry, MergeKey, PantheonView, Roster, spawn_god,
 };
@@ -146,9 +148,12 @@ pub(crate) fn trace(msg: impl std::fmt::Display) {
 ///
 /// 三条入口（双击 / 拖拽 / Enter 键）的差别只有这一个参数，
 /// 其余判定完全相同——同名就升级、没空地就拒绝。
+///
+/// `TOG_AUTO_DEPLOY` 的排位走 [`DropAt`] 之外的一条独立路径（见
+/// [`play_card_by_plan`]）：它要可复现，而这里的 `Anywhere` 刻意是随机的。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DropAt {
-    /// 随机挑一个空格（双击、Enter、自动布阵）。
+    /// 随机挑一个空格（双击、Enter）。
     Anywhere,
     /// 指定的格子（拖拽落点）。
     Cell(u8, u8),
@@ -390,7 +395,29 @@ fn play_card(
     }
 }
 
-/// 自动选位出牌：**随机挑一个空格**（双击 / Enter / 自动布阵）。
+/// 同名即升级：场上已有这尊，落点无意义。
+///
+/// 返回 `Some` 表示"这一张是升级，已经处理完"；`None` 表示需要挑格子。
+///
+/// # 为什么先查同名
+/// 同名是升级，与落点无关。若先挑格子，棋盘满时会被"没有空位"拒绝，
+/// 而这一次明明是升级——升级不需要空位。
+fn merge_if_present(
+    roster: &mut Roster,
+    hand: &mut Hand,
+    deploy: &mut Deploy,
+    slot: usize,
+    ctx: DeployCtx,
+) -> Option<ClickOutcome> {
+    let card = hand.slots.get(slot).and_then(Option::as_ref)?;
+    if !roster.gods.iter().any(|g| g.name == card.name) {
+        return None;
+    }
+    // 落点对升级无意义，传任何一个格子都不影响结果。
+    Some(play_card(roster, hand, deploy, slot, (0, 0), ctx))
+}
+
+/// 自动选位出牌：**随机挑一个空格**（双击 / `Enter`）。
 ///
 /// # 为什么是随机，而不是"最靠前"
 /// 这两者的区别不是手感，是谁在做决定。系统替玩家挑位时，固定挑最前排
@@ -399,9 +426,8 @@ fn play_card(
 /// 随机至少让"再买一张"不总是同一个结果，玩家看到位置不对就会去拖——
 /// 于是他从"没在布阵"变成"开始布阵"。
 ///
-/// # 为什么先查同名
-/// 同名是升级，与落点无关。若先挑格子，棋盘满时会被"没有空位"拒绝，
-/// 而这一次明明是升级——升级不需要空位。
+/// 这条理由只对**玩家按下的一次操作**成立。它不是"系统该怎么布阵"的答案——
+/// 那个问题由 [`play_card_by_plan`] 回答，两者刻意不共用选位策略。
 fn play_card_auto(
     roster: &mut Roster,
     hand: &mut Hand,
@@ -410,20 +436,96 @@ fn play_card_auto(
     slot: usize,
     ctx: DeployCtx,
 ) -> ClickOutcome {
-    let merged_elsewhere = hand
-        .slots
-        .get(slot)
-        .and_then(Option::as_ref)
-        .is_some_and(|c| roster.gods.iter().any(|g| g.name == c.name));
-    if merged_elsewhere {
-        // 落点对升级无意义，传任何一个格子都不影响结果。
-        return play_card(roster, hand, deploy, slot, (0, 0), ctx);
+    if let Some(out) = merge_if_present(roster, hand, deploy, slot, ctx) {
+        return out;
     }
-
     let Some(cell) = random_free_cell(roster, shape, &mut deploy.rng) else {
         return ClickOutcome::Rejected("棋盘上没有空位了");
     };
     play_card(roster, hand, deploy, slot, cell, ctx)
+}
+
+/// 自动选位出牌：**按原型排位**（`TOG_AUTO_DEPLOY` 专用）。
+///
+/// # 为什么不复用 [`play_card_auto`] 的随机
+/// 那条随机的理由是"不替玩家做决定"——它成立的前提是**有个玩家在旁边看着**，
+/// 看到位置不对会去拖。自动布阵没有玩家：它是量具，要回答的是
+/// "这套配置、这条曲线，能不能打过这一波"。
+/// 随机选位让同一个配置每次跑出不同结果，这个问题就永远没有答案。
+///
+/// 于是两个入口各自持有自己的选位策略，而上阵规则仍是同一份
+/// [`play_card`]——分叉的只有"打哪一格"。
+fn play_card_by_plan(
+    roster: &mut Roster,
+    hand: &mut Hand,
+    deploy: &mut Deploy,
+    shape: &BoardShape,
+    slot: usize,
+    ctx: DeployCtx,
+) -> ClickOutcome {
+    if let Some(out) = merge_if_present(roster, hand, deploy, slot, ctx) {
+        return out;
+    }
+    let Some(proto) = hand
+        .slots
+        .get(slot)
+        .and_then(Option::as_ref)
+        .map(|c| c.proto)
+    else {
+        // 槽位在手牌被别处清空后才轮到：与 `play_card` 里同一条自愈路径。
+        deploy.selected = None;
+        return ClickOutcome::Rejected("这张牌已经打出去了");
+    };
+    let Some(cell) = planned_free_cell(roster, shape, proto) else {
+        return ClickOutcome::Rejected("棋盘上没有空位了");
+    };
+    play_card(roster, hand, deploy, slot, cell, ctx)
+}
+
+/// 排位键。**字段顺序就是优先级**：分列 → 深浅 → 列心距 → 行 → 列。
+///
+/// 起一个名字而不是直接写元组，是因为这个顺序本身就是规则：
+/// 想看"凭什么挑这一格"，读这一行就够，不必去数五元组。
+type SeatKey = (usize, u8, u32, u8, u8);
+
+/// 按原型挑一个空格：扛得住的往前站，扛不住的往后站，各列人数先拉平。
+///
+/// # 依据只有一条
+/// `Battle::pick_target` 同列取 row 最小者——同一列里站在前面的那尊替后面的挡刀。
+/// 棋盘上没有射程、也没有"远程绕后"，所以站位唯一的作用就是**谁先挨打**。
+///
+/// 于是：
+/// - **行**：坦克/战士取最小可用行，其余四种取最大可用行；
+/// - **列**：挑当前己方人数最少的列。集火也是按列发生的，
+///   全队挤一列等于让所有敌人打同一个目标；
+/// - 再比到中线的距离、行、列，只为让结果确定且队伍不歪。
+///
+/// 这不是"最优布阵"，是一份**能被量具复现**的布阵。真正的最优要等
+/// 玩家自己的选择——这里只需要一个不随机的起点。
+fn planned_free_cell(roster: &Roster, shape: &BoardShape, proto: ProtoKeyCfg) -> Option<(u8, u8)> {
+    let last_row = shape.rows_per_side().saturating_sub(1);
+    let cols = shape.cols;
+    // 到中线的**两倍**距离，整数比较：`f32` 不能当 `min_by_key` 的键。
+    let mid2 = u32::from(cols.saturating_sub(1));
+    let off = |col: u8| (u32::from(col) * 2).abs_diff(mid2);
+    let front = matches!(proto, ProtoKeyCfg::Tank | ProtoKeyCfg::Warrior);
+
+    let mut best: Option<(SeatKey, (u8, u8))> = None;
+    for row in 0..shape.rows_per_side() {
+        for col in 0..cols {
+            if roster.occupant(row, col).is_some() {
+                continue;
+            }
+            let crowd = roster.gods.iter().filter(|g| g.col == col).count();
+            // 近战要让 row 最小，远程要让 row 最大：翻转一下，同一个比较方向。
+            let depth = if front { row } else { last_row - row };
+            let key: SeatKey = (crowd, depth, off(col), row, col);
+            if best.as_ref().is_none_or(|(bk, _)| key < *bk) {
+                best = Some((key, (row, col)));
+            }
+        }
+    }
+    best.map(|(_, cell)| cell)
 }
 
 /// 随机挑一个空格。返回 `None` 表示满盘。
@@ -744,13 +846,59 @@ fn update_hover_tile(
     }
 }
 
+/// 手牌里第一张非空槽位。三个"不指定牌"的入口共用这一条取法。
+///
+/// 单独抽出来是因为它是**一条规则**（"取最靠左的那张"），而不是一次取值：
+/// 将来若改成"取最便宜的"或"取最后打出的那张"，只改这里一处。
+fn first_hand_slot(hand: &Hand) -> Option<usize> {
+    hand.slots.iter().position(Option::is_some)
+}
+
+/// 手牌里第一张**打得出去**的牌。`None` 表示这一波已经布完。
+///
+/// 三件事任一成立就算能打：同名（升级，不看人口与空位）、或者还有人口且有空格。
+///
+/// # 为什么不是"第一张非空"
+/// 人口满了、手上又是一张新牌时，"第一张非空"会被拒绝，而后面那张**同名可升级**
+/// 的牌永远轮不到；自动布阵每 0.6 秒重试一次，于是提示每 0.6 秒刷一遍。
+/// 玩家看到的是"屏幕上一直在喊上阵已满"，而实际上他手上就有一张能打的牌。
+fn next_deployable(roster: &Roster, hand: &Hand, shape: &BoardShape) -> Option<usize> {
+    // 有没有空格的算法与 `random_free_cell` 同一条：一行一行数。
+    // 只问"有没有"，不挑是哪一个。
+    let any_free = (0..shape.rows_per_side())
+        .any(|row| (0..shape.cols).any(|col| roster.occupant(row, col).is_none()));
+    hand.slots.iter().position(|slot| {
+        let Some(card) = slot else {
+            return false;
+        };
+        roster.gods.iter().any(|g| g.name == card.name) || (roster.has_room() && any_free)
+    })
+}
+
+/// 自动布阵的下一步（开关 + 上限 + 可打，三者合一）。
+///
+/// 判据只有这一份：布阵系统拿它决定"还布不布"，`auto_advance` 拿它决定
+/// "整备该不该等"。两处各写一遍的后果是"布到一半就开战"——
+/// 而少上几尊正好会污染"自动布阵能不能通关"这个验收项。
+pub(crate) fn auto_deploy_step(roster: &Roster, hand: &Hand, shape: &BoardShape) -> Option<usize> {
+    let flags = crate::flags::get();
+    if !flags.auto_deploy
+        || flags
+            .auto_deploy_max
+            .is_some_and(|n| roster.gods.len() >= n)
+    {
+        return None;
+    }
+    next_deployable(roster, hand, shape)
+}
+
 /// 把手牌第一张**随机**打到某个空格。返回新上阵的那一尊。
 ///
-/// `Enter`、`TOG_AUTO_DEPLOY`、以及未来的"自动补齐"都走这一个函数：
-/// 三个入口各写一份，规则迟早分叉——最典型的是有一处忘了查上阵上限。
+/// `Enter` 与未来的"自动补齐"走这里。上阵规则只在 [`play_card`] 一份，
+/// 这里只负责"打哪一格"——多入口各写一份规则，迟早会有一处忘了查上阵上限。
 ///
 /// 以前这里借 `deploy.selected` 中转（先设选中态，再调 `click_cell`），
-/// 为的是复用同名分支。现在同名分支本身就在 [`play_card`] 里，
+/// 为的是复用同名分支。现在同名分支本身就在 [`merge_if_present`] 里，
 /// 中转就不必了——而"为了复用而临时改一个全局状态"会在任何一条提前
 /// return 的路径上留下脏选中态，那种脏状态玩家看到的是"没点过牌，却有一张亮着"。
 fn push_card_anywhere(
@@ -760,7 +908,7 @@ fn push_card_anywhere(
     shape: &BoardShape,
     ctx: DeployCtx,
 ) -> ClickOutcome {
-    let Some(slot) = hand.slots.iter().position(Option::is_some) else {
+    let Some(slot) = first_hand_slot(hand) else {
         return ClickOutcome::Rejected("手牌已空");
     };
     play_card_auto(roster, hand, deploy, shape, slot, ctx)
@@ -790,12 +938,22 @@ fn hotkey_deploy(
     apply_outcome(outcome, &mut ex, &shape);
 }
 
-/// 开发期自动布阵：`TOG_AUTO_DEPLOY=1` 时每隔 0.6 秒把手牌第一张随机打到某个空格。
+/// 开发期自动布阵：`TOG_AUTO_DEPLOY=1` 时每隔 0.6 秒把手牌第一张**按原型排位**打出去。
 ///
-/// 为什么需要它：鼠标事件在无头环境里点不出来，但"手牌减少 → 棋盘多一尊 →
-/// 全队数 +1"这条链路是可以自动验证的。它走的是与真实点击**同一个**
-/// [`click_cell`]，唯一的差别是不经过 picking。所以这条开关能证明链路通，
-/// 证明不了"鼠标能点中"——后者仍然只能人眼确认一次。
+/// # 两个用途，一个开关
+/// 1. **链路验证**：鼠标事件在无头环境里点不出来，但"手牌减少 → 棋盘多一尊 →
+///    全队数 +1"是可以自动验证的。它走的是与真实操作**同一个** [`play_card`]，
+///    差别只在"打哪一格"。所以它能证明链路通，证明不了"鼠标能点中"——
+///    后者仍然只能人眼确认一次。
+/// 2. **量具**：答案是"这套配置能不能打过这一波"时，落点必须可复现，
+///    所以这里用 [`planned_free_cell`] 而不是随机（理由见 [`play_card_by_plan`]）。
+///
+/// 这两件事共用一个开关是有意的：能自动布阵的玩家，才谈得上"自动通关"。
+///
+/// # 0.6 秒不是随手写的
+/// 它要小于 [`auto_advance`] 在整备页的等待（1 秒），否则每次整备只来得及布一张。
+/// 而"布完才开战"这条约束由 `auto_advance` 读 [`auto_deploy_step`] 保证——
+/// 节流只决定**布得多快**，不决定**布几张**。
 fn auto_deploy(
     time: Res<Time>,
     state: Res<State<AppState>>,
@@ -807,24 +965,34 @@ fn auto_deploy(
     if !crate::flags::get().auto_deploy || *state.get() != AppState::Ready {
         return;
     }
-    // `TOG_AUTO_DEPLOY_MAX=n`：最多只布 n 尊。
-    //
-    // 用来量"少布阵"这条真实的失败路径——它是**唯一能自动制造一场败仗**的
-    // 手段（`TOG_SIM_INPUT` 的脚本布几个是写死的），而神火、背水、
-    // 重打这一整条分支在此之前没有任何自动化验证。
-    if let Some(n) = crate::flags::get().auto_deploy_max
-        && ex.roster.gods.len() >= n
-    {
-        return;
-    }
     *timer += time.delta_secs();
     if *timer < 0.6 {
         return;
     }
     *timer = 0.0;
 
+    let Some(slot) = auto_deploy_step(&ex.roster, &ex.hand, &shape) else {
+        // 布完了（手牌没有打得出的牌、或到了 `TOG_AUTO_DEPLOY_MAX`）。
+        // 这里不写提示：它是"这一波结束"，不是一次失败。
+        return;
+    };
     let ctx = session.deploy_ctx();
-    let outcome = push_card_anywhere(&mut ex.roster, &mut ex.hand, &mut ex.deploy, &shape, ctx);
+    let outcome = play_card_by_plan(
+        &mut ex.roster,
+        &mut ex.hand,
+        &mut ex.deploy,
+        &shape,
+        slot,
+        ctx,
+    );
+    // `TOG_DEBUG_INPUT=1` 时把落点打出来：排位规则是"看得见才敢信"的那一类，
+    // 而无声的自动布阵只能靠"结果不对再去查"发现问题。
+    if let ClickOutcome::Deployed(god) | ClickOutcome::Awakened { god, .. } = &outcome {
+        trace(format!(
+            "自动布阵：{} {:?} → ({}, {})",
+            god.name, god.proto, god.row, god.col
+        ));
+    }
     apply_outcome(outcome, &mut ex, &shape);
 }
 
@@ -884,14 +1052,19 @@ mod tests {
     use crate::cards::{Card, Toast};
 
     fn card(name: &str) -> Card {
+        card_with(name, tog_config::combat::ProtoKeyCfg::Mage)
+    }
+
+    /// 指定原型。原型是排位的唯一依据，所以布阵测试必须能控制它。
+    fn card_with(name: &str, proto: ProtoKeyCfg) -> Card {
         Card {
             name: name.to_string(),
             pantheon_id: "Metal".to_string(),
             pantheon: "儒".to_string(),
             pantheon_full: "礼乐·儒门".to_string(),
             role: "核心".to_string(),
-            proto: tog_config::combat::ProtoKeyCfg::Mage,
-            proto_label: "法师 · 法术".to_string(),
+            proto,
+            proto_label: proto.name().to_string(),
             tag: "礼序".to_string(),
             note: "位次加成源".to_string(),
             resonance: "礼法自然".to_string(),
@@ -940,6 +1113,134 @@ mod tests {
         assert_eq!(roster.gods[0].col, 3);
         assert!(hand.slots[0].is_none(), "打出去的牌必须离开手牌");
         assert!(!deploy.pending(), "放置成功后要清掉选中态");
+    }
+
+    /// 自动布阵要按原型排位：近战前排，其余后排。
+    ///
+    /// 这条断言钉的不是"手感"，是一条**机制**：`pick_target` 同列取 row 最小者，
+    /// 所以站在前面的那尊替后面的挡刀。把法师放在前排，等于让最脆的那个先挨打。
+    /// 自动布阵若随机选位，这条机制就会被随机数掩盖——量出来的胜率不可复现。
+    #[test]
+    fn 自动布阵把近战放前排远程放后排() {
+        let shape = BoardShape { rows: 8, cols: 8 };
+        let roster = Roster::empty(6);
+        let last_row = shape.rows_per_side() - 1;
+
+        for proto in [ProtoKeyCfg::Tank, ProtoKeyCfg::Warrior] {
+            let (row, _) = planned_free_cell(&roster, &shape, proto).expect("空棋盘必有空格");
+            assert_eq!(row, 0, "{} 扛得住，该站最前排", proto.name());
+        }
+        for proto in [
+            ProtoKeyCfg::Mage,
+            ProtoKeyCfg::Ranger,
+            ProtoKeyCfg::Assassin,
+            ProtoKeyCfg::Support,
+        ] {
+            let (row, _) = planned_free_cell(&roster, &shape, proto).expect("空棋盘必有空格");
+            assert_eq!(row, last_row, "{} 扛不住，该站最后一排", proto.name());
+        }
+    }
+
+    /// 走一遍自动布阵：挑"第一张打得出的牌"→ 按原型排位打出去。
+    ///
+    /// 与 `auto_deploy` 系统同一对函数（`next_deployable` + `play_card_by_plan`），
+    /// 但不经过 ECS：那一层要的是时间与实体，这里要的是规则。
+    fn auto_step(
+        roster: &mut Roster,
+        hand: &mut Hand,
+        deploy: &mut Deploy,
+        shape: &BoardShape,
+    ) -> ClickOutcome {
+        let Some(slot) = next_deployable(roster, hand, shape) else {
+            return ClickOutcome::Idle;
+        };
+        play_card_by_plan(roster, hand, deploy, shape, slot, ctx())
+    }
+
+    /// 自动布阵要把新单位放进**空列**，不往已经站人的列上加。
+    ///
+    /// 集火按列发生（`pick_target`）：一列两尊，等于替敌人省下一个"换目标"的回合。
+    /// 这条测试用"一尊法师先站中央列，再放一尊坦克"制造冲突——
+    /// 没有分列规则时，坦克会跟着法师落进同一列（列心距更小）。
+    #[test]
+    fn 自动布阵不把新单位放进已经站人的列() {
+        // 单边 4 行、4 列：中央两列的列心距并列，落点因此可预期。
+        let shape = BoardShape { rows: 8, cols: 4 };
+        let (mut roster, mut hand, _pool) = fixture(6, 2);
+        hand.slots[0] = Some(card_with("法师甲", ProtoKeyCfg::Mage));
+        hand.slots[1] = Some(card_with("坦克乙", ProtoKeyCfg::Tank));
+        let mut deploy = Deploy::default();
+
+        for i in 0..2 {
+            let out = auto_step(&mut roster, &mut hand, &mut deploy, &shape);
+            assert!(
+                matches!(out, ClickOutcome::Deployed(_)),
+                "第 {} 张：{out:?}",
+                i + 1
+            );
+        }
+
+        let mage = roster
+            .gods
+            .iter()
+            .find(|g| g.name == "法师甲")
+            .expect("已有");
+        let tank = roster
+            .gods
+            .iter()
+            .find(|g| g.name == "坦克乙")
+            .expect("已有");
+        assert_eq!(mage.row, shape.rows_per_side() - 1, "法师该在后排");
+        assert_eq!(tank.row, 0, "坦克该在前排");
+        assert_ne!(
+            tank.col, mage.col,
+            "新单位要避开已站人的列：法师在 ({}, {})，坦克落到了 ({}, {})",
+            mage.row, mage.col, tank.row, tank.col
+        );
+    }
+
+    /// 满盘时自动布阵应当"停手"，而不是每 0.6 秒被拒绝一次。
+    ///
+    /// 停手（`Idle`）与失败（`Rejected`）的区别不是文案：`Rejected` 会写提示，
+    /// 而自动布阵每 0.6 秒重试一次，用 `Rejected` 就是每 0.6 秒刷一条提示。
+    #[test]
+    fn 棋盘满了自动布阵会停手而不是丢牌() {
+        let shape = BoardShape { rows: 2, cols: 1 };
+        let (mut roster, mut hand, _pool) = fixture(4, 2);
+        let mut deploy = Deploy::default();
+
+        let first = auto_step(&mut roster, &mut hand, &mut deploy, &shape);
+        assert!(matches!(first, ClickOutcome::Deployed(_)), "{first:?}");
+
+        let second = auto_step(&mut roster, &mut hand, &mut deploy, &shape);
+        assert_eq!(second, ClickOutcome::Idle, "满盘该停手");
+        assert_eq!(
+            hand.slots.iter().flatten().count(),
+            1,
+            "停手时那张牌必须留在手上"
+        );
+    }
+
+    /// 人口满了以后，自动布阵要跳过打不出的新牌，去打后面那张同名的。
+    ///
+    /// 这是"取第一张非空"真实坑过的地方：人口 3 满了、手牌第 1 张是新神、
+    /// 第 2 张是同名可升级的。按"第一张非空"取，会一直重试第 1 张、
+    /// 一直提示上阵已满，而那张**能打出去**的牌永远轮不到。
+    #[test]
+    fn 人口满了自动布阵会跳过打不出的牌() {
+        let shape = BoardShape { rows: 8, cols: 8 };
+        let (mut roster, mut hand, _pool) = fixture(1, 3);
+        hand.slots[0] = Some(card_with("关胜", ProtoKeyCfg::Warrior));
+        hand.slots[1] = Some(card_with("朱仝", ProtoKeyCfg::Support));
+        hand.slots[2] = Some(card_with("关胜", ProtoKeyCfg::Warrior));
+        let mut deploy = Deploy::default();
+        // 先按正常路径上一尊，占满容量 1。
+        let first = play_card_by_plan(&mut roster, &mut hand, &mut deploy, &shape, 0, ctx());
+        assert!(matches!(first, ClickOutcome::Deployed(_)), "{first:?}");
+        assert!(!roster.has_room(), "夹具本身要处于人口满的状态");
+
+        let slot = next_deployable(&roster, &hand, &shape).expect("同名那张能打出去");
+        assert_eq!(slot, 2, "要跳过第 1 张新牌，选后面那张同名的");
     }
 
     /// 重开一局要把"待放置"清干净。

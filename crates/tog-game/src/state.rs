@@ -19,7 +19,7 @@ use tog_core::PowerModel;
 use tog_core::combat::{Battle, BattleEvent, BattleResult, BoardPos, Side, Unit};
 use tog_core::run::Outcome;
 
-use crate::board::{GOD_BASE_SCALE, GodRoot, March, Roster};
+use crate::board::{BoardShape, GOD_BASE_SCALE, GodRoot, March, Roster};
 use crate::ctx::{Sources, Table};
 use crate::data::GameData;
 
@@ -334,15 +334,31 @@ fn restart_run(
 /// `TOG_AUTOPLAY`：整备页也自动开战。只有它能让一局**连着打完**——
 /// 没有它，验证"9 波推进到 BOSS"就得人手按 9 次空格，而这个环境里没有手。
 /// 结束态**不自动重开**：重开会把"打到第几波"刷掉，而那正是要观测的东西。
+///
+/// # 为什么要等自动布阵
+/// 整备只等 1 秒，而 `auto_deploy` 每 0.6 秒布一张：不等就会"布到一半开打"，
+/// 少上几尊。这个偏差会直接污染"自动布阵能不能通关"这个验收项——
+/// 而那个验收项本来就是用来判断曲线松紧的。判据读 `auto_deploy_step` 一份，
+/// 不在这里另写一套"还能不能布"的规则。
 fn auto_advance(
     time: Res<Time>,
     state: Res<State<AppState>>,
+    roster: Res<Roster>,
+    hand: Res<crate::cards::Hand>,
+    shape: Res<BoardShape>,
     mut timer: ResMut<AutoFlow>,
     mut next: ResMut<NextState<AppState>>,
 ) {
     let flow = crate::flags::get().autoflow;
     let play = crate::flags::get().autoplay;
     if !flow && !play {
+        return;
+    }
+    if play
+        && *state.get() == AppState::Ready
+        && crate::deploy::auto_deploy_step(&roster, &hand, &shape).is_some()
+    {
+        timer.0.reset();
         return;
     }
     let wait = match state.get() {

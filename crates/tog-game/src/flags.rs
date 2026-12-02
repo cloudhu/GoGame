@@ -42,7 +42,7 @@ pub struct Flags {
     pub auto_talent: bool,
     /// `TOG_UI_DEBUG`：打印每个文字块的盒子高与文字高。
     pub ui_debug: bool,
-    /// `TOG_AUTO_DEPLOY`：整备页每 0.6 秒随机布一张。
+    /// `TOG_AUTO_DEPLOY`：整备页每 0.6 秒按原型排位布一张（坦克前排、其余后排）。
     pub auto_deploy: bool,
     /// `TOG_AUTO_DEPLOY_MAX=n`：自动布阵最多布到 n 尊。
     ///

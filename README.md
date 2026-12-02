@@ -168,8 +168,11 @@ TOG_DEMO_HAND=8 TOG_CAPTURE="screenshots/ui_hand8.png" TOG_CAPTURE_DELAY=3.0 car
 TOG_DEMO_LEVELS=1 TOG_AUTOBATTLE=1 TOG_CAPTURE="screenshots/ui_battle.png" TOG_CAPTURE_DELAY=1.4 cargo run
 TOG_DEMO_LEVELS=1 TOG_AUTOBATTLE=1 TOG_AUTOFLOW=1 TOG_CAPTURE="screenshots/ui_round2.png" TOG_CAPTURE_DELAY=7 cargo run
 TOG_AUTO_EQUIP=3 TOG_AUTO_DEPLOY=1 TOG_CAPTURE="screenshots/run_ready.png" TOG_CAPTURE_DELAY=3.0 cargo run
-# 一局打完约 3 分钟（9 波 × 交战 + 结算 2.5s + 整备 1s）；起手空盘，必须带 AUTO_DEPLOY，拍结束界面
+# 一局打完约 3 分钟（9 波 × 交战 + 结算 2.5s + 整备等到布完）；起手空盘，
+# 必须带 AUTO_DEPLOY —— 它按原型排位（近战前排、其余后排、各列拉平），且自动开战会等它布完
 TOG_AUTO_DEPLOY=1 TOG_AUTO_EQUIP=3 TOG_AUTOPLAY=1 TOG_AUTOFLOW=1 TOG_CAPTURE="screenshots/run_over.png" TOG_CAPTURE_DELAY=210 cargo run
+# 看每一尊的落点：加 TOG_DEBUG_INPUT=1，日志会出现 `自动布阵：关胜 Warrior → (0, 3)`
+TOG_AUTO_DEPLOY=1 TOG_DEBUG_INPUT=1 TOG_CAPTURE="screenshots/deploy_plan.png" TOG_CAPTURE_DELAY=6 cargo run
 # 打完再自动重开：验证"重开回到起手局面"（日志会打 `重开一局：起点全队 Lv1 · 香火 0`）
 TOG_AUTO_DEPLOY=1 TOG_AUTO_EQUIP=3 TOG_AUTOPLAY=1 TOG_AUTOFLOW=1 TOG_AUTO_RESTART=1 cargo run
 # 布局探针：把每个文字块的"盒子高 vs 文字高"打出来，查面板裁字/重叠
