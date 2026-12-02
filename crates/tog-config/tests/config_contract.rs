@@ -93,10 +93,23 @@ fn 减免锚点与文档一致() {
 #[test]
 fn 五行各行二十余将且都有核心() {
     let c = config();
-    assert_eq!(c.factions.pantheons.len(), 5, "应是五行，不是八神系");
+    // 【S2 后半段】`pantheons` 现在有 6 个：五行 + 1 个中立容器。
+    // 中立不是"第六行"——它是 8 张江湖客的壳（卡面/棋盘都要一个 PantheonView）。
+    // 所以这里的每条"五行约束"都必须显式过滤，否则：
+    //   ① 行数断言会从 5 变 6；
+    //   ② 中立 8 尊会被 21..=22 的规则判死；
+    //   ③ 中立的占位 `element`（Metal）会让"五行各一"变成"金有两个"。
+    // 用 `.elemental()` 而不是 `filter(|p| p.id != "Neutral")`：后者是拿 id
+    // 字符串当类型用，改名即失效。
+    assert_eq!(
+        c.factions.elemental().count(),
+        5,
+        "应是五行，不是八神系"
+    );
+    assert_eq!(c.factions.neutral().map(|p| p.gods.len()), Some(8));
 
     let mut total = 0;
-    for p in &c.factions.pantheons {
+    for p in c.factions.elemental() {
         assert!(
             (21..=22).contains(&p.gods.len()),
             "行 {} 有 {} 尊，应在 21..=22——108 除不尽 5，设计案给的就是 21/22 分摊",
@@ -109,13 +122,12 @@ fn 五行各行二十余将且都有核心() {
         let cores = p.gods.iter().filter(|g| g.role == "Core").count();
         assert_eq!(cores, 1, "行 {} 有 {cores} 个 Core，应恰好 1 个", p.id);
     }
-    assert_eq!(total, 108, "全表应是 108 尊（设计案名册）");
+    assert_eq!(total, 108, "五行应是 108 尊（设计案名册）");
 
     // 五行必须各出现一次：重复会让相克环少一条边（木克土 那种"永远不克制"）。
     let mut els: Vec<&str> = c
         .factions
-        .pantheons
-        .iter()
+        .elemental()
         .map(|p| p.element.to_element().name())
         .collect();
     els.sort_unstable();
@@ -598,7 +610,9 @@ fn 一百零八尊的原型分布与设计表一致() {
     let c = config();
     let mut count: BTreeMap<&str, u32> = BTreeMap::new();
     let mut total = 0;
-    for p in &c.factions.pantheons {
+    // 只统计五行：下面那张 29/22/19/14/13/11 是**名册**的分布，
+    // 8 张江湖客不在名册里。混进来会让每个原型都 +0~2，六个数全错。
+    for p in c.factions.elemental() {
         for g in &p.gods {
             assert!(
                 c.combat.prototype(g.proto).is_some(),
@@ -803,15 +817,19 @@ fn 阶位分配与设计稿一致() {
     let mut total = 0u32;
     for p in &c.factions.pantheons {
         let ranks: Vec<u8> = p.gods.iter().map(|g| g.rank).collect();
-        let lo = ranks.iter().copied().min().unwrap_or(0);
-        let hi = ranks.iter().copied().max().unwrap_or(0);
-        assert!(
-            hi - lo >= 3,
-            "行 {} 的阶位只有 {}–{}，跨度不足 3",
-            p.id,
-            lo,
-            hi
-        );
+        // 跨度 ≥3 只对五行成立。中立 [0,2,3,2,1] 的跨度恰好也是 3，
+        // 但那是巧合而不是要求——要求中立覆盖全阶位，等于要求它取代主流。
+        if !p.is_neutral {
+            let lo = ranks.iter().copied().min().unwrap_or(0);
+            let hi = ranks.iter().copied().max().unwrap_or(0);
+            assert!(
+                hi - lo >= 3,
+                "行 {} 的阶位只有 {}–{}，跨度不足 3",
+                p.id,
+                lo,
+                hi
+            );
+        }
         for r in ranks {
             assert!(
                 (1..=5).contains(&r),
@@ -822,11 +840,14 @@ fn 阶位分配与设计稿一致() {
             total += 1;
         }
     }
-    assert_eq!(total, 108);
-    // 【S2】10/5/5/5/5（30 张白盒）→ 30/28/21/18/11（108 尊名册）。
-    // 这四个数是名册 + 四处调派的结果（详见 gen_roster.py 的 RANK 表），
-    // 不是"按比例分摊"：一阶 30 尊 = 27.8% 卡在 G2 的 28% 上限内。
-    assert_eq!(per_rank, [30, 28, 21, 18, 11], "每阶将数与设计稿不符");
+    // 【S2 后半段】统计口径从"名册 108"变成"公共牌池 116"。
+    // 这是商店真正能刷到的集合，`shop.rank_table` 的列是它切出来的。
+    // 只报 108 会让"Lv1 抽到中立的概率"在任何断言里都不存在。
+    assert_eq!(total, 116, "公共牌池 = 108 将 + 8 中立");
+    // 30/28/21/18/11（五行 108）+ [0,2,3,2,1]（中立 8）= 30/30/24/20/12。
+    // 一阶给中立 0 张：一阶中立会占掉 Lv1 商店里"同行第二尊"的位置，
+    // 而它不计数——起手凑三人羁绊的方差会被放大（见 check_factions）。
+    assert_eq!(per_rank, [30, 30, 24, 20, 12], "每阶将数与设计稿不符");
 }
 
 /// 两张表必须互相印证：每行最高非零列 == 该级的 `rank_cap`。
@@ -989,8 +1010,8 @@ fn 装备的目标原型分布与设计表一致() {
 #[test]
 fn 同系共鸣覆盖五行且都是真行() {
     let c = config();
-    let ids: Vec<&str> = c.factions.pantheons.iter().map(|p| p.id.as_str()).collect();
-    assert_eq!(ids.len(), 5);
+    let ids: Vec<&str> = c.factions.elemental().map(|p| p.id.as_str()).collect();
+    assert_eq!(ids.len(), 5, "装备相性只认五行，中立不该有专属装备");
     assert_eq!(c.equipment.resonance.len(), 5, "每一行都该有一条共鸣");
     for key in c.equipment.resonance.keys() {
         assert!(
@@ -1445,7 +1466,9 @@ fn 每尊神都有战技且同阶位同原型不超两张同门() {
                 .push(g.name.as_str());
         }
     }
-    assert_eq!(total, 108);
+    // 【S2 后半段】116：中立卡同样进战斗、同样有 (阶位,原型,战技) 三元组，
+    // 若把它们排除在这张表外，某组可能从 6 涨到 8 而没有任何东西报警。
+    assert_eq!(total, 116);
 
     // 【S2 口径】同一 (阶位, 原型, 战技) 最多 2 张。
     //
@@ -1502,12 +1525,18 @@ fn 一阶可抽池够宽() {
         }
     }
     // 【S2】15 → 58：108 尊里 1 阶 30 + 2 阶 28。
+    // 【S2 后半段】58 → 60：中立 2 阶有 2 尊（王伦 / 洪教头）。
     //
     // 这个数的意义不是"凑够就好"：Lv1 的商店只出 1–2 阶，
     // 而五行羁绊第一档要**同属一行 3 尊**。池子越大，"同门撞车"越少，
     // 三选一才真的在做选择。真正卡住下限的是下面那条"每行 ≥3 尊"，
     // 而不是这个总数——总数只是它被满足后的结果。
-    assert_eq!(pool.len(), 58, "Lv1 可抽池应是 58 尊（1 阶 30 + 2 阶 28）");
+    //
+    // 中立只占 2/60 ≈ 3.3%：**刻意压得很低**。它在 Lv1 是"抽不到想要的同行卡
+    // 时的第三张"，不是"开局主力"——因为 Lv1 场上还没有任何一行凑够 3 尊，
+    // 借势借不到，中立在这段时间就是白板。让它在那时候频繁出现，
+    // 等于教玩家"这游戏的前两回合有一半是废牌"。
+    assert_eq!(pool.len(), 60, "Lv1 可抽池应是 60 尊（1 阶 30 + 2 阶 30）");
     assert!(
         protos.len() >= 5,
         "Lv1 可抽池只覆盖 {} 种原型（{protos:?}）：三选一里会反复撞同一个形状",
@@ -1526,7 +1555,11 @@ fn 一阶可抽池够宽() {
 
     // 每一行都要有 ≥3 尊低级牌：这是"开局任何一行都能凑出三人羁绊"的硬条件，
     // 也是验收②（五行的 3 人档都能成型）在配置层的版本。
-    for p in &c.factions.pantheons {
+    //
+    // 只查五行：中立不计数，它有多少尊低阶牌都**不影响**任何一行的开局可凑性。
+    // 把中立也算进来，这条断言就会变成"中立也该有 3 尊低级牌"——那是另一条
+    // 完全不同的要求，而且与"中立是过渡格"的定位冲突。
+    for p in c.factions.elemental() {
         let low = p.gods.iter().filter(|g| g.rank <= cap).count();
         assert!(
             low >= 3,
@@ -1702,21 +1735,23 @@ fn 三十种机制签名全覆盖且五门战技都不是死档() {
                 .or_default() += 1;
         }
     }
-    assert_eq!(total, 108);
+    // 116 = 108 将 + 8 中立。分母必须用**牌池**而不是名册：
+    // "一门战技占四成"说的是玩家在商店里的感知，中立卡同样会被抽到。
+    assert_eq!(total, 116);
 
-    // 五门都有人用，且没有一门吃掉超过 40% 的名册。
+    // 五门都有人用，且没有一门吃掉超过 40% 的牌池。
     // 40% 这个上界的意义：一门战技占四成，等于"这游戏只有一种打法"，
     // 而卡面上还写着五门——那是配置在撒谎。
     for art in tog_core::Art::ALL {
         let n = used.get(art.name()).copied().unwrap_or(0);
         assert!(
             n >= 10,
-            "战技「{}」只有 {n} 尊在用（108 的 9%）",
+            "战技「{}」只有 {n} 尊在用（牌池的 9%）",
             art.name()
         );
         assert!(
-            n * 100 <= 108 * 40,
-            "战技「{}」占 {n}/108，超过 40%——打法塌成一种了",
+            n * 100 <= total * 40,
+            "战技「{}」占 {n}/{total}，超过 40%——打法塌成一种了",
             art.name()
         );
     }

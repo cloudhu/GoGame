@@ -78,6 +78,12 @@ pub struct PantheonView {
     pub name: String,
     /// 主色。
     pub color: Color,
+    /// 是否中立（「江湖客」）。派生自配置的 `PantheonCfg::is_neutral`。
+    ///
+    /// **必须一起派生**：`PantheonView` 是 `RosterGod` 上携带的唯一"行身份"，
+    /// 若它丢了这一位，游戏层就只能靠 `id == "Neutral"` 去猜，
+    /// 而猜法在改名册时会静默失效——症状是中立卡忽然开始凑羁绊。
+    pub is_neutral: bool,
 }
 
 impl PantheonView {
@@ -88,6 +94,7 @@ impl PantheonView {
             id: cfg.id.clone(),
             name: cfg.name.clone(),
             color: pantheon_color(&cfg.id),
+            is_neutral: cfg.is_neutral,
         }
     }
 }
@@ -103,6 +110,10 @@ pub(crate) fn pantheon_color(id: &str) -> Color {
         "Water" => Color::srgb(0.30, 0.52, 0.80),
         "Fire" => Color::srgb(0.82, 0.30, 0.24),
         "Earth" => Color::srgb(0.80, 0.64, 0.30),
+        // 中立「江湖客」：墨灰。刻意**不在五行色环上**——
+        // 卡面色带是玩家判断"这张属于哪一行"的第一眼依据，
+        // 让它借用一个五行色（比如给个土黄）会直接导致误判。
+        "Neutral" => Color::srgb(0.46, 0.47, 0.50),
         _ => Color::srgb(0.55, 0.55, 0.58),
     }
 }

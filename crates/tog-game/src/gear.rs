@@ -496,6 +496,7 @@ mod tests {
                 id: "Metal".to_string(),
                 name: "儒".to_string(),
                 color: Color::WHITE,
+                is_neutral: false,
             },
             proto,
             level: 1,

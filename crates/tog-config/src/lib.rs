@@ -835,10 +835,13 @@ impl Config {
             .iter()
             .map(|m| m.id.as_str())
             .collect();
+        // 只用**五行行**：这个集合喂给两处校验——
+        //   ① 装备的 `pantheon` 适配：中立行没有相性装备，装备写 Neutral 等于永远吃不到加成；
+        //   ② 同系共鸣 `equipment.resonance` 的键：中立凑三件同系不该有回报。
+        // 若不排除中立，第 ② 条会要求为中立再写一条共鸣——而那条共鸣永远不会触发。
         let pantheon_ids: HashSet<&str> = self
             .factions
-            .pantheons
-            .iter()
+            .elemental()
             .map(|p| p.id.as_str())
             .collect();
         let mut gear_ids: HashSet<&str> = HashSet::new();
@@ -1067,15 +1070,40 @@ impl Config {
 
     fn check_factions(&self) -> Result<(), ConfigError> {
         let pantheons = &self.factions.pantheons;
+        // ══ 5 行 + 0~1 个中立行 ═════════════════════════════
+        //
         // 5 行对应五行。行数是**骨架**，不是内容量——它决定羁绊档位
         // （3/5/7 人档要凑得出同系）与相克环（5 条边正好成环）。
-        if pantheons.len() != 5 {
+        //
+        // 【S2 为什么允许第 6 个行】
+        // 设计案的公共牌池是 116 = 108 将 + 8 张中立「江湖客」。
+        // 中立卡要能进商店、要能上棋盘、要有一张卡面，就得有一个
+        // `PantheonCfg` 兜住它（`Card.pantheon_id`、`PantheonView` 都要求这个壳）。
+        // 所以它不是"第六行"，而是**一个被布尔标记排除在五行之外的容器**：
+        //   - 五行各一的计数只看 `!is_neutral`（否则中立的占位 element 会撞车）；
+        //   - 108 名册、每行 21..=22、六原型各一，全部只对五行行生效；
+        //   - 中立的 8 尊单独校验（张数 / 阶位分布 / 机制签名）。
+        // 把中立写进 `pantheons` 而不是另开一个顶层数组，是因为
+        // `cards.rs::hero_pool` 遍历 `pantheons` 建卡——另开数组就得在那里
+        // 再写一次"合并"，而合并处漏一次就是"中立卡配置里有、商店里永远刷不到"。
+        let elemental: Vec<&_> = pantheons.iter().filter(|p| !p.is_neutral).collect();
+        let neutrals: Vec<&_> = pantheons.iter().filter(|p| p.is_neutral).collect();
+        if elemental.len() != 5 {
             return Err(ConfigError::Validation(format!(
-                "应定义 5 个行（金木水火土），实际 {}",
-                pantheons.len()
+                "应定义 5 个五行行（金木水火土），实际 {}",
+                elemental.len()
             )));
         }
-        let ids: Vec<&str> = pantheons.iter().map(|p| p.id.as_str()).collect();
+        if neutrals.len() > 1 {
+            return Err(ConfigError::Validation(format!(
+                "有 {} 个中立行，应至多 1 个——FactionsFile::neutral() 返回单数",
+                neutrals.len()
+            )));
+        }
+        // 只收五行：下面用它校验 `loadouts[].pantheons` 的引用。
+        // 流派是"一行一套"（5 套），中立不构成流派——放进来会让
+        // "为江湖客写一套 loadout"变成合法配置，而那套流派的机制无处可落。
+        let ids: Vec<&str> = elemental.iter().map(|p| p.id.as_str()).collect();
         // 五行必须各出现一次：两行同属一个 element 会让相克环少一条边，
         // 而症状只是"某个方向永远不克制"，不会报错。
         for want in [
@@ -1085,7 +1113,7 @@ impl Config {
             tog_core::Element::Fire,
             tog_core::Element::Earth,
         ] {
-            let n = pantheons
+            let n = elemental
                 .iter()
                 .filter(|p| p.element.to_element() == want)
                 .count();
@@ -1118,7 +1146,7 @@ impl Config {
         let mut seen_ids: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
         let mut earth_r5 = 0usize;
 
-        for pantheon in pantheons {
+        for pantheon in &elemental {
             total_gods += pantheon.gods.len();
             // 21~22 是设计案给的分布（108 除不尽 5）。放宽到 25 会让
             // "每行六原型各 1 尊"变得廉价的容易，收紧到 21 则一改名册就炸。
@@ -1191,9 +1219,85 @@ impl Config {
             }
         }
 
+        // ══ 中立「江湖客」：8 尊，不属五行 ═══════════════════
+        //
+        // 设计案只说"108 将 + 8 张中立江湖客"，没有给这 8 张任何机制定义。
+        // 机制是这一轮定的，写在 `config/factions.ron` 的中立行注释里，要点三条：
+        //   ① 不入五行 → 不吃相克、也不被相克（`element_of` 返回 None）
+        //   ② 不计羁绊 → 不给羁绊，也不占某一行的尊数
+        //   ③ 借势     → 自身按**全场最高一行**的羁绊档位吃加成
+        //
+        // 第 ③ 条是这套卡能成立的关键：若中立卡完全不吃羁绊，它在中后期
+        // 就是废牌（同行卡吃 12%~20% 时它是白板）；若它自己也能凑羁绊，
+        // 五行的"凑同行"就被绕开了，骨架当场塌掉。
+        // "吃最高档但不计入"是唯一同时满足两者的解——它永远不落后于场上
+        // 最强者，但永远推进不了档位。玩家因此会把中立当"过渡格"，
+        // 而不是"更优解"。
+        if let Some(neutral) = neutrals.first() {
+            if neutral.gods.len() != 8 {
+                return Err(ConfigError::Validation(format!(
+                    "中立行有 {} 尊，应为 8（设计案：116 = 108 将 + 8 张江湖客）",
+                    neutral.gods.len()
+                )));
+            }
+            // 阶位分布 [0, 2, 3, 2, 1] = 8。
+            //
+            // **一阶刻意给 0 张**：Lv1 商店只出 1–2 阶，一阶中立卡会占掉
+            // "同行第二尊"的位置，而中立卡不计数——起手凑三人羁绊的方差
+            // 会被它放大。中立的价值在"缺一格时补位"，而缺一格发生在
+            // 第 3 席之后，那时玩家已经在 Lv2 以上。
+            //
+            // 5 阶只给 1 张（晁盖）：5 阶是"改变规则"级核心位，
+            // 而 `check_shop` 钉死了五行 5 阶共 11 尊。中立若多给，
+            // 五行玩家抽到**本行**核心的概率会被稀释——那不是平衡问题，
+            // 是"G1 断言（土行 ≥2 尊 5 阶）想保证的事被绕过了"。
+            let mut nrank = [0u32; 5];
+            for god in &neutral.gods {
+                if !(1..=5).contains(&god.rank) {
+                    return Err(ConfigError::Validation(format!(
+                        "中立 {} 的阶位是 {}，应在 1..=5",
+                        god.name, god.rank
+                    )));
+                }
+                nrank[usize::from(god.rank) - 1] += 1;
+                if let Some(other) = seen_ids.insert(god.id.as_str(), god.name.as_str()) {
+                    return Err(ConfigError::Validation(format!(
+                        "中立 {} 与 {} 的 id 都是「{}」——id 进存档，重了会静默覆盖",
+                        god.name, other, god.id
+                    )));
+                }
+                // 机制签名**必须**纳入同一张表：中立卡同样进战斗，
+                // 若把它们排除在统计外，某组就可能从 6 张涨到 7 张
+                // 而没有任何东西报警——那正是"退化成数值排序"的形态。
+                *art_pairs
+                    .entry((format!("{:?}", god.proto), god.art.to_art()))
+                    .or_insert(0) += 1;
+            }
+            for (i, want) in [0u32, 2, 3, 2, 1].into_iter().enumerate() {
+                if nrank[i] != want {
+                    return Err(ConfigError::Validation(format!(
+                        "中立 {} 阶有 {} 尊，应为 {want} 尊（合计 8）",
+                        i + 1,
+                        nrank[i]
+                    )));
+                }
+            }
+            // 八张必须覆盖 ≥3 个原型：全 Warrior 的"中立"等于给所有阵容
+            // 多发一张战士，补位就成了单向的。
+            let protos: usize = ProtoKeyCfg::ALL
+                .iter()
+                .filter(|p| neutral.gods.iter().any(|g| g.proto == **p))
+                .count();
+            if protos < 3 {
+                return Err(ConfigError::Validation(format!(
+                    "中立 8 尊只覆盖了 {protos} 个原型，应 ≥3——补位要能补不同的形状"
+                )));
+            }
+        }
+
         if total_gods != 108 {
             return Err(ConfigError::Validation(format!(
-                "全表应有 108 尊将（设计案名册），实际 {total_gods}"
+                "五行应有 108 尊将（设计案名册，另有 8 张中立不在其中），实际 {total_gods}"
             )));
         }
         // 30 种组合全覆盖：6 原型 × 5 战技，少一种就是"这类打法不存在"。
@@ -1597,6 +1701,14 @@ impl Config {
         }
 
         // ── ④ 阶位归属：每阵营跨度 ≥ 3、每阶神数对得上 ──────
+        //
+        // 【S2】这里统计的是**公共牌池**，不是名册：116 = 108 将 + 8 张中立。
+        // 两者必须一起算，否则 `per_rank` 会与 `rank_table` 的列对不上——
+        // Lv1 只出 1–2 阶，而商店抽哪个阶位是由这张表决定的。
+        //
+        // 跨度检查（≥3）只对五行行生效：中立的阶位分布是 [0,2,3,2,1]，
+        // 跨度恰好 3 只是巧合。中立不需要"从 1 阶到 5 阶都有人"——
+        // 它本来就是补位件，要求它覆盖全阶位等于要求它成为主流。
         let mut per_rank = [0u32; 5];
         let mut total = 0u32;
         for pantheon in &self.factions.pantheons {
@@ -1614,6 +1726,9 @@ impl Config {
                 hi = hi.max(god.rank);
                 total += 1;
             }
+            if pantheon.is_neutral {
+                continue;
+            }
             if hi - lo < 3 {
                 return Err(ConfigError::Validation(format!(
                     "行 {} 的阶位跨度只有 {}（{}–{}），应 ≥ 3——\
@@ -1625,9 +1740,9 @@ impl Config {
                 )));
             }
         }
-        if total != 108 {
+        if total != 116 {
             return Err(ConfigError::Validation(format!(
-                "应有 108 尊将（S2 全量名册），实际 {total}"
+                "公共牌池应有 116 尊（108 将 + 8 中立江湖客），实际 {total}"
             )));
         }
         // 每阶将数是设计表里的硬数字（docs/16 §4.2）。写死是刻意的：
@@ -1647,9 +1762,14 @@ impl Config {
         // `RANK` 表：魏定国 4→5，邹渊/邹润/蔡福/蔡庆 1→2）把这两条修到
         // 30/108 = 27.8% 与土行 2 尊 5 阶。
         //
+        // 2026-12-02 S2 后半段：+8 张中立江湖客 → 30/30/24/20/12（= 116）。
+        // 增量的 8 张是 [0,2,3,2,1]，一阶给 0 张是刻意的：
+        // 一阶中立会占掉 Lv1 商店里"同行第二尊"的位置，而它不计数，
+        // 起手凑三人羁绊的方差会被放大。
+        //
         // 一阶 30 尊仍然是全表最大的一档，这是刻意的：Lv1 的 rank_cap 是 2，
         // 起手只有 1–2 阶可抽，一阶池不够宽就凑不出同行三人羁绊（S1 验收②）。
-        for (i, want) in [30u32, 28, 21, 18, 11].into_iter().enumerate() {
+        for (i, want) in [30u32, 30, 24, 20, 12].into_iter().enumerate() {
             if per_rank[i] != want {
                 return Err(ConfigError::Validation(format!(
                     "{} 阶有 {} 尊将，设计表是 {want} 尊",

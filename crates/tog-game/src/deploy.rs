@@ -343,6 +343,7 @@ fn play_card(
             id: card.pantheon_id.clone(),
             name: card.pantheon.clone(),
             color: card.color,
+            is_neutral: card.is_neutral,
         },
         proto: card.proto,
         // 等级 = 当前全队等级 + 账本里已经攒下的合成次数。
@@ -938,6 +939,7 @@ mod tests {
             art: tog_core::Art::Cleave,
             rank: 5,
             cost: 3,
+            is_neutral: false,
         }
     }
 

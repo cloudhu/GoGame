@@ -173,6 +173,7 @@ fn entry_of(card: &Card, row: u8, col: u8, level: u16) -> GodEntry {
             id: card.pantheon_id.clone(),
             name: card.pantheon.clone(),
             color: card.color,
+            is_neutral: card.is_neutral,
         },
         proto: card.proto,
         level,

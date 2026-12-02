@@ -127,11 +127,25 @@ pub struct Card {
     pub rank: u8,
     /// 价格（体力）。
     pub cost: u32,
+    /// 是否中立（「江湖客」）。
+    ///
+    /// 这张卡打出棋盘后要变成 `PantheonView`，而中立的所有特殊结算
+    /// （不吃相克、不计羁绊、借势吃最高档）都以这一位为开关。
+    /// 在这里存一份而不是打出时再回查配置：卡池构造已经握有
+    /// `pantheon.is_neutral`，回查只多一次可能查空的 id 匹配。
+    pub is_neutral: bool,
 }
 
 impl Card {
     /// 卡面副行：`儒 · 核心 · 5 阶`。
+    ///
+    /// 中立卡不写角色位：`客 · 客卿 · 3 阶` 里"客"与"客卿"是同一个意思，
+    /// 并列只会让玩家以为漏看了某个字段。它真正需要说的是**它不在座次上**——
+    /// 那是它全部特殊规则的来源（不吃相克、不计羁绊、借势）。
     fn subtitle(&self) -> String {
+        if self.is_neutral {
+            return format!("{} · 不在石碣 · {} 阶", self.pantheon, self.rank);
+        }
         if self.rank == 0 {
             return format!("{} · {}", self.pantheon, self.role);
         }
@@ -526,6 +540,7 @@ fn init_cards(mut commands: Commands, data: Res<GameData>) {
                 art: god.art.to_art(),
                 rank: god.rank,
                 cost: cfg.card_cost,
+                is_neutral: pantheon.is_neutral,
             });
         }
     }
@@ -1103,7 +1118,11 @@ fn spawn_card(
         ChildOf(desc),
     ));
     commands.spawn((
-        Text::new(if card.tag.is_empty() {
+        Text::new(if card.is_neutral {
+            // 中立的词条栏写事实，不写"客卿"：它不吃掉落层词条，
+            // 而"词条 · 客卿"会被读成"它有一条叫客卿的词条"。
+            "词条 · 不入石碣".to_string()
+        } else if card.tag.is_empty() {
             format!("词条 · {}", card.role)
         } else {
             format!("词条 {}", card.tag)
@@ -2143,6 +2162,7 @@ mod tests {
             // 卡也就必须是 1 阶，否则"抽不出任何牌"——那测的是空池，不是刷新。
             rank: 1,
             cost,
+            is_neutral: false,
         }
     }
 

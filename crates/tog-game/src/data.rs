@@ -52,7 +52,7 @@ impl GameData {
         format!(
             "{} | 阵营 {} 个 / 词条 {} 条 / 流派 {} 套 | 等级 {}-{} | 999 级倍率 ×{:.2}",
             self.dir.display(),
-            self.config.factions.pantheons.len(),
+            self.config.factions.elemental().count(),
             self.config.factions.tags.len(),
             self.config.factions.loadouts.len(),
             self.rules.level.range().min,

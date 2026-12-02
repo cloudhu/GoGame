@@ -262,6 +262,17 @@ impl Verdict {
 pub fn resonance_counts(roster: &Roster) -> Vec<(&str, usize)> {
     let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
     for god in &roster.gods {
+        // 【S2】中立「江湖客」不计数。它若计入，会有两个后果，
+        // 而且都不会报错：
+        //   ① 场上 3 尊江湖客会凑出一个叫 "Neutral" 的"行"，
+        //      `resonance_label` 查不到对应的行名，HUD 上出现 `Neutral×3 +6%`；
+        //   ② 更强的一条：玩家可以拿 8 张中立凑满羁绊，五行的"凑同行"
+        //      被完全绕开——骨架塌掉，但进度条照涨。
+        // 过滤放在这里而不是在 `god_pv` 里，是因为**计数**是唯一的真相源：
+        // 面板、战斗、相克提示都读它。在消费端各过滤一次，迟早漏一处。
+        if god.pantheon.is_neutral {
+            continue;
+        }
         *counts.entry(god.pantheon.id.as_str()).or_default() += 1;
     }
     counts.into_iter().collect()
@@ -297,11 +308,31 @@ pub fn god_pv(roster: &Roster, rules: &Rules, config: &Config) -> Vec<f32> {
         .gods
         .iter()
         .map(|god| {
-            let count = counts
-                .iter()
-                .find(|(id, _)| *id == god.pantheon.id)
-                .map_or(0, |(_, c)| *c);
-            let mult = tog_core::resonance_mult(count, &tiers);
+            // 【S2】中立「江湖客」：借势。
+            //
+            // 取**全场最高一行**的尊数去查羁绊表，而不是 0、也不是自己的尊数
+            // （它自己根本不进 `counts`）。这样它在任何阵容里的表现都等于
+            // "换成一张同阶同行卡，但不推进档位"：
+            //   · 场上最高一行 3 尊（+6%）→ 它也 +6%，此时与同行卡完全等价；
+            //   · 场上最高一行 5 尊（+12%）→ 它也 +12%，仍不落后；
+            //   · 场上一行都凑不够 3 尊 → 它 +0%，纯白板。
+            //
+            // 第三条是它的代价，也是"江湖客必须投靠山寨"的机制形态：
+            // 全中立阵容会集体退化成白板，所以它永远不能自成一派。
+            //
+            // 为什么不是"取自己的 0 档 + 固定补偿数值"：那会变成一张
+            // 与阵容无关的万能卡，买它就对了，没有决策；而"借势"让它的价值
+            // **取决于你把五行阵容搭得多好**——阵容本身成了它的强度来源。
+            let mult = if god.pantheon.is_neutral {
+                let best = counts.iter().map(|(_, c)| *c).max().unwrap_or(0);
+                tog_core::resonance_mult(best, &tiers)
+            } else {
+                let count = counts
+                    .iter()
+                    .find(|(id, _)| *id == god.pantheon.id)
+                    .map_or(0, |(_, c)| *c);
+                tog_core::resonance_mult(count, &tiers)
+            };
             rules.base_stats.atk * margin * rules.level.mult(god.level) * mult / n
         })
         .collect()
@@ -506,6 +537,7 @@ mod tests {
                 id: element.to_string(),
                 name: cn.to_string(),
                 color,
+                is_neutral: false,
             },
             proto: tog_config::combat::ProtoKeyCfg::Warrior,
             level: 1,
@@ -516,6 +548,170 @@ mod tests {
             row,
             col,
         }
+    }
+
+    /// 造一尊中立「江湖客」。
+    ///
+    /// 走的是**真配置的开关**（`pantheon.is_neutral = true`），
+    /// 不是"随便给个 element 再假装它是中立"：
+    /// 后者测不到 `element_of` 返回 `None` 那条路径，
+    /// 而"中立不吃相克"恰恰完全依赖那一条。
+    fn guest_of(name: &str, row: u8, col: u8) -> crate::board::GodEntry {
+        let mut g = god_of(name, "Neutral", row, col);
+        g.pantheon.is_neutral = true;
+        g
+    }
+
+    /// 中立「江湖客」：不凑羁绊、不推进档位。
+    ///
+    /// # 这三条机制为什么必须分开测
+    ///
+    /// 设计上中立同时满足"不计入"与"吃最高档"，这两句听起来像同一件事，
+    /// 实现却是两段代码（`resonance_counts` 过滤 / `god_pv` 取 max）。
+    /// 只测其中一段，另一段可以整段删掉而不红——而删掉任意一段的后果都是
+    /// 骨架塌掉：删过滤 → 8 张中立能凑满羁绊；删 max → 中立在中后期是白板。
+    #[test]
+    fn 中立不凑羁绊也不推进档位() {
+        let c = config();
+        let t1 = c.factions.resonance.tiers[0].pct;
+
+        // ① 三尊中立：不该存在任何"行"。
+        // 若 `resonance_counts` 没过滤，这里会得到一个 key 为 Neutral 的条目，
+        // 而面板会写出 `Neutral×3 +6%`——一个玩家永远无法理解的行名。
+        let mut all_guest = Roster::empty(6);
+        all_guest.deploy(guest_of("晁盖", 0, 2));
+        all_guest.deploy(guest_of("王伦", 0, 3));
+        all_guest.deploy(guest_of("洪教头", 0, 4));
+        assert!(
+            resonance_counts(&all_guest).is_empty(),
+            "三尊中立凑出了一个不存在的行：{:?}",
+            resonance_counts(&all_guest)
+        );
+        assert_eq!(
+            resonance_label(&all_guest, &c),
+            "",
+            "中立不该出现在羁绊行里"
+        );
+
+        // ② 三金 + 三中立：金仍是 ×3。
+        // 这一条挡的是"中立计了数但面板没显示"的中间态：
+        // 那会让金悄悄变成 6 尊（越过第二档门槛 5），而 HUD 写着 ×3。
+        let mut mixed = Roster::empty(6);
+        mixed.deploy(god_of("关胜", "Metal", 0, 2));
+        mixed.deploy(god_of("秦明", "Metal", 0, 3));
+        mixed.deploy(god_of("张清", "Metal", 1, 3));
+        mixed.deploy(guest_of("晁盖", 0, 4));
+        mixed.deploy(guest_of("王伦", 0, 5));
+        mixed.deploy(guest_of("洪教头", 1, 5));
+        assert_eq!(
+            resonance_label(&mixed, &c),
+            format!("羁绊 金×3 +{:.0}%", t1 * 100.0),
+            "中立把金的尊数推高了——五行的『凑同行』被绕开"
+        );
+    }
+
+    /// 中立「借势」：按**全场最高一行**吃加成，自己不计入。
+    ///
+    /// 三个档位各测一次，因为三段分支都要能被单独证红：
+    ///   3 尊（第一档）→ 与金同酬；一行都不到 3 → 白板；5 尊（第二档）→ 跟到 12%。
+    #[test]
+    fn 中立借势吃全场最高一档() {
+        let c = config();
+        let rules = c.rules().expect("grades.ron 应能折成规则包");
+
+        // ① 3 金 + 1 木（无羁绊的木，作对照）
+        let mut a = Roster::empty(6);
+        a.deploy(god_of("关胜", "Metal", 0, 2));
+        a.deploy(god_of("秦明", "Metal", 0, 3));
+        a.deploy(god_of("张清", "Metal", 1, 3));
+        a.deploy(god_of("吴用", "Wood", 0, 4));
+        let pv_a = god_pv(&a, &rules, &c);
+
+        // ② 3 金 + 1 客：客应与金那三尊同酬
+        let mut b = Roster::empty(6);
+        b.deploy(god_of("关胜", "Metal", 0, 2));
+        b.deploy(god_of("秦明", "Metal", 0, 3));
+        b.deploy(god_of("张清", "Metal", 1, 3));
+        b.deploy(guest_of("晁盖", 0, 4));
+        let pv_b = god_pv(&b, &rules, &c);
+
+        assert!(
+            (pv_b[3] - pv_a[0]).abs() < 1e-3,
+            "客没借到第一档：{:.2} vs 金行的 {:.2}",
+            pv_b[3],
+            pv_a[0]
+        );
+        // 证红用：若客完全不吃羁绊，它会与①里的木一样弱（pv_b[3] == pv_a[3]）。
+        assert!(
+            pv_b[3] > pv_a[3] + 1e-3,
+            "借势没生效：客 {:.2} 与一个不相干的行 {:.2} 同酬",
+            pv_b[3],
+            pv_a[3]
+        );
+
+        // ③ 一行都不够 3 尊 → 客是白板（与不相干的行同酬）。
+        // 这是它的代价，也是"江湖客必须投靠山寨"：全中立阵容集体退化成白板。
+        let mut d = Roster::empty(6);
+        d.deploy(god_of("关胜", "Metal", 0, 2));
+        d.deploy(god_of("秦明", "Metal", 0, 3));
+        d.deploy(god_of("宋江", "Water", 0, 4));
+        d.deploy(guest_of("晁盖", 0, 5));
+        let pv_d = god_pv(&d, &rules, &c);
+        assert!(
+            (pv_d[2] - pv_d[3]).abs() < 1e-3,
+            "场上无羁绊时客应为白板：{:.2} vs 水行 {:.2}",
+            pv_d[3],
+            pv_d[2]
+        );
+
+        // ④ 5 金（第二档 +12%）→ 客也跟到 12%。
+        // 只测第一档的话，"取 max"写成"恒定 3 档"或"恒定 0 档"都能过。
+        let mut e = Roster::empty(6);
+        e.deploy(god_of("关胜", "Metal", 0, 2));
+        e.deploy(god_of("秦明", "Metal", 0, 3));
+        e.deploy(god_of("张清", "Metal", 1, 3));
+        e.deploy(god_of("徐宁", "Metal", 1, 4));
+        e.deploy(god_of("董平", "Metal", 2, 4));
+        e.deploy(guest_of("晁盖", 0, 5));
+        let pv_e = god_pv(&e, &rules, &c);
+        assert!(
+            (pv_e[5] - pv_e[0]).abs() < 1e-3,
+            "客没跟到第二档：{:.2} vs 金行的 {:.2}",
+            pv_e[5],
+            pv_e[0]
+        );
+    }
+
+    /// 中立「不吃相克」：`element_of` 必须返回 `None`。
+    ///
+    /// 只测 `element_of` 还不够——它返回 `None` 之后，消费端有没有正确跳过
+    /// 是另一件事。所以这里同时走一遍 `counter_label`：
+    /// 一个全中立的阵容，面对任何敌人都不该出现相克提示。
+    #[test]
+    fn 中立不参与相克() {
+        let c = config();
+        let rules = c.rules().expect("grades.ron 应能折成规则包");
+        assert_eq!(
+            c.factions.element_of("Neutral"),
+            None,
+            "中立行不该有五行——有了就会同时吃 +15% 和 -10%"
+        );
+
+        let mut only_guest = Roster::empty(6);
+        only_guest.deploy(guest_of("晁盖", 0, 2));
+        only_guest.deploy(guest_of("史文恭", 0, 3));
+        // 火克金：若中立被当成金（它的 `element` 占位就是 Metal），
+        // 这里会写出「相克 金-10%」——于是玩家看到一条他无法归因的减益。
+        assert_eq!(
+            counter_label(
+                &only_guest,
+                Some(tog_core::Element::Fire),
+                &c,
+                &rules
+            ),
+            "",
+            "中立出现在了相克提示里"
+        );
     }
 
     /// 上阵等级必须等于香火折算的全队等级——否则"看到的"和"打出去的"不是同一个数。

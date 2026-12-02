@@ -68,7 +68,27 @@ impl FactionsFile {
         self.pantheons
             .iter()
             .find(|p| p.id == pantheon)
+            // 中立行没有五行。返回 `None` 不是"查不到"，是"这一行本来就不在五行里"——
+            // 上游 `counter_label` 见到 `None` 就跳过，相克栏少写一行，
+            // 这正是"江湖客不吃相克"想要的效果，不需要另加分支。
+            .filter(|p| !p.is_neutral)
             .map(|p| p.element.to_element())
+    }
+
+    /// 中立行（「江湖客」）。没有配置时为 `None`。
+    ///
+    /// 单数访问器：中立行**至多一个**，由 `check_factions` 断言。
+    /// 允许多个会让 `resonance_counts` 的过滤条件变成"哪些 id 是中立"的集合查询，
+    /// 而那个集合一旦与配置漂移，症状同样是"某张卡忽然开始凑羁绊"。
+    #[must_use = "中立行存在与否是一个必须被处理的分支（未配置时不应静默当空）"]
+    pub fn neutral(&self) -> Option<&PantheonCfg> {
+        self.pantheons.iter().find(|p| p.is_neutral)
+    }
+
+    /// 五行行（不含中立），按配置顺序。
+    #[must_use = "遍历五行行的结果必须被消费；丢掉它等于什么都没过滤"]
+    pub fn elemental(&self) -> impl Iterator<Item = &PantheonCfg> {
+        self.pantheons.iter().filter(|p| !p.is_neutral)
     }
 
     /// 某阵营的**本命词条**：`native` 指向本阵营，且乘法维度与阵营一致的那一条。
@@ -103,7 +123,24 @@ pub struct PantheonCfg {
     /// 文化来源。
     pub culture: String,
     /// 五行归属。**进战斗结算**（相克），不是显示字段。
+    ///
+    /// 中立行（`is_neutral: true`）的这个值是**占位**，不进任何结算：
+    /// [`FactionsFile::element_of`] 对中立行直接返回 `None`。
+    /// 之所以仍然必填，是因为 `ElementCfg` 只有五个变体，
+    /// 为它加一个 `None` 会让 `to_element()` 的签名从 `Element` 变成 `Option<Element>`，
+    /// 波及所有直接读 `p.element` 的地方——而真正需要区分的只有"是不是中立"这一个布尔。
     pub element: ElementCfg,
+    /// 是否中立：不属五行，不入羁绊、不吃相克（S2「江湖客」）。
+    ///
+    /// 用**显式字段**而不是 `id == "Neutral"` 判断题：id 是字符串，
+    /// 改名册时手滑改掉 id 而没改判断，症状是"中立卡忽然开始吃相克"，
+    /// 而这种错不会报任何东西。布尔字段则改一处即可见。
+    ///
+    /// `#[serde(default)]` 让已有的 5 个五行行不必逐行补写 `is_neutral: false`，
+    /// 缺省即"属五行"——这是安全方向：漏写只会让中立卡退化成五行卡，
+    /// 而不会让五行行悄悄变成中立。
+    #[serde(default)]
+    pub is_neutral: bool,
     /// 核心机制名（械/荣/谲/燎/壁）。卡面显示用，不进战斗。
     pub core_mechanic: String,
     /// 专属资源名。

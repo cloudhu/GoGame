@@ -2315,7 +2315,10 @@ impl MeasureSource {
     fn from_config(c: &Config) -> Self {
         let mut by_rank: [Vec<usize>; 6] = Default::default();
         let mut idx = 0usize;
-        for p in &c.factions.pantheons {
+        // 只取五行：中立「江湖客」的战斗规则与五行卡不同（不吃相克、借势），
+        // 把它塞进"每阶取一尊做代表"的样本池，量出来的数就不再是五行的数，
+        // 而这种漂移只会在报告里表现为"某个阶位的基线变了"，看不出原因。
+        for p in c.factions.elemental() {
             for g in &p.gods {
                 let r = usize::from(g.rank).saturating_sub(1);
                 if let Some(slot) = by_rank.get_mut(r) {
