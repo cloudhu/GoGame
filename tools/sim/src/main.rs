@@ -4124,15 +4124,22 @@ fn run_run() {
     //
     // # S1（水浒108 骨架）之后这里换过口径
     //
-    // 旧起手是"三系 Core 各一尊"（儒/释/道），新起手是**同一行三张**
-    // （金 Core ×2 + 金 Support ×1）。同名的两张在游戏里会合成一尊，
-    // 所以真正站在场上的只有 **2 尊**：`关胜`（合成后等级 +1）与 `朱仝`。
+    // 旧起手是"三系 Core 各一尊"（儒/释/道），S1 之后是**同一行三张**
+    // （金 Core ×2 + 金 Support ×1），同名的两张合成一尊，场上只剩 2 尊。
+    //
+    // # U9 之后又换了一次：三张 → 四张
+    //
+    // 四张是：金 Core ×2 + 金 Support（2 阶，朱仝）+ 金 Tactic（1 阶战士，石秀）。
+    // 合成折掉一张，**场上 3 尊不同名**——羁绊一档（3 尊）在开局那一回合就成立。
+    // 这不是量具自己放的福利，是 `shop.ron` 的真实起手：
+    // 量具若不跟着改，它量的就是一个玩家不存在的开局（少一尊、少 6%）。
+    //
+    // 所以本文件的历史基线（2 尊）与新基线（3 尊）**不能直接比血线**：
+    // 少一个人不是"少一份战力"，是"同样的战力摊得更薄"。
+    // 想和旧数对照，用 `SIM_SHAPE=Metal:Core,Metal:Support` 凑回 2 尊。
     //
     // 量具**不模拟合成**（合成是玩家在手里的操作，属于界面行为），
-    // 于是这里按"同名只取一次"折叠，得到的就是玩家第一场真实会看到的 2 尊。
-    // 因此下面的 2 尊基线**不能和 S1 之前的 3 尊基线直接比血线**：
-    // 人数从 3 掉到 2，同样的战力摊得更薄，血线会自己动一截。
-    // 想和旧数对照，用 `SIM_SHAPE=Metal:Core,Metal:Tactic,Metal:Support` 凑回 3 尊。
+    // 于是这里按"同名只取一次"折叠——这正是玩家第一场真实会看到的阵容。
     let mut starters: Vec<Starter> = {
         let mut out: Vec<Starter> = Vec::new();
         for item in &cfg.shop.start_deck {
@@ -4142,9 +4149,17 @@ fn run_run() {
                 .iter()
                 .find(|p| p.id == item.pantheon)
                 .unwrap_or_else(|| panic!("start_deck 指向了不存在的行 {}", item.pantheon));
-            let g = p
-                .god_by_role(&item.role)
-                .unwrap_or_else(|| panic!("{} 行没有 {} 位", item.pantheon, item.role));
+            // 与 `check_shop` / `fill_start_deck` 共用同一个定位函数。
+            // 各写一遍 filter 的后果是"量具量的那一尊"与"玩家拿到的那一尊"不同，
+            // 而两边的数字都自洽——查起来要翻三个文件。
+            let hits = item.candidates(p);
+            let [g] = hits.as_slice() else {
+                panic!(
+                    "start_deck 定位不是恰好一尊：{} 匹配到 {} 尊",
+                    item.locator(),
+                    hits.len()
+                );
+            };
             // 同名折叠：同一个神上两次阵就是同一尊（游戏里走合成）。
             if out.iter().any(|s| s.name == g.name) {
                 continue;
@@ -4158,7 +4173,7 @@ fn run_run() {
         }
         out
     };
-    assert_eq!(starters.len(), 2, "起手三张应折成两尊（同名合成）");
+    assert_eq!(starters.len(), 3, "起手四张应折成三尊（同名合成）");
     // `SIM_UNITS=n`：量「只带 n 尊上场」的后果。
     // 起手空盘时玩家可能只布了 2 尊就开战，而团队 PV 是固定的——
     // 少一个人不是"少一份战力"，是"同样的战力摊得更薄"，必须量出来。

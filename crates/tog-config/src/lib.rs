@@ -1210,7 +1210,8 @@ impl Config {
                 .count();
             if cores != 1 {
                 return Err(ConfigError::Validation(format!(
-                    "行 {} 有 {cores} 个 Core，应恰好 1 个——`start_deck` 按角色位查人，\
+                    "行 {} 有 {cores} 个 Core，应恰好 1 个——一行只有一个招牌位；\
+                     而且 `demo_picks`（`board.rs`）按 `god_by_role(\"Core\")` 取人，\
                      两个 Core 就成了抽签（查到哪个由配置顺序决定）",
                     pantheon.id
                 )));
@@ -1725,11 +1726,32 @@ impl Config {
                 .ok_or_else(|| {
                     ConfigError::Validation(format!("起手卡组引用了不存在的阵营 {}", item.pantheon))
                 })?;
-            if pantheon.god_by_role(&item.role).is_none() {
-                return Err(ConfigError::Validation(format!(
-                    "起手卡组引用了 {} 里没有的角色位 {}",
-                    item.pantheon, item.role
-                )));
+            let hits = item.candidates(pantheon);
+            // 【U9】定位必须**恰好**落在一尊神上。
+            //
+            // 原来的写法是 `god_by_role(...).is_none()` —— 它只拦"一个人都没有"，
+            // 对"有好几个"完全沉默，行为是取配置顺序里的第一个。而立绘按阶位降序排，
+            // 于是 `role: "Tactic"` 悄悄变成了 5 阶的卢俊义：策划写的是"一阶前排"，
+            // 玩家拿到的是 5 阶，两边都没报错。
+            //
+            // 拆成两种错而不是一句"匹配失败"：0 与 >1 的修法完全不同
+            // （前者是角色位写错，后者是条件不够窄），报同一句话策划得自己猜。
+            match hits.len() {
+                1 => {}
+                0 => {
+                    return Err(ConfigError::Validation(format!(
+                        "起手卡组定位不到人：{}（该行没有同时满足角色位/阶位/原型的神）",
+                        item.locator()
+                    )));
+                }
+                n => {
+                    let names: Vec<&str> = hits.iter().map(|g| g.name.as_str()).collect();
+                    return Err(ConfigError::Validation(format!(
+                        "起手卡组定位不唯一：{} 匹配到 {n} 尊（{}）——加阶位或原型收窄",
+                        item.locator(),
+                        names.join(" / ")
+                    )));
+                }
             }
             deck_total += u32::from(item.count);
         }

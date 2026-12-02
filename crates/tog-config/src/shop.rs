@@ -15,6 +15,9 @@
 
 use serde::Deserialize;
 
+use crate::combat::ProtoKeyCfg;
+use crate::factions::{GodCfg, PantheonCfg};
+
 /// 文件根。
 #[derive(Debug, Clone, Deserialize)]
 pub struct ShopFile {
@@ -34,7 +37,7 @@ pub struct ShopFile {
     pub effects: Vec<EffectCardCfg>,
 }
 
-/// 起手卡组的一项：某阵营某个角色位的若干张。
+/// 起手卡组的一项：定位一尊神，给若干张。
 ///
 /// # 为什么按「阵营 + 角色位」而不是写神名
 ///
@@ -42,14 +45,73 @@ pub struct ShopFile {
 /// 这里不会报错，只会静默失效（找不到就跳过），而症状是"起手只有两张牌"。
 /// 用角色位表达的是**设计意图**——"三系核心，其中一系给两张"——
 /// 它对配置改名免疫，也让校验能真正检查"这个角色位存在吗"。
+///
+/// # 为什么还要加 `rank` / `proto`（U9）
+///
+/// 二元定位在 30 尊的时代够用：一行 6 尊、每原型各 1 尊，`(行, 角色位)`
+/// 基本能指到唯一一尊。108 尊入池之后不成立了——金行有 **19 尊 `Tactic`**，
+/// 而 `god_by_role` 取的是配置顺序里的第一个，按阶位降序排就是 5 阶的卢俊义。
+/// 于是"起手给一张一阶前排"这种需求根本表达不出来，只能被迫接受 5 阶。
+///
+/// 两个收窄条件都在用，不是为了对称：
+/// - 金行的两个 `Support`（朱仝 2 阶 / 燕青 1 阶）**同原型**，只能靠 `rank` 分开；
+/// - 一阶的三个 `Tactic`（鲁智深坦克 / 武松刺客 / 石秀战士）**同阶位**，只能靠 `proto` 分开。
+///
+/// 少任何一个，要么指不到人，要么又变回"取配置里的第一个"。
+///
+/// # 不唯一的定位是错误，不是"取第一个"
+///
+/// 收窄到只剩一尊由 `check_shop` 在**加载期**保证（见 `candidates`）。
+/// 允许静默取第一个，等于把"策划以为配的是石秀、实际拿到卢俊义"
+/// 变成一条永远不报的错——那正是这次要修的东西。
 #[derive(Debug, Clone, Deserialize)]
 pub struct StartCardCfg {
     /// 阵营 id（`factions.ron` 的 `pantheons[].id`）。
     pub pantheon: String,
     /// 角色位：`Core` / `Support` / `Tactic`。
     pub role: String,
+    /// 阶位收窄（1..=5）。`None` 表示不限。
+    #[serde(default)]
+    pub rank: Option<u8>,
+    /// 原型收窄。`None` 表示不限。
+    #[serde(default)]
+    pub proto: Option<ProtoKeyCfg>,
     /// 张数。≥ 1，合计不超过手牌格数。
     pub count: u8,
+}
+
+impl StartCardCfg {
+    /// 本项在该行里能匹配到的**全部**神祇，按配置顺序。
+    ///
+    /// 这是定位逻辑的**唯一实现**：`check_shop` 用它证明"恰好一尊"，
+    /// `fill_start_deck` 与量具用它取人。三处各写一遍 `filter` 的后果不是报错，
+    /// 是校验说"唯一"而填充取到了另一尊——两个函数都自认正确。
+    #[must_use]
+    pub fn candidates<'a>(&self, pantheon: &'a PantheonCfg) -> Vec<&'a GodCfg> {
+        pantheon
+            .gods
+            .iter()
+            .filter(|g| g.role == self.role)
+            .filter(|g| self.rank.is_none_or(|r| g.rank == r))
+            .filter(|g| self.proto.is_none_or(|p| g.proto == p))
+            .collect()
+    }
+
+    /// 定位条件的人话形式，供报错用。
+    ///
+    /// 报错信息里必须有它：只说"定位不唯一"而不说定位条件，
+    /// 策划得回去翻 `shop.ron` 才知道是哪一项。
+    #[must_use]
+    pub fn locator(&self) -> String {
+        let mut out = format!("{} / {}", self.pantheon, self.role);
+        if let Some(r) = self.rank {
+            out.push_str(&format!(" / {r} 阶"));
+        }
+        if let Some(p) = self.proto {
+            out.push_str(&format!(" / {p:?}"));
+        }
+        out
+    }
 }
 
 /// 阶位概率表的一行。

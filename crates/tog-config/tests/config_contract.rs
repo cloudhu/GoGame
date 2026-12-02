@@ -1399,6 +1399,116 @@ fn 起手卡组放得下且含一对同名() {
     );
 }
 
+/// 起手必须**开局就能看见第一档羁绊**（U9 的验收）。
+///
+/// # 判据全部从配置推导，不写死数字
+///
+/// - 门槛读 `factions.resonance.tiers[0].count`：档位表改了，这条跟着改判定，
+///   而不是退化成一句过期的"起手要有 3 尊"。
+/// - 人口读 `pilot.level(1).deploy_cap`：Lv1 装不下就等于没凑出来。
+///
+/// # 为什么必须折叠同名
+///
+/// 同名的两张在布阵时合成一尊，`resonance_counts` 数的是 `roster.gods` 的条目。
+/// 拿"起手 4 张"去对门槛会得到一个偏乐观的结论——4 张里有一对同名，
+/// 场上只有 3 尊。这条差别正是 U9 一直没被发现的原因。
+///
+/// # 为什么跨行也算失败
+///
+/// 羁绊按行计数。三张牌分属两行时每行都不够门槛，而玩家看到的是"我有三张牌"。
+#[test]
+fn 起手开局就能凑出第一档羁绊() {
+    let c = config();
+    let deck = &c.shop.start_deck;
+
+    // ① 每项恰好定位到一尊，且全部同一行。
+    let mut names: Vec<&str> = Vec::new();
+    let mut row: Option<&str> = None;
+    for item in deck {
+        let pantheon = c
+            .factions
+            .pantheons
+            .iter()
+            .find(|p| p.id == item.pantheon)
+            .unwrap_or_else(|| panic!("起手卡组引用了不存在的行 {}", item.pantheon));
+        let hits = item.candidates(pantheon);
+        assert_eq!(
+            hits.len(),
+            1,
+            "{} 定位到 {} 尊（{}）——`check_shop` 本该先报错，这里独立复核",
+            item.locator(),
+            hits.len(),
+            hits.iter()
+                .map(|g| g.name.as_str())
+                .collect::<Vec<_>>()
+                .join(" / ")
+        );
+        let god = hits[0];
+        match row {
+            None => row = Some(pantheon.id.as_str()),
+            Some(r) => assert_eq!(
+                r, pantheon.id,
+                "起手跨行：{} 与 {r} 不属同一行",
+                pantheon.id
+            ),
+        }
+        if !names.contains(&god.name.as_str()) {
+            names.push(&god.name);
+        }
+    }
+
+    // ② 折叠同名后够得着第一档。
+    let need = usize::from(c.factions.resonance.tiers[0].count);
+    assert!(
+        names.len() >= need,
+        "起手折叠同名后只有 {} 尊不同名（{}），第一档要 {need} 尊——开局见不到羁绊",
+        names.len(),
+        names.join(" / ")
+    );
+
+    // ③ 而且真的上得去：Lv1 人口装得下。
+    let cap = c.pilot.level(1).deploy_cap;
+    assert!(
+        names.len() <= usize::from(cap),
+        "起手 {} 尊但 Lv1 人口只有 {cap}：多出来的只能在手里等升级",
+        names.len()
+    );
+}
+
+/// 定位不唯一必须**在加载期报错**（U9 的另一半）。
+///
+/// 这是"隐式取第一个"的反面。改之前 `role: "Support"` 在金行匹配到朱仝与燕青，
+/// 而校验只问"有没有人"——于是静默拿了配置顺序里的第一个，策划与玩家都不知道。
+///
+/// 断言要点名"定位不唯一"，因为 0 与 >1 的修法完全不同：
+/// 前者是角色位写错，后者是条件不够窄。报同一句话等于让策划自己猜。
+#[test]
+fn 起手定位不唯一会被加载期拒绝() {
+    let mut c = config();
+    c.validate().expect("基线配置应当通过");
+
+    let role = {
+        // 找一项带收窄条件的，把它放宽到只剩角色位。
+        let item = c
+            .shop
+            .start_deck
+            .iter_mut()
+            .find(|d| d.rank.is_some() || d.proto.is_some())
+            .expect("起手卡组应有至少一项带收窄条件（否则 U9 没修）");
+        item.rank = None;
+        item.proto = None;
+        item.role.clone()
+    };
+
+    let err = c.validate().expect_err("放宽到只剩角色位后必须报错");
+    let msg = err.to_string();
+    assert!(msg.contains("定位不唯一"), "报错没说清是定位不唯一：{msg}");
+    assert!(
+        msg.contains(&role),
+        "报错没带上是哪个角色位（{role}）：{msg}"
+    );
+}
+
 /// 同名卡的额外等级不能盖过香火主轴。
 ///
 /// 同名卡是"把一尊神往上抬一点"的补充手段，香火买全队等级才是主轴。
@@ -1995,7 +2105,7 @@ fn 人口是表达式且两端被夹住() {
 ///    只有战报里的血量曲线看得出来。
 #[test]
 fn 天赋聚合账只认已实装效果且分前后排() {
-    use tog_config::pilot::{StatKind, TalentTier};
+    use tog_config::pilot::StatKind;
 
     let c = config();
     let pf = &c.pilot;

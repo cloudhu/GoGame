@@ -520,9 +520,15 @@ impl Plugin for CardPlugin {
 
 /// 把 `shop.ron` 的起手卡组填进手牌槽（从 0 号槽开始，顺序即配置顺序）。
 ///
-/// # 为什么反查用 `(阵营, 角色位)` 而不是神名
+/// # 为什么反查用「行 + 角色位 + 阶位 + 原型」而不是神名
 /// 写死"关胜"的话，改名/换阵容时这里不会报错，只会**静默少一张牌**——
 /// 而"起手只有两张"看起来像设计，不像 bug。
+///
+/// # 为什么这里的定位逻辑不自己写一遍 filter
+///
+/// 定位的唯一实现在 `StartCardCfg::candidates`，`check_shop` 用同一个函数
+/// 证明"恰好一尊"。两边各写一遍的后果不是报错，是**校验说唯一、填充取了另一尊**：
+/// 两个函数都自认正确，玩家看到的是"起手给的神和策划写的不一样"。
 ///
 /// # 为什么抽成函数
 /// 开局与"重开一局"必须填出**一模一样**的手牌。两份实现迟早分叉，
@@ -531,19 +537,28 @@ fn fill_start_deck(config: &Config, pool: &[Card], slots: &mut [Option<Card>]) {
     slots.fill(None);
     let mut written = 0usize;
     for item in &config.shop.start_deck {
-        let name = config
+        let pantheon = config
             .factions
             .pantheons
             .iter()
             .find(|p| p.id == item.pantheon)
-            .and_then(|p| p.god_by_role(&item.role))
-            .map(|g| g.name.clone())
             .unwrap_or_else(|| {
                 panic!(
-                    "起手卡组引用了 {} / {}，配置里找不到（Config::validate 本应拦住）",
-                    item.pantheon, item.role
+                    "起手卡组引用了不存在的行 {}（Config::validate 本应拦住）",
+                    item.pantheon
                 )
             });
+        // 切片模式把"恰好一尊"写成代码而不是注释：多一尊、少一尊都走同一条 panic，
+        // 不再有"取第一个"这条路可走。
+        let hits = item.candidates(pantheon);
+        let [god] = hits.as_slice() else {
+            panic!(
+                "起手卡组定位不是恰好一尊：{} 匹配到 {} 尊（check_shop 本应拦住）",
+                item.locator(),
+                hits.len()
+            );
+        };
+        let name = god.name.clone();
         let card = pool
             .iter()
             .find(|c| c.name == name)
