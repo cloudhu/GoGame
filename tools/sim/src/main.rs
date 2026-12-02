@@ -1310,6 +1310,11 @@ fn simulate(p: &Params, lo: &Loadout, rng: &mut Rng) -> RunResult {
     )
 }
 
+/// 把这一局的结果攒成一条记录。
+///
+/// 参数多是**因为这里就是那个记录本身**：每个入参对应 `RunResult` 的一个字段，
+/// 收成结构体只是把字段名抄两遍（三个调用点各抄一遍）。这是量具里的收尾函数，
+/// 没有第二个用途——`crates/` 里的系统则一律走 `SystemParam`（见 `tog-game/ctx.rs`）。
 #[allow(clippy::too_many_arguments)]
 fn finish(
     room: &RoomDef,

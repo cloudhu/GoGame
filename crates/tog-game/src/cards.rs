@@ -29,9 +29,11 @@
 //! 四个入口都收敛到 [`reroll`] 与 [`buy`] 两个函数，输入层只负责转发——
 //! 这样"点击"和"按键"不可能出现两套规则（比如一边检查空位、一边忘了）。
 
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 
 use crate::board::BoardShape;
+use crate::board::Roster;
 use crate::board::pantheon_color;
 use crate::data::GameData;
 use crate::deploy::{DRAG_SLOP, Deploy, DropAt, PlayRequest, cell_at_screen, trace};
@@ -403,6 +405,85 @@ struct ShopButton;
 struct UiSig {
     hand: Option<String>,
     shop: Option<String>,
+}
+
+// ── 系统参数 ──────────────────────────────────────────────────────────
+//
+// 卡牌侧有这么两包东西：**看清一屏要读的** 与 **按键能改的**。
+// 它们的字段几乎一样，差别就在可写性上——而这个差别不能抹掉：
+// 把两者合成一个带 `ResMut` 的结构体，`refresh_card_ui` 就会被迫声明
+// 写权限，于是它和任何读商店/手牌的系统都不能并行，
+// 而"重画一屏"本来只需要读。
+//
+// 同名的字段放在两个包里是刻意的：一侧读、一侧写，读者一眼看得出
+// "这个系统能改什么"。
+
+/// 卡牌 UI 的只读来源。
+#[derive(SystemParam)]
+struct CardWorld<'w> {
+    /// 商店候选与开关。
+    shop: Res<'w, Shop>,
+    /// 手牌栏。
+    hand: Res<'w, Hand>,
+    /// 待放置的槽位（手牌上的选中态）。
+    deploy: Res<'w, Deploy>,
+    /// 体力。
+    stamina: Res<'w, Stamina>,
+    /// 棋手（阶位上限与人口）。
+    pilot: Res<'w, Pilot>,
+    /// 配置与规则。
+    data: Res<'w, GameData>,
+    /// 提示行。
+    toast: Res<'w, Toast>,
+}
+
+/// 卡牌 UI 的节点查询。
+///
+/// 六个 `Entity` 查询带标记、三个带 `&mut`。分开写本来是九个参数，
+/// 而这九个只在一个系统里用——收成一份之后，`refresh_card_ui` 的签名
+/// 只剩"读什么、改什么、发什么命令"，与业务顺序无关的东西不再占位置。
+#[derive(SystemParam)]
+struct CardNodes<'w, 's> {
+    /// 手牌行根节点。
+    hand_root: Query<'w, 's, Entity, With<HandRoot>>,
+    /// 商店候选行的根节点。
+    shop_row: Query<'w, 's, Entity, With<ShopRow>>,
+    /// 已生成的手牌实体（重建时要删）。
+    hand_cards: Query<'w, 's, Entity, With<HandCard>>,
+    /// 已生成的候选实体（重建时要删）。
+    offer_cards: Query<'w, 's, Entity, With<OfferBg>>,
+    /// 商店面板根节点（显隐）。
+    root: Query<'w, 's, &'static mut Node, With<ShopRoot>>,
+    /// 卡面上的文字。
+    texts: Query<'w, 's, (&'static CardUi, &'static mut Text, &'static mut TextColor)>,
+    /// 候选卡的底色（买得起 / 买不起）。
+    ///
+    /// `Without<CardUi>` 是必需的：这两个查询都碰 `&mut Text`/背景色一类的东西，
+    /// 只有互相声明"不含对方的标记"才能让 Bevy 静态证明不冲突。
+    offer_bgs: Query<'w, 's, (&'static OfferBg, &'static mut BackgroundColor), Without<CardUi>>,
+}
+
+/// 按键能改的卡牌状态。
+///
+/// 与 [`CardWorld`] 的区别只有一处：这里的商店、手牌、体力、提示是 `ResMut`。
+#[derive(SystemParam)]
+struct CardWallet<'w> {
+    /// 商店候选与开关。
+    shop: ResMut<'w, Shop>,
+    /// 手牌栏。
+    hand: ResMut<'w, Hand>,
+    /// 体力。
+    stamina: ResMut<'w, Stamina>,
+    /// 提示行。
+    toast: ResMut<'w, Toast>,
+    /// 牌池（买卡时按它取配置）。
+    pool: Res<'w, CardPool>,
+    /// 配置与规则。
+    data: Res<'w, GameData>,
+    /// 棋手：买经验时改它，买卡时读阶位上限。
+    pilot: Res<'w, Pilot>,
+    /// 阵容：买卡前要确认还有空位。
+    roster: Res<'w, Roster>,
 }
 
 /// 卡牌插件。
@@ -1501,58 +1582,62 @@ fn setup_card_ui(mut commands: Commands) {
 
 /// 快捷键：B 开关 / F 刷新 / A 买。只在 `Ready` 生效。
 ///
-/// 参数多是 Bevy 系统的常态：每个 `Res` 都是一份独立资源，打包成
-/// `SystemParam` 只是把十个字段换个地方写，并不会让依赖变少。
-/// 仓库里其余六处同样处理（`deploy.rs`、`hud.rs`）。
-#[allow(clippy::too_many_arguments)]
+/// `wallet` 是 [`CardWallet`]：这里要改的四样（商店、手牌、体力、提示）
+/// 加上要读的四样（牌池、配置、棋手、阵容）。收成一份不是"把字段换个地方写"——
+/// 它让"一次按键能改什么"变成签名上的一句话，而不再靠数参数。
 fn card_hotkeys(
     keys: Res<ButtonInput<KeyCode>>,
     state: Res<State<AppState>>,
-    pool: Res<CardPool>,
-    mut shop: ResMut<Shop>,
-    mut hand: ResMut<Hand>,
-    mut stamina: ResMut<Stamina>,
-    pilot: Res<Pilot>,
-    roster: Res<crate::board::Roster>,
-    data: Res<GameData>,
-    mut toast: ResMut<Toast>,
+    mut wallet: CardWallet,
 ) {
     if *state.get() != AppState::Ready {
         return;
     }
     // 三选一优先：面板挂着时，B/F/A 都先不响应。
-    if crate::pilot::talent_locked(&pilot) {
+    if crate::pilot::talent_locked(&wallet.pilot) {
         return;
     }
     if keys.just_pressed(KeyCode::KeyB) {
-        shop.open = !shop.open;
-        toast.show(if shop.open {
+        wallet.shop.open = !wallet.shop.open;
+        wallet.toast.show(if wallet.shop.open {
             "商店已打开"
         } else {
             "商店已关闭"
         });
         return;
     }
-    if *state.get() != AppState::Ready || !shop.open {
+    if !wallet.shop.open {
         return;
     }
     if keys.just_pressed(KeyCode::KeyF) {
-        let cfg = &data.config;
+        let cfg = &wallet.data.config;
         let ctx = RerollCtx {
-            level: pilot.level(),
-            top_rank: pilot.rank_cap(cfg),
+            level: wallet.pilot.level(),
+            top_rank: wallet.pilot.rank_cap(cfg),
             pity: PityCfg {
                 pantheon_misses: cfg.shop.pity.pantheon_misses,
                 rank_drought_waves: cfg.shop.pity.rank_drought_waves,
             },
-            native: native_pantheon(&roster),
+            native: native_pantheon(&wallet.roster),
         };
-        reroll(&mut shop, &pool.0, &mut stamina, &mut toast, &ctx);
+        reroll(
+            &mut wallet.shop,
+            &wallet.pool.0,
+            &mut wallet.stamina,
+            &mut wallet.toast,
+            &ctx,
+        );
     }
     if keys.just_pressed(KeyCode::KeyA)
-        && let Some(i) = shop.affordable(stamina.current)
+        && let Some(i) = wallet.shop.affordable(wallet.stamina.current)
     {
-        buy(&mut shop, &mut hand, &mut stamina, &mut toast, i);
+        buy(
+            &mut wallet.shop,
+            &mut wallet.hand,
+            &mut wallet.stamina,
+            &mut wallet.toast,
+            i,
+        );
     }
 }
 
@@ -1688,23 +1773,35 @@ fn update_drag(
 ///
 /// 落点用 `event.pointer.position` 而不是当前鼠标位置：两者在松手这一帧通常相同，
 /// 但事件里带的是**这次拖拽结束时的**位置，语义更准，也不受帧序影响。
-#[allow(clippy::too_many_arguments)]
+/// 拖拽收尾要动的东西：拖拽状态、提示、牌的位置、以及这一下要发出去的出牌请求。
+///
+/// 这四样只有拖拽这条路径会用，且必须**一起**用：拿了状态就得给结果
+/// （发请求或给出拒绝理由），四样里单拿一样都会漏掉一条反馈路径。
+#[derive(SystemParam)]
+struct DragEnd<'w, 's> {
+    /// 拖拽状态（取出起点槽位）。
+    deploy: ResMut<'w, Deploy>,
+    /// 拒绝时的提示。
+    toast: ResMut<'w, Toast>,
+    /// 松手后把牌弹回原位。
+    transforms: Query<'w, 's, &'static mut UiTransform>,
+    /// 落点合法时发给出牌系统。
+    play: MessageWriter<'w, PlayRequest>,
+}
+
 fn end_drag(
     event: On<PointerDragEnd>,
     state: Res<State<AppState>>,
     shape: Res<BoardShape>,
     cameras: Query<(&Camera, &GlobalTransform)>,
-    mut deploy: ResMut<Deploy>,
-    mut toast: ResMut<Toast>,
-    mut transforms: Query<&mut UiTransform>,
-    mut play: MessageWriter<PlayRequest>,
+    mut end: DragEnd,
 ) {
     // 松手就把牌放回原位——不论这一下算拖拽还是算点击。
-    if let Ok(mut transform) = transforms.get_mut(event.entity) {
+    if let Ok(mut transform) = end.transforms.get_mut(event.entity) {
         transform.translation = Val2::ZERO;
     }
     // 先取"是否真的拖了"，再清状态：`end_drag` 一旦拿走状态，就无从判断了。
-    let Some(slot) = deploy.end_drag() else {
+    let Some(slot) = end.deploy.end_drag() else {
         trace("drag end：没超过阈值，按点击处理");
         return;
     };
@@ -1724,11 +1821,11 @@ fn end_drag(
             "drag end：{:?} 不在己方格上",
             event.pointer.position
         ));
-        toast.warn("没落在己方格子上，牌还在手里");
+        end.toast.warn("没落在己方格子上，牌还在手里");
         return;
     };
     trace(format!("drag end：槽 {slot} → 格 ({row},{col})"));
-    play.write(PlayRequest {
+    end.play.write(PlayRequest {
         slot,
         at: DropAt::Cell(row, col),
     });
@@ -1765,25 +1862,33 @@ fn click_offer(
 /// 为什么重建而不是原地改文本：卡面的信息量来自结构（角标、色带、四段版式），
 /// "改一张卡"实际要改六七个节点。买卖是低频事件（一次点击一次重建），
 /// 重建的成本远低于维护一套增量更新卡面的逻辑——后者每加一个字段就要多一处同步。
-#[allow(clippy::too_many_arguments)]
+///
+/// 参数只剩四个：读的一包（[`CardWorld`]）、节点查询一包（[`CardNodes`]）、
+/// 指纹与命令各一个。拆包之后正文一行没改——离场的是签名，不是逻辑。
 fn refresh_card_ui(
-    shop: Res<Shop>,
-    hand: Res<Hand>,
-    deploy: Res<Deploy>,
-    stamina: Res<Stamina>,
-    pilot: Res<Pilot>,
-    data: Res<GameData>,
-    toast: Res<Toast>,
+    world: CardWorld,
+    nodes: CardNodes,
     mut sig: ResMut<UiSig>,
     mut commands: Commands,
-    hand_root: Query<Entity, With<HandRoot>>,
-    shop_row: Query<Entity, With<ShopRow>>,
-    hand_cards: Query<Entity, With<HandCard>>,
-    offer_cards: Query<Entity, With<OfferBg>>,
-    mut root: Query<&mut Node, With<ShopRoot>>,
-    mut texts: Query<(&CardUi, &mut Text, &mut TextColor)>,
-    mut offer_bgs: Query<(&OfferBg, &mut BackgroundColor), Without<CardUi>>,
 ) {
+    let CardWorld {
+        shop,
+        hand,
+        deploy,
+        stamina,
+        pilot,
+        data,
+        toast,
+    } = world;
+    let CardNodes {
+        hand_root,
+        shop_row,
+        hand_cards,
+        offer_cards,
+        mut root,
+        mut texts,
+        mut offer_bgs,
+    } = nodes;
     // ① 商店显隐
     let want = if shop.open {
         Display::Flex
@@ -2123,24 +2228,32 @@ fn sync_talent_effects(
 
     // ① 刷新价：基数来自 `economy.ron`，下限 0（免费刷新是合法状态，
     //    负数会让"刷新还倒赚体力"成为可能）。
-    let base_reroll = i32::try_from(data.config.economy.stamina.reroll_cost).unwrap_or(1);
-    let reroll = (base_reroll + i32::from(bonus.reroll_delta)).max(0);
-    stamina.reroll_cost = u32::try_from(reroll).unwrap_or(0);
+    //
+    // 全程走 i64 再**显式夹回** u32。原写法是 `i32::try_from(u32).unwrap_or(1)`
+    // 配 `u32::try_from(i32).unwrap_or(0)`：两头都在"把越界变成一个看起来合法的值"——
+    // 基数过大时刷新静默变成 1（等于白送），修正为负时静默变成 0。
+    // 夹取之后越界只会落在边界上，不会跳到另一端，而且没有失败分支要猜。
+    let base_reroll = i64::from(data.config.economy.stamina.reroll_cost);
+    let reroll = (base_reroll + i64::from(bonus.reroll_delta)).clamp(0, i64::from(u32::MAX));
+    // 已经夹在 `0..=u32::MAX` 内，这个 `as` 是精确的。
+    stamina.reroll_cost = reroll as u32;
 
     // ② 手牌格：只扩不缩。空槽是 `None`，扩格不产生任何实体，
     //    卡面的重建由 `refresh_card_ui` 的签名变化驱动。
     let base_slots = i32::from(data.config.economy.stamina.hand_slots);
     let want = (base_slots + i32::from(bonus.hand_delta)).max(1);
-    let want = usize::try_from(want).unwrap_or(usize::from(data.config.economy.stamina.hand_slots));
+    // `want >= 1` 且来自 i32（上界远小于 usize），转换精确。
+    let want = want as usize;
     while hand.slots.len() < want {
         hand.slots.push(None);
     }
 
     // ③ 每波香火：写进 `Run` 而不是在结算后补一笔（见该字段的注释）。
     //    负数修正夹到 0：香火是累加量，"每波 −300" 没有意义。
+    //    夹过之后非负，`as u32` 精确。
     session
         .run
-        .set_faith_bonus_per_wave(u32::try_from(bonus.faith_per_wave.max(0)).unwrap_or(0));
+        .set_faith_bonus_per_wave(bonus.faith_per_wave.max(0) as u32);
 }
 
 /// 花体力买棋手经验（`E` 键）。

@@ -398,22 +398,46 @@ struct SimRules<'w> {
     state: Res<'w, State<crate::state::AppState>>,
 }
 
+/// 合成鼠标事件要"看见"的东西：窗口、相机、手牌节点、格子、开战按钮、悬停状态。
+///
+/// 这七个查询只在"把屏幕坐标换算成一个可点的实体"时用，且必须一起用——
+/// 少任何一个，脚本就只能靠写死坐标，而写死的坐标一改布局就失效。
+#[derive(SystemParam)]
+struct SimScreen<'w, 's> {
+    /// 主窗口（取尺寸与实体）。
+    windows: Query<'w, 's, (Entity, &'static Window), With<PrimaryWindow>>,
+    /// 主相机（屏幕 → 世界）。
+    cameras: Query<'w, 's, (&'static Camera, &'static GlobalTransform)>,
+    /// 渲染目标（判断 UI 摊在哪个窗口上）。
+    targets: Query<'w, 's, &'static RenderTarget>,
+    /// 手牌节点（点哪一张）。
+    cards: Query<'w, 's, (&'static ComputedNode, &'static UiGlobalTransform), With<HandCard>>,
+    /// 己方格（点哪一格）。
+    tiles: Query<'w, 's, Entity, With<crate::board::CellTile>>,
+    /// 开战按钮。
+    battle_button: Query<'w, 's, &'static UiGlobalTransform, With<crate::hud::BattleButton>>,
+    /// 当前悬停命中（判断"上一次点击是否已经生效"）。
+    hover: Query<'w, 's, &'static PointerInteraction>,
+}
+
 /// 一帧走一步。
-#[allow(clippy::too_many_arguments)]
 fn drive(
     mut sim: ResMut<Sim>,
     mut input: MessageWriter<PointerInput>,
-    windows: Query<(Entity, &Window), With<PrimaryWindow>>,
-    cameras: Query<(&Camera, &GlobalTransform)>,
-    targets: Query<&RenderTarget>,
+    screen: SimScreen,
     rules: SimRules,
-    cards: Query<(&ComputedNode, &UiGlobalTransform), With<HandCard>>,
-    tiles: Query<Entity, With<crate::board::CellTile>>,
-    battle_button: Query<&UiGlobalTransform, With<crate::hud::BattleButton>>,
-    hover: Query<&PointerInteraction>,
     time: Res<Time>,
     mut exit: MessageWriter<AppExit>,
 ) {
+    let SimScreen {
+        windows,
+        cameras,
+        targets,
+        cards,
+        tiles,
+        battle_button,
+        hover,
+    } = screen;
     if sim.done {
         // 结论打完就退：脚本跑完还挂在窗口上，外部只能靠 `timeout` 判断
         // "它到底跑完了没有"——而"卡住"和"跑完"在日志里长得一样。

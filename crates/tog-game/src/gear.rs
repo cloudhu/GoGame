@@ -397,7 +397,6 @@ fn auto_equip(
 ///
 /// 所以这一步只做**链路**：`G` 证明"穿得上、战斗里生效"，顺序无所谓——
 /// 顺序甚至故意是配置顺序，让玩家知道这不是推荐顺序。
-#[allow(clippy::too_many_arguments)]
 fn gear_hotkeys(
     keys: Res<ButtonInput<KeyCode>>,
     state: Res<State<crate::state::AppState>>,

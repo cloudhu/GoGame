@@ -24,6 +24,7 @@ use tog_core::Rules;
 use tog_core::combat::Side;
 
 use crate::board::{GodEntry, Roster};
+use crate::ctx::HudWorld;
 use crate::data::GameData;
 use crate::gear::GearPool;
 use crate::state::{AppState, BattleLog, BattleSession, TurnPhase};
@@ -348,28 +349,29 @@ fn pick_talent_keys(
         None if auto_talent() => 0,
         None => return,
     };
-    let Some(picked) = pilot.pick_talent(idx, &data.config) else {
+    let Some((cfg, tier)) = pilot.pick_talent(idx, &data.config) else {
         return;
     };
-    if picked.live {
+    // 实装与否是卡面上的一个字段，不是两份真值：`live` 只在这里读一次。
+    if cfg.status == tog_config::pilot::TalentStatus::Live {
         toast.show(format!(
             "天赋 · {}（{}档）：{}",
-            picked.name,
-            picked.tier.name(),
-            picked.desc
+            cfg.name,
+            tier.name(),
+            cfg.desc
         ));
     } else {
         toast.warn(format!(
             "{}：{}档天赋还没实装，本局不生效",
-            picked.name,
-            picked.tier.name()
+            cfg.name,
+            tier.name()
         ));
     }
     println!(
         "天赋：拿到「{}」（{}档·{}）· 已拿 {} 张",
-        picked.name,
-        picked.tier.name(),
-        picked.id,
+        cfg.name,
+        tier.name(),
+        cfg.id,
         pilot.taken.len()
     );
 }
@@ -614,19 +616,23 @@ fn hud_dirty(
 /// `ResMut` 被借用时置位，而"选中变化""日志追加""状态切换"的触发源分散在三个模块里，
 /// 与其维护六条脆弱的 run condition，不如比一次字符串——一帧六次比较，
 /// 比一次文本重排便宜得多。
-#[allow(clippy::too_many_arguments)]
 fn refresh_hud(
-    data: Res<GameData>,
-    roster: Res<Roster>,
-    gear: Option<Res<GearPool>>,
-    log: Res<BattleLog>,
-    state: Res<State<AppState>>,
-    phase: Option<Res<State<TurnPhase>>>,
-    session: Option<Res<BattleSession>>,
-    run_session: Option<Res<crate::run::Session>>,
+    world: HudWorld,
     mut cache: ResMut<HudCache>,
     mut texts: Query<(&HudSlot, &mut Text)>,
 ) {
+    // 拆开只读包：字段名与原来的局部名对齐（`battle` / `run` 两个字段
+    // 在这里叫 `session` / `run_session`，因为正文里的 "session" 历来指当前这一场）。
+    let HudWorld {
+        data,
+        roster,
+        gear,
+        log,
+        state,
+        phase,
+        battle: session,
+        run: run_session,
+    } = world;
     let rules = &data.rules;
 
     // ① 顶栏主行：阶段 + 当前战况
@@ -705,7 +711,7 @@ fn refresh_hud(
         |g| {
             (
                 format!("{}（{}系）", g.name, g.pantheon.name),
-                god_card(g, rules, gear.as_deref()),
+                god_card(g, rules, &gear),
             )
         },
     );
@@ -726,11 +732,9 @@ fn refresh_hud(
             rules.level.mult(g.level),
             rules.grades.name(g.level)
         ));
-        if let Some(pool) = gear.as_deref() {
-            let worn = pool.describe(g.id);
-            if worn != "—" {
-                team.push_str(&format!("    └ {worn}\n"));
-            }
+        let worn = gear.describe(g.id);
+        if worn != "—" {
+            team.push_str(&format!("    └ {worn}\n"));
         }
     }
 
@@ -842,7 +846,12 @@ fn pad_display(s: &str, width: usize) -> String {
 }
 
 /// 选中神祇的详情卡。数字与档位名全部来自配置，这里只排版。
-fn god_card(g: &GodEntry, rules: &Rules, gear: Option<&GearPool>) -> String {
+///
+/// `gear` 是 `&GearPool` 而不是 `Option<&GearPool>`：装备池在 `Startup` 里
+/// 无条件插入（`gear.rs::init_pool`），`refresh_hud` 只可能在它之后跑。
+/// 原来写成 `Option` 是为了"没有装备池也能显示"，代价是**装配真的漏了**
+/// 的时候症状变成"面板上少一块"，而不是启动就失败——那不是容错，是把错误藏起来。
+fn god_card(g: &GodEntry, rules: &Rules, gear: &GearPool) -> String {
     let next = rules
         .grades
         .tiers()
@@ -858,17 +867,15 @@ fn god_card(g: &GodEntry, rules: &Rules, gear: Option<&GearPool>) -> String {
     // 最后一项是这一版最要紧的提示。装备穿错原型不会报错——白值里不相关的
     // 那一半只是安静地归零（`gear.rs` 的「物理件给法师不涨法强」）——
     // 而"安静地没用"正是玩家最难自己发现的那类错误。
-    let gear_block = gear.map_or_else(
-        || "装备    —".to_string(),
-        |pool| {
-            let worn = pool.worn_on(g.id);
-            if worn.is_empty() {
-                return "装备    —（G 穿一件）".to_string();
-            }
+    let gear_block = {
+        let worn = gear.worn_on(g.id);
+        if worn.is_empty() {
+            "装备    —（G 穿一件）".to_string()
+        } else {
             let lines: Vec<String> = worn
                 .iter()
                 .map(|&i| {
-                    let e = &pool.entries()[i];
+                    let e = &gear.entries()[i];
                     let fit = if e.cfg.target_proto == g.proto {
                         "适配"
                     } else {
@@ -882,8 +889,8 @@ fn god_card(g: &GodEntry, rules: &Rules, gear: Option<&GearPool>) -> String {
                 })
                 .collect();
             format!("装备    {}{}", worn.len(), lines.concat())
-        },
-    );
+        }
+    };
     format!(
         "等级    {}\n原型    {}\n质变    {}\n倍率    ×{:.2}\n词条槽  {}\n阵位    {} 排 {} 列\n{}\n\n{}",
         g.level,

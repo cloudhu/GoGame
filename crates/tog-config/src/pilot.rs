@@ -874,14 +874,20 @@ impl PilotFile {
     /// 未知 id 会被跳过并 `debug_assert`：它的来源只可能是配置或存档，
     /// 两者都该在加载期对得上。release 下跳过而不是 panic，
     /// 是因为"少一条天赋"比"整局打不开"更能接受。
+    ///
+    /// 入参对 `AsRef<str>` 泛型，而不是写死 `&[&str]`：调用方手里有的是
+    /// `Vec<String>`（`tog-game` 的 `Pilot::taken`），写死 `&[&str]` 会逼它
+    /// 每次先拼一个临时 `Vec<&str>`——一次纯粹为了适配签名的堆分配。
+    /// 测试里那些 `&["silver_forge"]` 字面量同样能进来，两边都不用改。
     #[must_use]
-    pub fn talent_bonus(&self, taken: &[&str]) -> TalentBonus {
+    pub fn talent_bonus<S: AsRef<str>>(&self, taken: &[S]) -> TalentBonus {
         let mut bonus = TalentBonus::default();
         for id in taken {
-            let Some(t) = self.talents.items.iter().find(|t| t.id == *id) else {
+            let Some(t) = self.talents.items.iter().find(|t| t.id == id.as_ref()) else {
                 debug_assert!(
                     false,
-                    "天赋 id「{id}」不在 pilot.ron：它不会生效，也没人会知道"
+                    "天赋 id「{}」不在 pilot.ron：它不会生效，也没人会知道",
+                    id.as_ref()
                 );
                 continue;
             };

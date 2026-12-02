@@ -18,10 +18,10 @@ use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 
 use crate::board::{
-    BoardShape, CELL, CellTile, GodAssets, GodEntry, GodRoot, MergeKey, PantheonView, Roster,
-    spawn_god,
+    BoardShape, CELL, CellTile, GodEntry, MergeKey, PantheonView, Roster, spawn_god,
 };
-use crate::cards::{CardPool, Hand, Toast};
+use crate::cards::{CardPool, Hand};
+use crate::ctx::Deployer;
 use crate::run::Session;
 use crate::state::AppState;
 
@@ -495,20 +495,14 @@ pub(crate) struct PlayRequest {
 /// 四条入口共用：点击格子、`Enter`、自动布阵、双击/拖拽。
 /// 曾经这四处的 `match` 各写一遍，加"同名转化"提示时漏了一处，
 /// 玩家就会遇到"这个入口有反馈、那个入口没有"。
-#[allow(clippy::too_many_arguments)]
-fn apply_outcome(
-    outcome: ClickOutcome,
-    commands: &mut Commands,
-    assets: &GodAssets,
-    materials: &mut Assets<StandardMaterial>,
-    shape: &BoardShape,
-    roots: &Query<(Entity, &GodRoot)>,
-    toast: &mut Toast,
-) {
+///
+/// 参数从七个收成两个（`ex` 是 [`Deployer`]，见 `ctx.rs`）：这七个里有五个
+/// 是"把结果画出来"要用的同一组东西，而它们的来源永远是同一个系统。
+fn apply_outcome(outcome: ClickOutcome, ex: &mut Deployer, shape: &BoardShape) {
     match outcome {
         ClickOutcome::Deployed(god) => {
-            spawn_god(commands, assets, materials, shape, &god);
-            toast.show(format!("{} 上阵", god.name));
+            spawn_god(&mut ex.commands, &ex.assets, &mut ex.materials, shape, &god);
+            ex.toast.show(format!("{} 上阵", god.name));
         }
         ClickOutcome::Merged {
             name,
@@ -516,42 +510,37 @@ fn apply_outcome(
             stacks,
             max,
             ..
-        } => toast.show(format!("{name} 同名转化：Lv{level}（{stacks}/{max}）")),
+        } => ex
+            .toast
+            .show(format!("{name} 同名转化：Lv{level}（{stacks}/{max}）")),
         ClickOutcome::Awakened { god, mult } => {
             // 两种来历都要覆盖：原地叠满（已在场）与"这一张既是上阵又叠满"（不在场）。
             // 按 id 查模型，缺了才建——无条件 `spawn_god` 会让原地觉醒的英雄多出一尊。
-            if !roots.iter().any(|(_, root)| root.id == god.id) {
-                spawn_god(commands, assets, materials, shape, &god);
+            if !ex.roots.iter().any(|(_, root)| root.id == god.id) {
+                spawn_god(&mut ex.commands, &ex.assets, &mut ex.materials, shape, &god);
             }
-            toast.awake(format!("{} 觉醒！面板 ×{mult:.2}，金冠加身", god.name));
+            ex.toast
+                .awake(format!("{} 觉醒！面板 ×{mult:.2}，金冠加身", god.name));
         }
         ClickOutcome::Undeployed(id) => {
-            if let Some((entity, _)) = roots.iter().find(|(_, root)| root.id == id) {
-                commands.entity(entity).despawn();
+            if let Some((entity, _)) = ex.roots.iter().find(|(_, root)| root.id == id) {
+                ex.commands.entity(entity).despawn();
             }
-            toast.show("已撤下，回到手牌");
+            ex.toast.show("已撤下，回到手牌");
         }
-        ClickOutcome::Rejected(reason) => toast.warn(reason),
+        ClickOutcome::Rejected(reason) => ex.toast.warn(reason),
         ClickOutcome::Idle => {}
     }
 }
 
 /// 处理手牌侧发来的出牌请求。
-#[allow(clippy::too_many_arguments)]
 fn handle_play_requests(
     mut requests: MessageReader<PlayRequest>,
     state: Res<State<AppState>>,
     shape: Res<BoardShape>,
-    assets: Res<GodAssets>,
     session: Res<Session>,
-    mut roster: ResMut<Roster>,
-    mut hand: ResMut<Hand>,
-    mut deploy: ResMut<Deploy>,
-    mut toast: ResMut<Toast>,
     pilot: Res<crate::pilot::Pilot>,
-    roots: Query<(Entity, &GodRoot)>,
-    mut commands: Commands,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut ex: Deployer,
 ) {
     // 不在整备阶段就把队列读空：留着的话，下一轮整备会突然补上一张牌，
     // 玩家会看到"我什么都没点，怎么多了一尊"。
@@ -565,28 +554,25 @@ fn handle_play_requests(
             continue;
         }
         let outcome = match req.at {
-            DropAt::Anywhere => {
-                play_card_auto(&mut roster, &mut hand, &mut deploy, &shape, req.slot, ctx)
-            }
+            DropAt::Anywhere => play_card_auto(
+                &mut ex.roster,
+                &mut ex.hand,
+                &mut ex.deploy,
+                &shape,
+                req.slot,
+                ctx,
+            ),
             DropAt::Cell(row, col) => play_card(
-                &mut roster,
-                &mut hand,
-                &mut deploy,
+                &mut ex.roster,
+                &mut ex.hand,
+                &mut ex.deploy,
                 req.slot,
                 (row, col),
                 ctx,
             ),
         };
         trace(format!("请求 {:?} → {:?}", req, outcome));
-        apply_outcome(
-            outcome,
-            &mut commands,
-            &assets,
-            &mut materials,
-            &shape,
-            &roots,
-            &mut toast,
-        );
+        apply_outcome(outcome, &mut ex, &shape);
     }
 }
 
@@ -785,21 +771,13 @@ fn push_card_anywhere(
 /// 这是布阵的**键盘兜底**。鼠标点击依赖 picking 命中 3D 格子，
 /// 而命中链路在无头环境里验证不了；如果它哪天因为相机或层级改动而失效，
 /// 至少还有一条能走通的路径，不至于"游戏打不开"。
-#[allow(clippy::too_many_arguments)]
 fn hotkey_deploy(
     keys: Res<ButtonInput<KeyCode>>,
     state: Res<State<AppState>>,
     shape: Res<BoardShape>,
-    assets: Res<GodAssets>,
     session: Res<Session>,
-    mut roster: ResMut<Roster>,
-    mut hand: ResMut<Hand>,
-    mut deploy: ResMut<Deploy>,
-    mut toast: ResMut<Toast>,
     pilot: Res<crate::pilot::Pilot>,
-    roots: Query<(Entity, &GodRoot)>,
-    mut commands: Commands,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut ex: Deployer,
 ) {
     if *state.get() != AppState::Ready || !keys.just_pressed(KeyCode::Enter) {
         return;
@@ -808,16 +786,8 @@ fn hotkey_deploy(
         return;
     }
     let ctx = session.deploy_ctx();
-    let outcome = push_card_anywhere(&mut roster, &mut hand, &mut deploy, &shape, ctx);
-    apply_outcome(
-        outcome,
-        &mut commands,
-        &assets,
-        &mut materials,
-        &shape,
-        &roots,
-        &mut toast,
-    );
+    let outcome = push_card_anywhere(&mut ex.roster, &mut ex.hand, &mut ex.deploy, &shape, ctx);
+    apply_outcome(outcome, &mut ex, &shape);
 }
 
 /// 开发期自动布阵：`TOG_AUTO_DEPLOY=1` 时每隔 0.6 秒把手牌第一张随机打到某个空格。
@@ -826,21 +796,13 @@ fn hotkey_deploy(
 /// 全队数 +1"这条链路是可以自动验证的。它走的是与真实点击**同一个**
 /// [`click_cell`]，唯一的差别是不经过 picking。所以这条开关能证明链路通，
 /// 证明不了"鼠标能点中"——后者仍然只能人眼确认一次。
-#[allow(clippy::too_many_arguments)]
 fn auto_deploy(
     time: Res<Time>,
-    shape: Res<BoardShape>,
     state: Res<State<AppState>>,
-    assets: Res<GodAssets>,
+    shape: Res<BoardShape>,
     session: Res<Session>,
     mut timer: Local<f32>,
-    mut roster: ResMut<Roster>,
-    mut hand: ResMut<Hand>,
-    mut deploy: ResMut<Deploy>,
-    mut toast: ResMut<Toast>,
-    roots: Query<(Entity, &GodRoot)>,
-    mut commands: Commands,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut ex: Deployer,
 ) {
     if !crate::flags::get().auto_deploy || *state.get() != AppState::Ready {
         return;
@@ -851,7 +813,7 @@ fn auto_deploy(
     // 手段（`TOG_SIM_INPUT` 的脚本布几个是写死的），而神火、背水、
     // 重打这一整条分支在此之前没有任何自动化验证。
     if let Some(n) = crate::flags::get().auto_deploy_max
-        && roster.gods.len() >= n
+        && ex.roster.gods.len() >= n
     {
         return;
     }
@@ -862,16 +824,8 @@ fn auto_deploy(
     *timer = 0.0;
 
     let ctx = session.deploy_ctx();
-    let outcome = push_card_anywhere(&mut roster, &mut hand, &mut deploy, &shape, ctx);
-    apply_outcome(
-        outcome,
-        &mut commands,
-        &assets,
-        &mut materials,
-        &shape,
-        &roots,
-        &mut toast,
-    );
+    let outcome = push_card_anywhere(&mut ex.roster, &mut ex.hand, &mut ex.deploy, &shape, ctx);
+    apply_outcome(outcome, &mut ex, &shape);
 }
 
 /// 给新出现的己方格挂点击观察者。
@@ -886,22 +840,17 @@ fn attach_tile_observers(mut commands: Commands, tiles: Query<Entity, Added<Cell
 }
 
 /// 点击己方格。
-#[allow(clippy::too_many_arguments)]
+///
+/// 比其余三个布阵入口多一个 `pool`：只有"撤回"这条路要按牌池反查卡面。
+/// 它没有进 [`Deployer`]——那会让另外三个入口凭空依赖牌池（见 `ctx.rs` 的说明）。
 fn click_tile(
     event: On<PointerClick>,
     tiles: Query<&CellTile>,
     state: Res<State<AppState>>,
     shape: Res<BoardShape>,
-    assets: Res<GodAssets>,
     session: Res<Session>,
-    mut roster: ResMut<Roster>,
-    mut hand: ResMut<Hand>,
-    mut deploy: ResMut<Deploy>,
     pool: Res<CardPool>,
-    mut toast: ResMut<Toast>,
-    roots: Query<(Entity, &GodRoot)>,
-    mut commands: Commands,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut ex: Deployer,
 ) {
     if *state.get() != AppState::Ready {
         return;
@@ -913,26 +862,26 @@ fn click_tile(
 
     trace(format!(
         "tile ({row},{col}) 被点 · 选中 {:?}",
-        deploy.selected
+        ex.deploy.selected
     ));
     let ctx = session.deploy_ctx();
-    let outcome = click_cell(&mut roster, &mut hand, &pool, &mut deploy, row, col, ctx);
-    trace(format!("tile ({row},{col}) → {outcome:?}"));
-    apply_outcome(
-        outcome,
-        &mut commands,
-        &assets,
-        &mut materials,
-        &shape,
-        &roots,
-        &mut toast,
+    let outcome = click_cell(
+        &mut ex.roster,
+        &mut ex.hand,
+        &pool,
+        &mut ex.deploy,
+        row,
+        col,
+        ctx,
     );
+    trace(format!("tile ({row},{col}) → {outcome:?}"));
+    apply_outcome(outcome, &mut ex, &shape);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cards::Card;
+    use crate::cards::{Card, Toast};
 
     fn card(name: &str) -> Card {
         Card {

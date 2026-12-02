@@ -16,6 +16,7 @@
 //! 满了就出手"的资源。技能系统落地后如果引入真正的法力，改的是
 //! `BattleSession::player_bars` 的数据来源，本模块一行都不用动。
 
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::transform::TransformSystems;
 use bevy::window::PrimaryWindow;
@@ -208,27 +209,82 @@ fn spawn_plate(commands: &mut Commands, layer: Entity, god_id: u32, label: &str)
         });
 }
 
-/// 每帧：增删牌、摆位置、写数值。
-#[allow(clippy::too_many_arguments)]
-// 两个填充查询的类型看着复杂，但那两个 `Without` 是**必需的**：
-// 它们都碰 `&mut Node`，只有互相声明 "不含对方的标记" 才能让 Bevy 静态证明不冲突。
-// 抽成 type alias 会把这个理由藏起来，而它是这段代码唯一容易写错的地方。
+/// 屏幕与图层：把世界坐标换算成屏幕坐标要用的三样。
+#[derive(SystemParam)]
+struct Screen<'w, 's> {
+    /// 主相机。
+    cameras: Query<'w, 's, (&'static Camera, &'static GlobalTransform)>,
+    /// 窗口尺寸（视口大小）。
+    windows: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
+    /// 牌层根节点，不存在时整段跳过。
+    layer: Query<'w, 's, Entity, With<PlateLayer>>,
+}
+
+/// 牌面上的四个查询。
+///
+/// 两个填充查询的类型看着复杂，但那两个 `Without` 是**必需的**：
+/// 它们都碰 `&mut Node`，只有互相声明"不含对方的标记"才能让 Bevy 静态证明不冲突。
+/// 抽成 type alias 会把这个理由藏起来，而它是这段代码唯一容易写错的地方。
 #[allow(clippy::type_complexity)]
+#[derive(SystemParam)]
+struct Plates<'w, 's> {
+    /// 牌本体：实体、归属单位、定位、显隐。
+    plates: Query<
+        'w,
+        's,
+        (
+            Entity,
+            &'static mut UnitPlate,
+            &'static mut Node,
+            &'static mut Visibility,
+        ),
+    >,
+    /// 牌上的文字（名字、等级、血条数字）。
+    labels: Query<
+        'w,
+        's,
+        (
+            &'static PlateLabel,
+            &'static mut Text,
+            &'static mut TextColor,
+        ),
+    >,
+    /// 血条填充。
+    hp_fills: Query<
+        'w,
+        's,
+        (&'static PlateHp, &'static mut Node),
+        (Without<UnitPlate>, Without<PlateAtb>),
+    >,
+    /// 行动条填充。
+    atb_fills: Query<
+        'w,
+        's,
+        (&'static PlateAtb, &'static mut Node),
+        (Without<UnitPlate>, Without<PlateHp>),
+    >,
+}
+
+/// 每帧：增删牌、摆位置、写数值。
 fn sync_plates(
     mut commands: Commands,
     roots: Query<(&GodRoot, &GlobalTransform)>,
     roster: Res<Roster>,
     session: Option<Res<BattleSession>>,
-    cameras: Query<(&Camera, &GlobalTransform)>,
-    windows: Query<&Window, With<PrimaryWindow>>,
-    layer: Query<Entity, With<PlateLayer>>,
-    mut plates: Query<(Entity, &mut UnitPlate, &mut Node, &mut Visibility)>,
-    mut labels: Query<(&PlateLabel, &mut Text, &mut TextColor)>,
-    // 两个填充查询都碰 `&mut Node`：靠 `Without<对方的标记>` 让 Bevy 静态判定互斥，
-    // 否则两个查询各自都能命中同一个实体，运行期直接 panic。
-    mut hp_fills: Query<(&PlateHp, &mut Node), (Without<UnitPlate>, Without<PlateAtb>)>,
-    mut atb_fills: Query<(&PlateAtb, &mut Node), (Without<UnitPlate>, Without<PlateHp>)>,
+    screen: Screen,
+    plated: Plates,
 ) {
+    let Screen {
+        cameras,
+        windows,
+        layer,
+    } = screen;
+    let Plates {
+        mut plates,
+        mut labels,
+        mut hp_fills,
+        mut atb_fills,
+    } = plated;
     let (Ok(layer), Some((camera, cam_transform))) = (layer.single(), cameras.iter().next()) else {
         return;
     };

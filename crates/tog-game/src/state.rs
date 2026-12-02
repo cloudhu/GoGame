@@ -19,9 +19,9 @@ use tog_core::PowerModel;
 use tog_core::combat::{Battle, BattleEvent, BattleResult, BoardPos, Side, Unit};
 use tog_core::run::Outcome;
 
-use crate::board::{BoardShape, GOD_BASE_SCALE, GodRoot, March, Roster};
+use crate::board::{GOD_BASE_SCALE, GodRoot, March, Roster};
+use crate::ctx::{Sources, Table};
 use crate::data::GameData;
-use crate::gear::GearPool;
 
 /// 单局的大阶段。
 #[derive(States, Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -252,23 +252,13 @@ fn flow_hotkeys(
 /// 手里却一张牌都没有。那不是新的一局，是 bug——而玩家会以为是"重开坏了"。
 /// 起手是空棋盘之后这一点尤其要紧：只清手牌不清阵容，
 /// 玩家会带着上一局的成型阵容直接跳过整备。
-#[allow(clippy::too_many_arguments)]
 fn restart_run(
     keys: Res<ButtonInput<KeyCode>>,
     state: Res<State<AppState>>,
     data: Res<GameData>,
     roots: Query<Entity, With<GodRoot>>,
     mut commands: Commands,
-    mut session: ResMut<crate::run::Session>,
-    mut roster: ResMut<Roster>,
-    mut hand: ResMut<crate::cards::Hand>,
-    mut stamina: ResMut<crate::cards::Stamina>,
-    mut shop: ResMut<crate::cards::Shop>,
-    mut deploy: ResMut<crate::deploy::Deploy>,
-    pool: Res<crate::cards::CardPool>,
-    mut gear: ResMut<GearPool>,
-    mut pilot: ResMut<crate::pilot::Pilot>,
-    mut log: ResMut<BattleLog>,
+    mut table: Table,
     mut next: ResMut<NextState<AppState>>,
 ) {
     // 结束态按 `R` 重开。
@@ -280,24 +270,24 @@ fn restart_run(
     if *state.get() != AppState::RunOver || !asked {
         return;
     }
-    session.run = crate::run::build_run(&session.plan, &data.rules);
+    table.session.run = crate::run::build_run(&table.session.plan, &data.rules);
     // 背水每局一次：重置的是"这一局用过没有"，不是"这一局还剩几次"。
     // 漏掉这一行，第二局起就再也拿不到那次补满——而症状只在"第二局打输"时出现。
-    session.rallied = false;
+    table.session.rallied = false;
 
     // 模型要显式清：`Roster` 只是数据，画面上的 `GodRoot` 不会因为
     // "数组被清空"而消失。漏了这一步，新一局开局就是"空阵容 + 六个模型"。
     for entity in &roots {
         commands.entity(entity).despawn();
     }
-    roster.gods.clear();
+    table.roster.gods.clear();
     // 账本是权威：只清镜像会留下"金冠还在、进度已空"的半截状态。
-    roster.book.clear();
-    roster.selected = 0;
+    table.roster.book.clear();
+    table.roster.selected = 0;
     // 手上的"待放置"状态也要清：`selected` 是**槽位号**，而下面会把整批手牌
     // 换成起手那三张——留着旧槽位号，玩家点一下格子就会上阵一个他没选过的人。
-    deploy.cancel_pending();
-    crate::run::apply_levels(&mut roster, &session, &data.rules);
+    table.deploy.cancel_pending();
+    crate::run::apply_levels(&mut table.roster, &table.session, &data.rules);
 
     // 棋手也要退回开局。
     //
@@ -310,22 +300,28 @@ fn restart_run(
     // 而 `sync_talent_effects` 会在棋手变动后按"已拿天赋为空"重算这两样。
     // 反过来的话，这一帧内会先按旧天赋算一次，再被重置覆盖——数值对，
     // 但会多打一行自相矛盾的日志。
-    pilot.reset_for_new_run(&data.config);
+    table.pilot.reset_for_new_run(&data.config);
 
     // 手牌、体力、商店一起回到起手状态。三者是同一次"开局"的三个面，
     // 分开重置会让第二局的第一次商店刷新用上一局的保底计数。
-    crate::cards::reset_run_start(&data.config, &pool, &mut hand, &mut stamina, &mut shop);
-    let off = gear.unequip_all();
-    log.fights = 0;
-    log.wins = 0;
-    log.push(format!(
+    crate::cards::reset_run_start(
+        &data.config,
+        &table.pool,
+        &mut table.hand,
+        &mut table.stamina,
+        &mut table.shop,
+    );
+    let off = table.gear.unequip_all();
+    table.log.fights = 0;
+    table.log.wins = 0;
+    table.log.push(format!(
         "=== 新的一局：起手 Lv{} · 卸下 {off} 件装备 ===",
-        session.run.level()
+        table.session.run.level()
     ));
     println!(
         "重开一局：起点全队 Lv{} · 香火 {}",
-        session.run.level(),
-        session.run.faith()
+        table.session.run.level(),
+        table.session.run.faith()
     );
     next.set(AppState::Ready);
 }
@@ -390,30 +386,44 @@ fn auto_advance(
 /// 前四道都是"乘在同一个数上"，所以它们的先后在**数值上**可交换；
 /// 真正会变的是将来某一道改成加法（例如"固定 +50 攻"）的时候。
 /// 那时候顺序就是结论，而这个函数是唯一要改的地方。
-#[allow(clippy::too_many_arguments)]
-fn layered_stats(
-    base: tog_core::combat::Stats,
+///
+/// # 为什么输入收成一个结构体
+///
+/// 九个参数排成一行时，"谁喂给哪一道"只能靠位置去数——而位置正是这段代码
+/// 唯一会写错的地方（把 `awake_mult` 和 `carve_ratio` 换个位置，编译器不会报，
+/// 只会安静地算出另一组数）。字段名把这件事说清，而且字段的**书写顺序**
+/// 就是乘区顺序，读一遍等于读了一遍流程。
+struct StatLayers<'a> {
+    /// 战技：切谁、往哪个方向切。
     art: tog_core::Art,
     kind: tog_core::combat::DamageKind,
+    /// 切出比例，来自 `factions.ron` 的 `arts.carve_ratio`。
     carve_ratio: f32,
-    standing: &[tog_core::gear::Standing],
+    /// 装备：这一尊身上穿的那几件。
+    standing: &'a [tog_core::gear::Standing],
+    /// 是否觉醒（金身）。
     awake: bool,
+    /// 觉醒倍率，来自单局进度（神火会影响它）。
     awake_mult: f32,
-    talent: &tog_config::pilot::TalentBonus,
+    /// 天赋：整场一份，逐尊共用。
+    talent: &'a tog_config::pilot::TalentBonus,
+    /// 是否前排。天赋里有只对前排生效的条目（`StatScope`）。
     is_front: bool,
-) -> tog_core::combat::Stats {
-    let stats = match art.carve(kind, carve_ratio) {
+}
+
+fn layered_stats(base: tog_core::combat::Stats, l: &StatLayers<'_>) -> tog_core::combat::Stats {
+    let stats = match l.art.carve(l.kind, l.carve_ratio) {
         Some(cut) => cut.apply(base),
         None => base,
     };
-    let stats = tog_core::gear::apply_standing(stats, standing);
-    let stats = if awake {
-        tog_core::gear::awaken(stats, awake_mult)
+    let stats = tog_core::gear::apply_standing(stats, l.standing);
+    let stats = if l.awake {
+        tog_core::gear::awaken(stats, l.awake_mult)
     } else {
         stats
     };
     let mut stats = stats;
-    talent.apply(&mut stats, is_front);
+    l.talent.apply(&mut stats, l.is_front);
     stats
 }
 
@@ -425,21 +435,27 @@ fn layered_stats(
 /// 这里曾经是"按战力挑一间 `need` 最接近的房"。那套打法有个致命后果：
 /// 玩家变强，敌人跟着变强，于是永远势均力敌、永远不会输——
 /// **"再打一场"和"刚才那场"是同一件事，也就没有"局"这个东西。**
-#[allow(clippy::too_many_arguments)]
 fn begin_battle(
     mut commands: Commands,
-    roster: Res<Roster>,
-    shape: Res<BoardShape>,
-    data: Res<GameData>,
-    gear: Res<GearPool>,
-    pilot: Res<crate::pilot::Pilot>,
-    session: Res<crate::run::Session>,
+    src: Sources,
     mut log: ResMut<BattleLog>,
     mut phase: ResMut<NextState<TurnPhase>>,
     mut next: ResMut<NextState<AppState>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
+    // 拆开只读包：下面的读取路径因此一行不用改。
+    // 这**不是第二份状态**——`Res` 是 Copy 的借用句柄，拆出来的每一项
+    // 与 `src` 里的那一项指向同一个资源（见 `ctx.rs` 的说明）。
+    let Sources {
+        data,
+        shape,
+        session,
+        roster,
+        gear,
+        pilot,
+    } = src;
+
     // 空阵容不能开战。
     //
     // 这里必须把状态推回 `Ready`：`flow_hotkeys` 已经把状态切成 `Battle`，
@@ -512,16 +528,18 @@ fn begin_battle(
         // 五道乘区一次性算完，顺序见 `layered_stats` 的注释。
         let stats = layered_stats(
             proto.stats(pv),
-            god.art,
-            proto.kind(),
-            data.config.factions.arts.carve_ratio,
-            &standing,
-            god.awake,
-            session.awake_mult,
-            &talent,
-            god.row < front_rows,
+            &StatLayers {
+                art: god.art,
+                kind: proto.kind(),
+                carve_ratio: data.config.factions.arts.carve_ratio,
+                standing: &standing,
+                awake: god.awake,
+                awake_mult: session.awake_mult,
+                talent: &talent,
+                is_front: god.row < front_rows,
+            },
         );
-        let unit_id = u32::try_from(i).unwrap_or(0) + 1;
+        let unit_id = unit_id(PLAYER_ID_BASE, i);
         player_ids.push(unit_id);
         units.push(
             Unit::new(
@@ -588,7 +606,7 @@ fn begin_battle(
             .level_for_mult(per / rules.base_stats.atk.max(1.0));
         units.push(
             Unit::new(
-                u32::try_from(j).unwrap_or(0) + 100,
+                unit_id(ENEMY_ID_BASE, j),
                 Side::Enemy,
                 level,
                 model.stats(per),
@@ -680,6 +698,29 @@ fn begin_battle(
 /// 谁在哪一格一眼能数清。侧翼两列同时也是对称的（8 列的中轴在 3.5）。
 const ENEMY_SEATS: [(u8, u8); 3] = [(0, 2), (0, 5), (1, 3)];
 
+/// 己方单位编号的基址。敌方从 [`ENEMY_ID_BASE`] 起，两段不重叠。
+///
+/// 中间留出的空档（7–99）不是随手取的：将来加召唤物、图腾一类的东西会插在这里，
+/// 而不是在 1..=6 里挑一个空号——后者只要有人调了上阵人数就会撞。
+const PLAYER_ID_BASE: u32 = 1;
+const ENEMY_ID_BASE: u32 = 100;
+
+/// 给第 `i` 个单位编号。
+///
+/// # 为什么不是 `unwrap_or(0)`
+///
+/// 原写法是 `u32::try_from(i).unwrap_or(0) + 1`。它在越界时**不报错**，
+/// 而是把第 0 号当成默认值——于是第一尊和第 N 尊共用一个 id。
+/// 症状不是崩溃，是"血条打错人"：`player_ids` 记录的是 id，
+/// 战报里的"最重一击打在单位 1"会指向两个实体，而没有任何东西会报错。
+///
+/// `i` 的上界是棋盘几何上限（32，见 `rooms.ron` 的 `geometric_capacity`），
+/// 所以这条 `expect` 在构造上永远不会触发。它留在这里是为了让"不可能"这件事
+/// 有一个可执行的说法——真到了那一天，报错会直接指到这一行。
+fn unit_id(base: u32, i: usize) -> u32 {
+    base + u32::try_from(i).expect("单位编号超出 u32：棋盘几何上限只有 32")
+}
+
 /// 推进战斗。一个系统负责全部推进，保证确定性。
 fn advance_battle(
     time: Res<Time>,
@@ -706,19 +747,11 @@ fn advance_battle(
 }
 
 /// 战斗出结果：写战报、推进单局、转入结算或结束。
-#[allow(clippy::too_many_arguments)]
 fn settle_battle(
     battle: Res<BattleSession>,
-    mut session: ResMut<crate::run::Session>,
-    mut roster: ResMut<Roster>,
     data: Res<GameData>,
-    mut log: ResMut<BattleLog>,
+    mut table: Table,
     mut next: ResMut<NextState<AppState>>,
-    mut stamina: ResMut<crate::cards::Stamina>,
-    mut pilot: ResMut<crate::pilot::Pilot>,
-    mut shop: ResMut<crate::cards::Shop>,
-    pool: Res<crate::cards::CardPool>,
-    mut toast: ResMut<crate::cards::Toast>,
 ) {
     let Some(result) = battle.battle.result else {
         return;
@@ -727,9 +760,9 @@ fn settle_battle(
     let hp = battle.battle.hp_ratio(Side::Player) * 100.0;
     let secs = battle.battle.elapsed;
 
-    log.fights += 1;
+    table.log.fights += 1;
     if won {
-        log.wins += 1;
+        table.log.wins += 1;
     }
 
     let how = match result {
@@ -742,7 +775,7 @@ fn settle_battle(
     };
     // 战报要能回答"我为什么输"：谁挨得最重，比一句"失败"有用
     let (victim, dmg) = heaviest_hit(&battle.battle.log);
-    log.push(format!(
+    table.log.push(format!(
         "{} 房 {} · {} · {:.1}s · 血线 {:.0}% · 最重一击 {:.0} 打在单位 {}",
         // 不用 ✔ / ✖ / ▶：U+2714 这一类会被系统按彩色 emoji 渲染，
         // 一块蓝底白勾贴在深色面板上非常刺眼。ASCII 记号没有这个问题。
@@ -766,14 +799,14 @@ fn settle_battle(
         .map(|u| u.gear.total_fired())
         .sum();
     if procs > 0 {
-        log.push(format!("> 装备触发 {procs} 次"));
+        table.log.push(format!("> 装备触发 {procs} 次"));
     }
 
     // 金身也要留一笔。觉醒是这一局最重的正反馈，而它的表现只有一块金冠和
     // 一条四秒就消失的提示——不留进战报，玩家事后只能记得"好像闪过一下"。
-    let awake = roster.book.awake_count();
+    let awake = table.roster.book.awake_count();
     if awake > 0 {
-        log.push(format!("> 金身 {awake} 尊"));
+        table.log.push(format!("> 金身 {awake} 尊"));
     }
 
     // ── 推进单局 ──
@@ -781,11 +814,11 @@ fn settle_battle(
     // 顺序不能反：先 settle 拿到新等级，再把等级写进阵容。
     // 反过来会让"这一波刚涨的等级"晚一波才生效，而玩家在战报上看到的是
     // 新等级、下一场打的却是旧数值——最难受的一类不一致。
-    let step = session.run.settle(won);
-    crate::run::apply_levels(&mut roster, &session, &data.rules);
+    let step = table.session.run.settle(won);
+    crate::run::apply_levels(&mut table.roster, &table.session, &data.rules);
 
     if step.faith_gained > 0 {
-        let lv = session.run.level();
+        let lv = table.session.run.level();
         let mut line = format!(
             "> 香火 +{} · 全队 Lv{lv} ×{:.2}",
             step.faith_gained,
@@ -794,10 +827,10 @@ fn settle_battle(
         if step.leveled_up() {
             line.push_str(&format!("（+{} 级）", step.level_after - step.level_before));
         }
-        log.push(line);
+        table.log.push(line);
     }
     if let Some(room) = step.room_cleared {
-        log.push(format!("> 房 {room} 清空"));
+        table.log.push(format!("> 房 {room} 清空"));
     }
 
     // 控制台也打一行。截图里看得到战报，但无头环境（`TOG_AUTOBATTLE` +
@@ -806,9 +839,9 @@ fn settle_battle(
     println!(
         "战斗结果：{} 第 {} 波 · {how} · 血线 {hp:.0}% · 装备触发 {procs} 次 · 香火 {} · 全队 Lv{}",
         if won { "[胜]" } else { "[败]" },
-        session.run.cleared_waves(),
-        session.run.faith(),
-        session.run.level()
+        table.session.run.cleared_waves(),
+        table.session.run.faith(),
+        table.session.run.level()
     );
 
     // ── 输了但还有神火：烧一点，退回本房第一波重打 ──
@@ -819,7 +852,7 @@ fn settle_battle(
     if step.retried {
         let room = battle.room;
         let left = step.flame_left;
-        log.push(format!(
+        table.log.push(format!(
             "[败] 房 {room} · 神火 -1（剩 {left}）· 退回本房第 1 波"
         ));
 
@@ -831,31 +864,33 @@ fn settle_battle(
         //
         // 只给一次同样重要：给两次就变成"故意输换体力"的最优解——
         // 输一波 = 少一波香火，但那一波本来也打不赢，于是刷体力永远划算。
-        let had_rally = session.rallied;
+        let had_rally = table.session.rallied;
         if !had_rally {
-            session.rallied = true;
+            table.session.rallied = true;
         }
         let r = crate::cards::start_round(
-            &mut stamina,
-            &mut pilot,
-            &mut shop,
-            pool.cards(),
-            &roster,
+            &mut table.stamina,
+            &mut table.pilot,
+            &mut table.shop,
+            table.pool.cards(),
+            &table.roster,
             &data.config,
             !had_rally,
         );
 
         if r.refilled {
-            toast.warn(format!(
+            table.toast.warn(format!(
                 "背水：体力补满（本局仅此一次）· 神火 -1（剩 {left}）"
             ));
         } else if r.gained > 0 {
-            toast.warn(format!(
+            table.toast.warn(format!(
                 "神火 -1（剩 {left}）· 体力 +{} · 退回房 {room} 第 1 波",
                 r.gained
             ));
         } else {
-            toast.warn(format!("神火 -1（剩 {left}）· 退回房 {room} 第 1 波重打"));
+            table
+                .toast
+                .warn(format!("神火 -1（剩 {left}）· 退回房 {room} 第 1 波重打"));
         }
         println!(
             "重打{}：房 {room} 第 1 波 · 神火剩 {left} · 体力 {} / {} · 香火 {} · 全队 Lv{}",
@@ -867,10 +902,10 @@ fn settle_battle(
             } else {
                 ""
             },
-            stamina.current,
-            stamina.max,
-            session.run.faith(),
-            session.run.level()
+            table.stamina.current,
+            table.stamina.max,
+            table.session.run.faith(),
+            table.session.run.level()
         );
         next.set(AppState::Ready);
         return;
@@ -879,11 +914,11 @@ fn settle_battle(
     match step.outcome {
         Outcome::Playing => next.set(AppState::Reward),
         Outcome::Cleared | Outcome::Defeated => {
-            log.push(match step.outcome {
+            table.log.push(match step.outcome {
                 Outcome::Cleared => "=== 通关：幕一全清 ===".to_string(),
                 _ => format!(
                     "=== 止步：第 {} 波（房 {}）· 按 R 重开 ===",
-                    session.run.cleared_waves() + 1,
+                    table.session.run.cleared_waves() + 1,
                     battle.room
                 ),
             });
@@ -973,14 +1008,16 @@ mod tests {
 
         let s = layered_stats(
             base(100.0),
-            Art::Cleave,
-            DamageKind::Physical,
-            0.0,
-            &gear,
-            true,
-            awake_mult,
-            &talent,
-            true,
+            &StatLayers {
+                art: Art::Cleave,
+                kind: DamageKind::Physical,
+                carve_ratio: 0.0,
+                standing: &gear,
+                awake: true,
+                awake_mult,
+                talent: &talent,
+                is_front: true,
+            },
         );
         // 100 × 1.5 × 2 × 1.2 = 360
         assert!(
@@ -990,6 +1027,32 @@ mod tests {
         );
         // 没有战技切出时，别的腿只被觉醒碰（×2），不该被天赋的 ATK 载重影响。
         assert!((s.mag - 200.0).abs() < 1e-3, "天赋的 ATK 不该串到 MAG");
+    }
+
+    /// 单位编号两段不重叠。
+    ///
+    /// 这条钉的是 `unwrap_or(0)` 的老毛病：越界时它把编号变成 1 / 100，
+    /// 于是两尊单位共用一个 id——`player_ids` 里记的是 id，战报里
+    /// "最重一击打在单位 102"会指向两个实体，而**没有任何东西会报错**。
+    /// 现在编号由 `unit_id` 一处给出，己方落在 `1..100`、敌方从 100 起。
+    #[test]
+    fn 单位编号两段不重叠() {
+        // 32 = 棋盘几何上限（`rooms.ron` 的 rows/2 × cols）。
+        let player: Vec<u32> = (0..32).map(|i| unit_id(PLAYER_ID_BASE, i)).collect();
+        let enemy: Vec<u32> = (0..32).map(|i| unit_id(ENEMY_ID_BASE, i)).collect();
+
+        assert_eq!(player.first(), Some(&1), "己方从 1 号起");
+        assert_eq!(player.last(), Some(&32));
+        assert_eq!(enemy.first(), Some(&100), "敌方从 100 号起");
+        assert!(
+            player.iter().all(|id| *id < ENEMY_ID_BASE),
+            "己方编号不许侵进敌方的段"
+        );
+
+        let mut all = player;
+        all.extend(enemy);
+        let uniq: std::collections::BTreeSet<u32> = all.iter().copied().collect();
+        assert_eq!(uniq.len(), all.len(), "编号必须唯一：撞号的表现是血条错人");
     }
 
     /// 天赋的前后排分支：同一份账，前排吃到、后排吃不到。
@@ -1002,28 +1065,20 @@ mod tests {
         use tog_core::combat::DamageKind;
 
         let talent = atk_talent(20, StatScope::Front);
-        let front = layered_stats(
-            base(100.0),
-            Art::Cleave,
-            DamageKind::Physical,
-            0.0,
-            &[],
-            false,
-            1.0,
-            &talent,
-            true,
-        );
-        let back = layered_stats(
-            base(100.0),
-            Art::Cleave,
-            DamageKind::Physical,
-            0.0,
-            &[],
-            false,
-            1.0,
-            &talent,
-            false,
-        );
+        // 两份只差 `is_front` 一个字段——这正是这条测试要的：
+        // 除阵位之外一切都相同，差异只能来自阵位。
+        let plain = |is_front| StatLayers {
+            art: Art::Cleave,
+            kind: DamageKind::Physical,
+            carve_ratio: 0.0,
+            standing: &[],
+            awake: false,
+            awake_mult: 1.0,
+            talent: &talent,
+            is_front,
+        };
+        let front = layered_stats(base(100.0), &plain(true));
+        let back = layered_stats(base(100.0), &plain(false));
         assert!((front.atk - 120.0).abs() < 1e-3, "前排应 +20%");
         assert!((back.atk - 100.0).abs() < 1e-3, "后排不该 +20%");
     }

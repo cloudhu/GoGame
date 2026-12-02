@@ -26,7 +26,7 @@
 
 use bevy::prelude::*;
 use tog_config::Config;
-use tog_config::pilot::{PilotId, TalentBonus, TalentTier};
+use tog_config::pilot::{PilotId, TalentBonus, TalentCfg, TalentTier};
 use tog_core::pilot::{Draft, LevelUp, MAX_LEVEL, PilotProgress};
 
 /// 棋手资源。
@@ -66,21 +66,6 @@ pub struct TalentOffer {
     pub level: u8,
     /// 候选天赋 id，长度 = 该档的 `picks`（池子不足时更短）。
     pub ids: Vec<String>,
-}
-
-/// 一次选择的结果（提示与日志用）。
-#[derive(Debug, Clone)]
-pub struct PickedTalent {
-    /// id。
-    pub id: String,
-    /// 中文名。
-    pub name: String,
-    /// 档位。
-    pub tier: TalentTier,
-    /// 是否已实装。`false` 的牌这一局不会产生任何效果。
-    pub live: bool,
-    /// 一句话说明。
-    pub desc: String,
 }
 
 /// 一条人口修正。
@@ -226,10 +211,12 @@ impl Pilot {
     /// 每次调用都重算，不缓存：账的成本是十几条枚举的匹配，
     /// 而缓存要维护"什么时候失效"——失效漏一处的症状是
     /// "新拿的天赋不生效，重进一次才生效"，最难复现的一类。
+    ///
+    /// 直接把 `&self.taken` 交给配置层（那边对 `AsRef<str>` 泛型），
+    /// 不再拼一个 `Vec<&str>`：那是一次纯粹为了适配签名而做的堆分配。
     #[must_use]
     pub fn talent_bonus(&self, config: &Config) -> TalentBonus {
-        let ids: Vec<&str> = self.taken.iter().map(String::as_str).collect();
-        config.pilot.talent_bonus(&ids)
+        config.pilot.talent_bonus(&self.taken)
     }
 
     /// 是否有一张待选的天赋。为真时其它输入应当锁住。
@@ -251,10 +238,23 @@ impl Pilot {
     ///
     /// 越界或没有待选时返回 `None`（不改任何状态）：界面可能因为
     /// 一帧的时序差异点到一个已经弹出的面板，拒绝比 `panic` 合适。
-    pub fn pick_talent(&mut self, idx: usize, config: &Config) -> Option<PickedTalent> {
-        let offer = self.offers.first()?;
-        let id = offer.ids.get(idx)?.clone();
-        let tier = offer.tier;
+    ///
+    /// # 为什么返回借用，而不是一份拷贝
+    ///
+    /// 名字与说明**属于配置**，调用方只是拿去格式化一行提示。以前这里返回
+    /// 一个自带三个 `String` 的 `PickedTalent`，等于每点一次天赋做三次
+    /// 堆分配，只为了让调用方读一遍就扔掉。返回 `&'a TalentCfg` 之后
+    /// 分配只剩一次——`id` 那一次躲不掉，它要进 `taken` 成为本局的所有权数据。
+    ///
+    /// 借用来自 `config`（`'a`）而不是 `self`，所以调用方可以一边拿着
+    /// 这张卡的名字、一边继续读 `self.taken`——`self` 在这一步已经改完了。
+    pub fn pick_talent<'a>(
+        &mut self,
+        idx: usize,
+        config: &'a Config,
+    ) -> Option<(&'a TalentCfg, TalentTier)> {
+        let tier = self.offers.first()?.tier;
+        let id = self.offers.first()?.ids.get(idx)?.clone();
         // 配置里查不到这张：说明 id 的来源与 `pilot.ron` 脱节了。
         // 这种时候**不能**默默把 offer 弹掉——那等于白送一次升级。
         //
@@ -265,16 +265,9 @@ impl Pilot {
             println!("! 天赋 id「{id}」不在 pilot.ron：这张候选跳过（队首未弹出）");
             return None;
         };
-        let picked = PickedTalent {
-            id: id.clone(),
-            name: cfg.name.clone(),
-            tier,
-            live: cfg.status == tog_config::pilot::TalentStatus::Live,
-            desc: cfg.desc.clone(),
-        };
         self.taken.push(id);
         self.offers.remove(0);
-        Some(picked)
+        Some((cfg, tier))
     }
 
     /// 这一级该给哪一档的三张候选。
@@ -519,8 +512,9 @@ mod tests {
         me.add_xp(4, &c);
 
         let before = me.offers.len();
-        let picked = me.pick_talent(0, &c).expect("应能选中");
+        let (picked, tier) = me.pick_talent(0, &c).expect("应能选中");
         assert_eq!(me.taken, vec![picked.id.clone()], "选中的 id 必须入账");
+        assert_eq!(tier, TalentTier::Silver, "Lv2 的候选是银档");
         assert_eq!(me.offers.len(), before - 1, "选完应出队");
 
         // 账要立刻反映出来：不需要"再启动一次"才生效。
@@ -544,7 +538,7 @@ mod tests {
         let c = config();
         let mut me = Pilot::for_pilot(&c, PilotId::Ascetic);
         me.add_xp(4, &c);
-        let taken = me.pick_talent(0, &c).expect("应能选中").id;
+        let taken = me.pick_talent(0, &c).expect("应能选中").0.id.clone();
 
         // 越过金档直接再要一组银档候选：它不该包含已经拿过的那张。
         let again = me.make_offer(&c, 2).expect("银档池子还够");
