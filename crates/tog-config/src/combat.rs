@@ -155,7 +155,7 @@ impl BaseStatsCfg {
 /// 六个原型键。
 ///
 /// 原型只定**形状**（各项比例），绝对量由 PV 缩放决定；
-/// 所以「32 尊神各有不同属性」不需要 32 套数字，只需要 32 条 `proto` 引用。
+/// 所以「108 尊神各有不同属性」不需要 108 套数字，只需要 108 条 `proto` 引用。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Deserialize)]
 pub enum ProtoKeyCfg {
     /// 战士：近战均衡，怕法术。

@@ -439,10 +439,22 @@ impl Roster {
     }
 }
 
-/// 演示态的六尊：三系核心 + 三系首个辅助，按 `ROSTER_SEATS` 的楔形排开。
+/// 演示态的六尊：本行 Core + 其余五个原型各取一尊，按 `ROSTER_SEATS` 的楔形排开。
 ///
 /// 阶位一起带上：合成的材料判定要看它（`MergeKey` 的三要素之一），
 /// 而这张表已经是"这套阵容的身份表"，再单开一份映射迟早会漂。
+///
+/// # 为什么不再是"整行全上"
+///
+/// S1 那一行恰好 6 尊，`for god in &pantheon.gods` 与 6 个座位正好对齐。
+/// S2 起一行 21 尊，同一个循环会产出 21 条，再与 `ROSTER_SEATS` 做 `zip`
+/// ——`zip` 是**静默截断**的，多出来的 15 尊不会报错，只会没人知道它们被丢了。
+/// 而"演示阵是不是六种形状"这件事，从此没有任何东西在保证。
+///
+/// 现在的取法把那个保证写回代码：Core 先占一席，剩下五席按
+/// [`ProtoKeyCfg::ALL`] 逐原型取**本行最低阶**的一尊。
+/// 取最低阶而不是最高阶，是因为演示阵代表的是开局那几回合的真实样子，
+/// 而不是满级后的样子——拿五阶开局会让第一次看见这个界面的人误判节奏。
 fn demo_picks(config: &Config) -> Vec<(String, PantheonView, ProtoKeyCfg, u8, tog_core::Art)> {
     let mut picks: Vec<(String, PantheonView, ProtoKeyCfg, u8, tog_core::Art)> = Vec::new();
     for id in ROSTER_PANTHEONS {
@@ -452,10 +464,28 @@ fn demo_picks(config: &Config) -> Vec<(String, PantheonView, ProtoKeyCfg, u8, to
             .iter()
             .find(|p| p.id == id)
             .unwrap_or_else(|| panic!("配置缺少行 {id}（检查 ROSTER_PANTHEONS 与 factions.ron）"));
-        // 【S1】整行 6 尊全上，而不是"Core + Support"。
-        // 六尊恰好覆盖六个原型，于是演示阵本身就是"同系五人档 + 六种形状"的样本；
-        // 旧的 3+3 取法在三系各 2 尊下连羁绊第一档（3 人）都凑不出。
-        for god in &pantheon.gods {
+        let core = pantheon
+            .god_by_role("Core")
+            .unwrap_or_else(|| panic!("行 {id} 没有 Core（check_factions 已验）"));
+        picks.push((
+            core.name.clone(),
+            PantheonView::new(pantheon),
+            core.proto,
+            core.rank,
+            core.art.to_art(),
+        ));
+        for proto in ProtoKeyCfg::ALL {
+            if proto == core.proto {
+                continue;
+            }
+            let Some(god) = pantheon
+                .gods
+                .iter()
+                .filter(|g| g.proto == proto)
+                .min_by_key(|g| g.rank)
+            else {
+                continue; // check_factions 已保证每行六原型各有一尊
+            };
             picks.push((
                 god.name.clone(),
                 PantheonView::new(pantheon),
@@ -465,6 +495,12 @@ fn demo_picks(config: &Config) -> Vec<(String, PantheonView, ProtoKeyCfg, u8, to
             ));
         }
     }
+    assert!(
+        picks.len() <= ROSTER_SEATS.len(),
+        "演示阵产出 {} 尊，超过 {} 个座位——zip 会静默丢掉多出来的",
+        picks.len(),
+        ROSTER_SEATS.len()
+    );
     picks
 }
 #[cfg(test)]

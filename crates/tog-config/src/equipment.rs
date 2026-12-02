@@ -51,7 +51,7 @@ pub struct EquipmentFile {
     /// 同系共鸣（三件同神系）。key 是 `factions.ron` 的阵营 id。
     ///
     /// 原来这项**没有进结构体**，RON 里写得挺整齐却从来没被读过——
-    /// 于是 `"Norse"`（不是八阵营之一）在里面躺了不知多久。
+    /// 于是 `"Norse"`（早已不在配置里）在里面躺了不知多久。
     /// 建模进来的唯一理由是：只有建模了才可能被校验。
     pub resonance: std::collections::HashMap<String, String>,
     /// 神系适配加成。

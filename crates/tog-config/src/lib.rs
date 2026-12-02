@@ -771,7 +771,7 @@ impl Config {
     ///    这一关是重点：它让"改一个属性值而不改 pv_t1"在加载期就炸。
     ///
     /// 顺手补两条引用完整性：`material` 必须在 `materials` 里、
-    /// `pantheon` 必须是八阵营之一——原来这两项没人查。
+    /// `pantheon` 必须是 `factions.ron` 里的行之一——原来这两项没人查。
     /// 装备：阶梯、引用、白值口径、条件可定价、逐件 ΔPV、同腿跨度。
     ///
     /// # 为什么分两段
@@ -858,7 +858,7 @@ impl Config {
             }
             if !pantheon_ids.contains(g.pantheon.as_str()) {
                 return Err(ConfigError::Validation(format!(
-                    "{} 的神系 {} 不是八阵营之一：适配加成永远吃不到",
+                    "{} 的神系 {} 不是 factions.ron 里的行之一：适配加成永远吃不到",
                     g.name, g.pantheon
                 )));
             }
@@ -1043,14 +1043,14 @@ impl Config {
             )));
         }
 
-        // ── 同系共鸣：key 必须正好是八阵营 ────────────────
+        // ── 同系共鸣：key 必须正好是五行各行 ──────────────
         //
         // 少一个 → 该阵营凑满三件同系装备也没有回报，玩家会觉得"这条没做"；
         // 多一个 → 那条永远不会被触发。两种都是静默失效。
         let res = &self.equipment.resonance;
         if res.len() != pantheon_ids.len() {
             return Err(ConfigError::Validation(format!(
-                "同系共鸣有 {} 条，八阵营有 {} 个：每个阵营都该有一条",
+                "同系共鸣有 {} 条，五行有 {} 行：每一行都该有一条",
                 res.len(),
                 pantheon_ids.len()
             )));
@@ -1058,7 +1058,7 @@ impl Config {
         for key in res.keys() {
             if !pantheon_ids.contains(key.as_str()) {
                 return Err(ConfigError::Validation(format!(
-                    "同系共鸣的 {key} 不是八阵营之一：这条共鸣永远不会被触发"
+                    "同系共鸣的 {key} 不是 factions.ron 里的行之一：这条共鸣永远不会被触发"
                 )));
             }
         }
@@ -1097,29 +1097,50 @@ impl Config {
             }
         }
 
-        // ══ 30 张白盒的可测性 ══════════════════════════════
+        // ══ 108 张全量名册的可测性 ══════════════════════════
         //
-        // 每行 6 尊、六原型各一，是 S1 的**验收前提**而不是审美选择：
-        // 6 原型 × 5 行 = 30 = 白盒规模，机制签名 (原型, 战技) 才能两两不同。
-        // 谁把某行改成 5 尊或 7 尊，这里当场报错——否则"机制重复率 0%"这句话
-        // 会在无人察觉的情况下变成假话。
-        let mut art_pairs: std::collections::HashMap<(String, tog_core::Art), String> =
+        // S1 的口径（每行 6 尊、六原型各一、(原型,战技) 全表唯一）在 30 张时成立，
+        // 到 108 就**必须换**——108 > 6×5，逐位唯一在算术上不可能。
+        // 硬留着那条断言只有两种下场：要么配置永远加载不了，
+        // 要么有人把它删掉，然后"机制重复率"这句话再没人验。
+        //
+        // 换成的口径分三层，每层都对应一种"配错了但不报错"的形态：
+        //   ① 行内覆盖：某行只有 1 个原型 → 该行凑不出某种形状的三人队，
+        //      而"看关卡配阵容"正是相克机制的前提；
+        //   ② 全局覆盖：(原型,战技) 的 30 种组合有缺 → 某类打法根本不存在，
+        //      S2 验收① 的"可区分组合数 ≥30"当场不成立；
+        //   ③ 单组上限：某一组堆到 7 张 → 那 7 张进战斗后逐位可互换，
+        //      正是设计案担心的"退化成数值大小排序"。
+        let mut art_pairs: std::collections::HashMap<(String, tog_core::Art), usize> =
             std::collections::HashMap::new();
+        let mut total_gods = 0usize;
+        let mut rank1 = 0usize;
+        let mut seen_ids: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+        let mut earth_r5 = 0usize;
+
         for pantheon in pantheons {
-            if pantheon.gods.len() != 6 {
+            total_gods += pantheon.gods.len();
+            // 21~22 是设计案给的分布（108 除不尽 5）。放宽到 25 会让
+            // "每行六原型各 1 尊"变得廉价的容易，收紧到 21 则一改名册就炸。
+            if !(21..=22).contains(&pantheon.gods.len()) {
                 return Err(ConfigError::Validation(format!(
-                    "行 {} 应有 6 尊将（六原型各一），实际 {}",
+                    "行 {} 有 {} 尊将，应在 21..=22（108 尊按五行分摊，设计案：金22 木22 水21 火22 土21）",
                     pantheon.id,
                     pantheon.gods.len()
                 )));
             }
-            if pantheon.god_by_role("Core").is_none() {
+            let cores = pantheon
+                .gods
+                .iter()
+                .filter(|g| g.role.eq_ignore_ascii_case("Core"))
+                .count();
+            if cores != 1 {
                 return Err(ConfigError::Validation(format!(
-                    "行 {} 缺少 Core",
+                    "行 {} 有 {cores} 个 Core，应恰好 1 个——`start_deck` 按角色位查人，\
+                     两个 Core 就成了抽签（查到哪个由配置顺序决定）",
                     pantheon.id
                 )));
             }
-            let mut protos: Vec<ProtoKeyCfg> = Vec::new();
             let mut ranks: Vec<u8> = Vec::new();
             for god in &pantheon.gods {
                 if !(1..=5).contains(&god.rank) {
@@ -1128,38 +1149,98 @@ impl Config {
                         god.name, god.rank
                     )));
                 }
-                protos.push(god.proto);
                 ranks.push(god.rank);
-
-                let key = (format!("{:?}", god.proto), god.art.to_art());
-                if let Some(other) = art_pairs.insert(key.clone(), god.name.clone()) {
+                if god.rank == 1 {
+                    rank1 += 1;
+                }
+                if pantheon.element.to_element() == tog_core::Element::Earth && god.rank == 5 {
+                    earth_r5 += 1;
+                }
+                // id 唯一性：id 进的是存档与卡面标识，重了会静默覆盖
+                if let Some(other) = seen_ids.insert(god.id.as_str(), god.name.as_str()) {
                     return Err(ConfigError::Validation(format!(
-                        "{} 与 {} 同为 {:?} + 「{}」——同原型同战技的两张牌进战斗后逐位可互换，\
-                         卡面写两个名字没有意义（30 张白盒要求 (原型,战技) 全表唯一）",
-                        god.name,
-                        other,
-                        god.proto,
-                        god.art.to_art().name()
+                        "{} 与 {} 的 id 都是「{}」——id 进存档与卡面标识，重了会静默覆盖",
+                        god.name, other, god.id
                     )));
                 }
+                *art_pairs
+                    .entry((format!("{:?}", god.proto), god.art.to_art()))
+                    .or_insert(0) += 1;
             }
-            protos.sort();
-            protos.dedup();
-            if protos.len() != ProtoKeyCfg::ALL.len() {
-                return Err(ConfigError::Validation(format!(
-                    "行 {} 只覆盖 {} 个原型，应 6 个各一（否则该行凑不出某些形状的三人队）",
-                    pantheon.id,
-                    protos.len()
-                )));
+            // 六原型各至少一尊：不用 sort + dedup，是因为 `ProtoKeyCfg`
+            // 没有 Ord；按 ALL 逐个数反而更直白，报错也能说出**缺哪一个**。
+            for proto in ProtoKeyCfg::ALL {
+                if !pantheon.gods.iter().any(|g| g.proto == proto) {
+                    return Err(ConfigError::Validation(format!(
+                        "行 {} 没有 {:?} 原型——该行凑不出这种形状的三人队，\
+                         \"看关卡配阵容\"在这一行内失效",
+                        pantheon.id, proto
+                    )));
+                }
             }
             // 1 阶与 5 阶都必须在场：1 阶决定 Lv1 能不能凑出三人羁绊，
             // 5 阶决定这一行有没有"改变规则"级核心。
             if !ranks.contains(&1) || !ranks.contains(&5) {
                 return Err(ConfigError::Validation(format!(
-                    "行 {} 的阶位缺 1 阶或 5 阶（实际 {:?}）——早期凑不出队，或后期没有核心",
-                    pantheon.id, ranks
+                    "行 {} 的阶位缺 1 阶或 5 阶（实际最小 {:?} 最大 {:?}）——\
+                     早期凑不出队，或后期没有核心",
+                    pantheon.id,
+                    ranks.iter().min(),
+                    ranks.iter().max()
                 )));
             }
+        }
+
+        if total_gods != 108 {
+            return Err(ConfigError::Validation(format!(
+                "全表应有 108 尊将（设计案名册），实际 {total_gods}"
+            )));
+        }
+        // 30 种组合全覆盖：6 原型 × 5 战技，少一种就是"这类打法不存在"。
+        // 这条同时是 S2 验收① 的代码形态——它不测"重复率"，测**可区分度**。
+        for proto in ProtoKeyCfg::ALL {
+            for art in [
+                tog_core::Art::Swift,
+                tog_core::Art::Cleave,
+                tog_core::Art::Charge,
+                tog_core::Art::Bulwark,
+                tog_core::Art::LastStand,
+            ] {
+                if !art_pairs.contains_key(&(format!("{proto:?}"), art)) {
+                    return Err(ConfigError::Validation(format!(
+                        "缺少 ({proto:?}, 「{}」) 这组机制签名——这类打法在 108 尊里一张都没有",
+                        art.name()
+                    )));
+                }
+            }
+        }
+        // 单组上限 6：108/30 = 3.6，均匀时每组 3~4 张。堆到 7 就说明
+        // 某类原型被过度使用，而那 7 张进战斗后逐位可互换。
+        for (key, n) in &art_pairs {
+            if *n > 6 {
+                return Err(ConfigError::Validation(format!(
+                    "({}, 「{}」) 有 {n} 张——同原型同战技的牌进战斗后逐位可互换，\
+                     单组上限是 6（108/30 = 3.6，堆到这里说明原型分配失衡）",
+                    key.0,
+                    key.1.name()
+                )));
+            }
+        }
+        // G2：一阶占比。一阶太多会让 Lv1 商店刷出一堆后期没人要的牌，
+        // 也让"升阶"这件事失去意义。28% 是设计案给的口径（34/108 = 31.5% 不合格）。
+        let pct1 = rank1 as f64 / total_gods as f64;
+        if pct1 > 0.28 {
+            return Err(ConfigError::Validation(format!(
+                "一阶占 {rank1}/{total_gods} = {:.1}%，应 ≤28%（G2）",
+                pct1 * 100.0
+            )));
+        }
+        // G1：土行必须有 2 尊 5 阶。S1 之前土行 5 阶是 0，
+        // 而 5 阶是"改变规则"级核心——土行玩家打到终局没有核心可抽。
+        if earth_r5 < 2 {
+            return Err(ConfigError::Validation(format!(
+                "土行只有 {earth_r5} 尊 5 阶，应 ≥2（G1）——否则土行终局没有核心可抽"
+            )));
         }
 
         let tag_ids: Vec<&str> = self.factions.tags.iter().map(|t| t.id.as_str()).collect();
@@ -1247,8 +1328,15 @@ impl Config {
     ///
     /// 三条，每条都对应一个**不报错但会让设计作废**的错误：
     ///
-    /// - 同 (阶位, 原型) 组里两尊神共用一门战技 → 它们仍然是逐位可互换的替身。
-    ///   这正是这个补丁要修的那个洞，所以它必须是加载期错误，不是"提醒一下"。
+    /// - 同一 (阶位, 原型, 战技) 里有 **3 尊以上** → 那三尊进战斗后完全一样，
+    ///   卡面写三个名字没有意义。这正是这个补丁要修的那个洞。
+    ///
+    ///   ⚠️ 这条在 S1 是"同 (阶位, 原型) 组内不得共用战技"（更严），
+    ///   S2 扩到 108 后**算术上不可能**：一阶刺客有 9 尊，而战技只有 5 门。
+    ///   硬留着只有两种下场——配置永远加载不了，或有人把它删掉。
+    ///   所以口径改成"最多 2 张"：5 门 × 2 = 10 ≥ 9，最挤的那一组也放得下，
+    ///   而"两尊完全相同的替身"仍然是"一尊 + 一个换皮"，代价可控。
+    ///   全局那一层（同一 (原型, 战技) ≤6 张）在 `check_factions` 里。
     /// - 某门战技没有任何神使用 → 配置里有一条永远看不见的死档，
     ///   而卡面上的"五门战技"会变成四门。
     /// - 某门战技在它所属原型的伤害腿上**切不出**属性（`price` 返回 `None`）→
@@ -1258,29 +1346,30 @@ impl Config {
         use std::collections::HashMap;
 
         let mut used: HashMap<tog_core::Art, u32> = HashMap::new();
-        // 键是 (阶位, 原型)：这两个量决定"进战斗后看起来是不是同一尊"。
-        let mut groups: HashMap<(u8, String), (tog_core::Art, String)> = HashMap::new();
+        // 键是 (阶位, 原型, 战技)：这三个量合起来才决定"进战斗后是不是同一尊"。
+        // 值保留前两尊的名字，好在报错时点名（第三尊才炸）。
+        let mut triple: HashMap<(u8, String, tog_core::Art), Vec<String>> = HashMap::new();
 
         for pantheon in &self.factions.pantheons {
             for god in &pantheon.gods {
                 let art = god.art.to_art();
                 *used.entry(art).or_insert(0) += 1;
 
-                let key = (god.rank, format!("{:?}", god.proto));
-                if let Some((other, other_name)) = groups.get(&key) {
-                    if *other == art {
-                        return Err(ConfigError::Validation(format!(
-                            "{} 与 {} 同为 {} 阶 {:?}，且都带「{}」——\
-                             这两尊神进战斗后仍然逐位可互换，卡面写两个名字没有意义",
-                            god.name,
-                            other_name,
-                            god.rank,
-                            god.proto,
-                            art.name()
-                        )));
-                    }
-                } else {
-                    groups.insert(key, (art, god.name.clone()));
+                let key = (god.rank, format!("{:?}", god.proto), art);
+                let names = triple.entry(key).or_default();
+                names.push(god.name.clone());
+                if names.len() > 2 {
+                    return Err(ConfigError::Validation(format!(
+                        "{}、{}、{} 同为 {} 阶 {:?} + 「{}」——\
+                         这三尊进战斗后完全一样，卡面写三个名字没有意义\
+                         （同 (阶位,原型,战技) 最多 2 张）",
+                        names[0],
+                        names[1],
+                        names[2],
+                        god.rank,
+                        god.proto,
+                        art.name()
+                    )));
                 }
 
                 // 切出量必须算得出来，且必须落在非零的那条腿上。
@@ -1536,9 +1625,9 @@ impl Config {
                 )));
             }
         }
-        if total != 30 {
+        if total != 108 {
             return Err(ConfigError::Validation(format!(
-                "应有 30 尊将（S1 白盒），实际 {total}"
+                "应有 108 尊将（S2 全量名册），实际 {total}"
             )));
         }
         // 每阶将数是设计表里的硬数字（docs/16 §4.2）。写死是刻意的：
@@ -1550,9 +1639,17 @@ impl Config {
         // 玩家在起手那几刷里才真的在做选择，而不是被同一张牌反复砸中。
         // Lv2 以上总池不变（这些神本来就在 Lv2 的阶位上限内）。
         // 2026-12-02 S1：6 阶 → 5 阶，白盒分布改为 10/5/5/5/5。
-        // 1 阶 10 尊（33%）是刻意的：Lv1 的 rank_cap 是 2，起手只有 1–2 阶可抽，
-        // 一阶池不够宽就凑不出同系三人羁绊（S1 验收②）。
-        for (i, want) in [10u32, 5, 5, 5, 5].into_iter().enumerate() {
+        // 2026-12-02 S2：全量名册，分布改为 30/28/21/18/11（= 108）。
+        //
+        // 这四个数字不是"设计案写了就抄"——名册按 xlsx 明细合成后是
+        // 34/24/21/19/10，其中 34/108 = 31.5% 超过 G2 的 28% 上限，
+        // 而土行 5 阶是 0（G1）。四处调派（详见 `tools/gen_roster.py` 的
+        // `RANK` 表：魏定国 4→5，邹渊/邹润/蔡福/蔡庆 1→2）把这两条修到
+        // 30/108 = 27.8% 与土行 2 尊 5 阶。
+        //
+        // 一阶 30 尊仍然是全表最大的一档，这是刻意的：Lv1 的 rank_cap 是 2，
+        // 起手只有 1–2 阶可抽，一阶池不够宽就凑不出同行三人羁绊（S1 验收②）。
+        for (i, want) in [30u32, 28, 21, 18, 11].into_iter().enumerate() {
             if per_rank[i] != want {
                 return Err(ConfigError::Validation(format!(
                     "{} 阶有 {} 尊将，设计表是 {want} 尊",
