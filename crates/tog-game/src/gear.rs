@@ -352,7 +352,7 @@ impl Plugin for GearPlugin {
         // `Update` 之前。挂在 `Update` 里的话，自动装备永远晚一拍——
         // 日志上看着"穿了"，实际上那场战斗是裸装打的。
         app.add_systems(Startup, (init_pool, auto_equip).chain())
-            .add_systems(Update, gear_hotkeys);
+            .add_systems(Update, gear_hotkeys.in_set(crate::state::SimSet::Input));
     }
 }
 

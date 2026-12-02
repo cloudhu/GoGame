@@ -5362,7 +5362,10 @@ mod gap_tests {
                 "{pos:?} 是第 7–9 席，应当在补满前排之前不下后排"
             );
         }
-        assert!(PLAYER_POS[9].0 >= PLAYER_FRONT_ROWS, "第 10 席应当已经落到后排");
+        assert!(
+            PLAYER_POS[9].0 >= PLAYER_FRONT_ROWS,
+            "第 10 席应当已经落到后排"
+        );
     }
 
     fn gods(lvs: [u16; 6]) -> [GodState; 6] {

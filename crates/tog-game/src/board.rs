@@ -413,8 +413,17 @@ impl Roster {
     /// 演示态下配置缺少三系阵营之一时 panic。这是启动期不变量：
     /// `Config::validate` 已保证 8 个阵营且各有 Core，走到这里缺失只可能是
     /// 有人改了 `ROSTER_PANTHEONS` 而没改配置。
+    ///
+    /// # 为什么棋手要从外面传进来
+    /// 本函数以前自己 `Pilot::from_config(config)` 造一个**用完即弃**的棋手，
+    /// 只为读一次 `deploy_cap`。那时 `Pilot` 资源在 `PreStartup` 由
+    /// `init_cards` 插入，与 `build_roster` 同处一个调度、**没有先后约束**，
+    /// 于是造第二个是最省事的写法。代价是同一帧里可能存在两个棋手：
+    /// 一个给了容量、一个是之后真正的那个，而它们各自读过环境变量。
+    /// 现在 `Pilot` 由 `main` 在构建 App 时插入（早于一切系统），
+    /// 这里只借它一次。
     #[must_use]
-    pub fn from_config(config: &Config) -> Self {
+    pub fn from_config(config: &Config, pilot: &crate::pilot::Pilot) -> Self {
         let demo = std::env::var("TOG_DEMO_LEVELS").is_ok();
 
         // 人口上限 = `Pilot::deploy_cap`——**唯一真源**。
@@ -427,7 +436,7 @@ impl Roster {
         let capacity = if demo {
             usize::from(config.rooms.board.geometric_capacity())
         } else {
-            usize::from(crate::pilot::Pilot::from_config(config).deploy_cap(config))
+            usize::from(pilot.deploy_cap(config))
         };
 
         let mut roster = Self {
@@ -839,7 +848,10 @@ impl Plugin for BoardPlugin {
             .add_systems(
                 Update,
                 (
-                    handle_input,
+                    // 选神用数字键 1–6，与三选一共用按键；它读的是 `Roster`，
+                    // 而 `sync_roster_capacity` 写容量——两者必须在同一个集合里排队，
+                    // 否则"按了没反应 / 按了选错人"只会以概率出现。
+                    handle_input.in_set(crate::state::SimSet::Input),
                     apply_level_visuals,
                     update_selection_ring,
                     march,
@@ -853,8 +865,8 @@ impl Plugin for BoardPlugin {
     }
 }
 
-fn build_roster(mut commands: Commands, data: Res<GameData>) {
-    let roster = Roster::from_config(&data.config);
+fn build_roster(mut commands: Commands, data: Res<GameData>, pilot: Res<crate::pilot::Pilot>) {
+    let roster = Roster::from_config(&data.config, &pilot);
     println!(
         "上阵 {} 尊：{}",
         roster.gods.len(),
@@ -1297,7 +1309,7 @@ mod tests {
     fn 起手是空棋盘且人口等于棋手等级() {
         let c =
             tog_config::Config::load_dir(&tog_config::Config::default_dir()).expect("配置应能加载");
-        let roster = Roster::from_config(&c);
+        let roster = Roster::from_config(&c, &crate::pilot::Pilot::from_config(&c));
         assert!(
             roster.gods.is_empty(),
             "起手应当空棋盘，实际站着 {} 尊",

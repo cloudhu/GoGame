@@ -1,0 +1,90 @@
+//! 开发期开关：**一个进程内只读一次环境变量**。
+//!
+//! # 为什么要有这个模块
+//!
+//! `std::env::var` 会锁住进程的环境表并分配一个 `String`。原先这些开关
+//! 直接写在系统里，而其中四个系统每帧都在跑：
+//!
+//! | 系统 | 每帧读几次 |
+//! |---|---|
+//! | `auto_advance` | 2（`TOG_AUTOFLOW` + `TOG_AUTOPLAY`） |
+//! | `auto_deploy` | 2（`TOG_AUTO_DEPLOY` + `TOG_AUTO_DEPLOY_MAX`） |
+//! | `probe_ui` | 1 |
+//! | `pick_talent_keys` | 1–3 |
+//!
+//! 于是"读一个布尔"变成每秒几百次加锁与分配，而它们在整个进程生命周期里
+//! 不会变——仓库里没有任何一处调用 `set_var`。读一次就够了。
+//!
+//! 不各写一个局部 `static`：同一个名字散在四个文件里，下一个人改开关时
+//! 只会改到他顺手看到的那一个。
+//!
+//! # 什么**不**放进来
+//!
+//! `Startup` / `build` 阶段读一次的开关（`TOG_SHOP`、`TOG_CAPTURE`、
+//! `TOG_DEMO_LEVELS`…）留在原地：它们本来就不在热路径上，搬过来只是
+//! 把"这里读环境变量"这件事挪远了一层。
+
+use std::sync::LazyLock;
+
+/// 全部开关的快照。
+#[derive(Debug)]
+pub struct Flags {
+    /// `TOG_AUTOFLOW`：结算页自动回到整备。
+    pub autoflow: bool,
+    /// `TOG_AUTOPLAY`：整备页自动开战（配合 `autoflow` 能连打一局）。
+    pub autoplay: bool,
+    /// `TOG_AUTO_RESTART`：结束态自动重开（`R` 的替身，供无人值守用）。
+    pub auto_restart: bool,
+    /// `TOG_AUTO_TALENT`：三选一自动选第一张。
+    ///
+    /// 下面两条无人值守路径也包含在内：不自动选完，`flow_hotkeys` 会一直被
+    /// 三选一锁着，`TOG_AUTOPLAY` 看起来就像"卡在面板上"。
+    pub auto_talent: bool,
+    /// `TOG_UI_DEBUG`：打印每个文字块的盒子高与文字高。
+    pub ui_debug: bool,
+    /// `TOG_AUTO_DEPLOY`：整备页每 0.6 秒随机布一张。
+    pub auto_deploy: bool,
+    /// `TOG_AUTO_DEPLOY_MAX=n`：自动布阵最多布到 n 尊。
+    ///
+    /// 用来量"少布阵"这条真实的失败路径——它是唯一能自动制造一场败仗的手段。
+    pub auto_deploy_max: Option<usize>,
+}
+
+static FLAGS: LazyLock<Flags> = LazyLock::new(|| {
+    let on = |name: &str| std::env::var(name).is_ok();
+    let autoplay = on("TOG_AUTOPLAY");
+    Flags {
+        autoflow: on("TOG_AUTOFLOW"),
+        autoplay,
+        auto_restart: on("TOG_AUTO_RESTART"),
+        // 无人值守的两条路径也必须自动选天赋，否则它们会卡在三选一上：
+        // `pick_talent_keys` 不选完，`flow_hotkeys` 就一直被锁着。
+        auto_talent: on("TOG_AUTO_TALENT") || autoplay || on("TOG_SIM_INPUT"),
+        ui_debug: on("TOG_UI_DEBUG"),
+        auto_deploy: on("TOG_AUTO_DEPLOY"),
+        // 解析失败按"不设上限"处理，与原来的 `unwrap_or(usize::MAX)` 等价。
+        auto_deploy_max: std::env::var("TOG_AUTO_DEPLOY_MAX")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok()),
+    }
+});
+
+/// 取开关快照（首次调用时读环境变量，之后是一个只读静态）。
+#[must_use]
+pub fn get() -> &'static Flags {
+    &FLAGS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 反复取必须是同一个地址：这条钉的是"只读一次"，
+    /// 而不是某一次读到的值——值取决于运行测试时的环境。
+    #[test]
+    fn 开关只读一次() {
+        let a: *const Flags = get();
+        let b: *const Flags = get();
+        assert!(std::ptr::eq(a, b), "每次调用都重新读了环境变量");
+    }
+}

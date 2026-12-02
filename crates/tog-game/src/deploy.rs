@@ -608,7 +608,10 @@ impl Plugin for DeployPlugin {
                     auto_deploy,
                     handle_play_requests,
                 )
-                    .chain(),
+                    .chain()
+                    // 布阵会读写 `Roster`，而容量是派生量：整条链排在 `Derive`
+                    // 之后执行，玩家点下去的那一刻看到的容量一定是最新的。
+                    .in_set(crate::state::SimSet::Input),
             );
     }
 }
@@ -839,7 +842,7 @@ fn auto_deploy(
     mut commands: Commands,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
-    if std::env::var("TOG_AUTO_DEPLOY").is_err() || *state.get() != AppState::Ready {
+    if !crate::flags::get().auto_deploy || *state.get() != AppState::Ready {
         return;
     }
     // `TOG_AUTO_DEPLOY_MAX=n`：最多只布 n 尊。
@@ -847,8 +850,8 @@ fn auto_deploy(
     // 用来量"少布阵"这条真实的失败路径——它是**唯一能自动制造一场败仗**的
     // 手段（`TOG_SIM_INPUT` 的脚本布几个是写死的），而神火、背水、
     // 重打这一整条分支在此之前没有任何自动化验证。
-    if let Ok(n) = std::env::var("TOG_AUTO_DEPLOY_MAX")
-        && roster.gods.len() >= n.trim().parse::<usize>().unwrap_or(usize::MAX)
+    if let Some(n) = crate::flags::get().auto_deploy_max
+        && roster.gods.len() >= n
     {
         return;
     }

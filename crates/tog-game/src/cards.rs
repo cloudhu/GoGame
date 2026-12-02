@@ -416,10 +416,13 @@ impl Plugin for CardPlugin {
             .add_systems(
                 Update,
                 (
-                    card_hotkeys,
-                    buy_pilot_xp,
-                    sync_talent_effects,
-                    sync_roster_capacity,
+                    // 买卡 / 买经验读的是 `Sync` 刚写好的刷新价与手牌格，
+                    // 所以它们排在同一组里，顺序由 `FlowPlugin` 的
+                    // `configure_sets(Update, (Derive, Input).chain())` 统一声明。
+                    card_hotkeys.in_set(crate::state::SimSet::Input),
+                    buy_pilot_xp.in_set(crate::state::SimSet::Input),
+                    sync_talent_effects.in_set(crate::state::SimSet::Derive),
+                    sync_roster_capacity.in_set(crate::state::SimSet::Derive),
                     refresh_card_ui,
                     sync_selection,
                     tick_toast,
@@ -612,7 +615,10 @@ fn init_cards(mut commands: Commands, data: Res<GameData>) {
         per_turn: cfg.per_turn,
         reroll_cost: cfg.reroll_cost,
     });
-    commands.insert_resource(Pilot::from_config(&data.config));
+    // `Pilot` 不在这里插：它由 `main` 在构建 App 时插入，早于一切系统。
+    // 放在 `PreStartup` 的话，`build_roster`（同样在 `PreStartup`，另一个插件）
+    // 读不读得到它取决于调度顺序——这就是 `Roster::from_config` 曾经
+    // 自己再造一个棋手的原因。
     commands.insert_resource(Toast::default());
 
     println!(

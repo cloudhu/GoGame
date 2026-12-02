@@ -257,13 +257,14 @@ impl Pilot {
         let tier = offer.tier;
         // 配置里查不到这张：说明 id 的来源与 `pilot.ron` 脱节了。
         // 这种时候**不能**默默把 offer 弹掉——那等于白送一次升级。
-        let cfg = config
-            .pilot
-            .talents
-            .items
-            .iter()
-            .find(|t| t.id == id)
-            .unwrap_or_else(|| panic!("天赋 id「{id}」不在 pilot.ron（候选池从哪里来的？）"));
+        //
+        // 也不 panic：候选池里的 id 全部来自 `talents.items`，所以这条分支
+        // 在构造上不可达；真被触发只可能是有人手改了 `offers`。
+        // 一行日志 + 不弹队首，玩家还能选另外两张，而游戏不会闪退。
+        let Some(cfg) = config.pilot.talents.items.iter().find(|t| t.id == id) else {
+            println!("! 天赋 id「{id}」不在 pilot.ron：这张候选跳过（队首未弹出）");
+            return None;
+        };
         let picked = PickedTalent {
             id: id.clone(),
             name: cfg.name.clone(),

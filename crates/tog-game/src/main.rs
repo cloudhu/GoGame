@@ -31,6 +31,7 @@ mod board;
 mod cards;
 mod data;
 mod deploy;
+mod flags;
 mod gear;
 mod hud;
 mod input_sim;
@@ -62,6 +63,20 @@ fn main() -> AppExit {
     };
     println!("✔ 配置就绪：{}", data.summary());
 
+    // 棋手在**构建 App 时**就落位，而不是等到 `PreStartup`。
+    //
+    // 它是人口、商店阶位、天赋三条链的源头，而 `build_roster`（`PreStartup`）
+    // 一上来就要读它算容量。挂在某个 `PreStartup` 系统里插入的话，
+    // "插的人"和"读的人"谁先跑就变成了调度器的事——`Roster::from_config`
+    // 曾经因此自己再造一个棋手。
+    let pilot = pilot::Pilot::from_config(&data.config);
+    println!(
+        "棋手：{} Lv{} · 人口上限 {}",
+        pilot.name(&data.config),
+        pilot.level(),
+        pilot.deploy_cap(&data.config)
+    );
+
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
@@ -76,6 +91,7 @@ fn main() -> AppExit {
         .add_plugins(MeshPickingPlugin)
         .insert_resource(ClearColor(Color::srgb(0.04, 0.05, 0.08)))
         .insert_resource(data)
+        .insert_resource(pilot)
         .add_plugins((
             BootstrapPlugin,
             BoardPlugin,

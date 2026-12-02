@@ -55,6 +55,25 @@ pub enum TurnPhase {
     Resolved,
 }
 
+/// 输入与派生状态的执行顺序。
+///
+/// # 为什么要成集，而不是各插件自己 `.after()`
+///
+/// `sync_roster_capacity` 写 `Roster.capacity`，而 `handle_input`
+/// （`board.rs`）与 `handle_play_requests`（`deploy.rs`）读 `Roster`。
+/// 它们都在 `Update`：冲突访问让调度器必须串行执行，但**顺序由它自己决定**，
+/// 编译期不报、运行期看心情。症状是"升级那一刻点第 4 个格子偶尔没反应"——
+/// 容量刷新输给了那一帧的点击，再点一次又好了。
+///
+/// `.chain()` 把"派生 → 消费"变成一条显式事实，而不是一条概率。
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SimSet {
+    /// 从配置 / 棋手 / 等级**派生**出来的状态：人口、刷新价、每波香火。
+    Derive,
+    /// 读玩家输入，消费 `Derive` 的结果。
+    Input,
+}
+
 /// 战斗推进的时间尺度。
 ///
 /// 逻辑帧是 60Hz（`combat.ron` 的 `tick_hz`），实时播放一局要十几秒。
@@ -150,13 +169,23 @@ impl Plugin for FlowPlugin {
             .add_sub_state::<TurnPhase>()
             .init_resource::<BattleLog>()
             .init_resource::<AutoFlow>()
+            // 派生状态一律先于输入结算。这一行是全局唯一的顺序声明，
+            // 各插件只负责把自己的系统放进正确的集合里。
+            .configure_sets(Update, (SimSet::Derive, SimSet::Input).chain())
             .add_systems(OnEnter(AppState::Battle), begin_battle)
             .add_systems(OnEnter(TurnPhase::Resolved), settle_battle)
             .add_systems(OnExit(AppState::Battle), cleanup_battle)
             .add_systems(Update, advance_battle.run_if(in_state(TurnPhase::Running)))
             // 不挂 run_if：`in_state(A).or(in_state(B))` 需要一个组合子，
             // 而"在系统里查一次状态"的成本比维持两条运行条件更低、更难写错。
-            .add_systems(Update, (flow_hotkeys, auto_advance, restart_run))
+            .add_systems(
+                Update,
+                (
+                    flow_hotkeys.in_set(SimSet::Input),
+                    auto_advance,
+                    restart_run,
+                ),
+            )
             // 开发期直通：设了 `TOG_AUTOBATTLE` 就跳过整备直接开打。
             // 没有它，截图验证"战斗中的 HUD"就得靠人手按空格——自动化不了。
             .add_systems(Startup, autostart_battle);
@@ -247,7 +276,7 @@ fn restart_run(
     // `TOG_AUTO_RESTART` 是给"这一局打完再重开看看"用的：`R` 是键盘，
     // 而 `TOG_SIM_INPUT` 只能合成鼠标事件——重开于是成了唯一没法自动跑到的动作，
     // 而它恰好是最容易"只清了一半"的地方。
-    let asked = keys.just_pressed(KeyCode::KeyR) || std::env::var("TOG_AUTO_RESTART").is_ok();
+    let asked = keys.just_pressed(KeyCode::KeyR) || crate::flags::get().auto_restart;
     if *state.get() != AppState::RunOver || !asked {
         return;
     }
@@ -315,8 +344,8 @@ fn auto_advance(
     mut timer: ResMut<AutoFlow>,
     mut next: ResMut<NextState<AppState>>,
 ) {
-    let flow = std::env::var("TOG_AUTOFLOW").is_ok();
-    let play = std::env::var("TOG_AUTOPLAY").is_ok();
+    let flow = crate::flags::get().autoflow;
+    let play = crate::flags::get().autoplay;
     if !flow && !play {
         return;
     }
@@ -465,11 +494,17 @@ fn begin_battle(
         // 每尊神用自己的原型换算：**同一个 PV，不同的形状**。
         // 战士把 PV 摊成攻+血+防，法师全压在法强上——所以"6 尊神数值不同"
         // 不需要 6 套数值表，只需要 6 个原型向量。
-        let proto = data
-            .config
-            .combat
-            .prototype_model(god.proto)
-            .unwrap_or_else(|| panic!("原型 {:?} 不在 combat.ron", god.proto));
+        let Some(proto) = data.config.combat.prototype_model(god.proto) else {
+            // 走到这里说明 `combat.ron` 与 `factions.ron` 对不上，而
+            // `Config::validate` 本应拦住。运行期不 panic：此刻还没 spawn
+            // 任何实体（敌人阵列在后面），退回整备是干净的一步。
+            // 崩溃会把"少配一个原型"变成"窗口闪退"，而归因信息只剩一行 backtrace。
+            let msg = format!("原型 {:?} 不在 combat.ron，本波中止", god.proto);
+            log.push(format!("! {msg}"));
+            println!("! {msg}");
+            next.set(AppState::Ready);
+            return;
+        };
         // 装备在这一步一次性写进属性，**不进战斗循环**。
         // 整场不变的东西没有理由每帧重算；更重要的是这样 `combat::step` 里
         // 那些 `attacker.stats.atk_speed` 的读取一行都不用改，分流点保持只有一处。

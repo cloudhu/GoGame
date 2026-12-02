@@ -72,9 +72,15 @@ impl Plugin for HudPlugin {
             .add_systems(
                 Update,
                 (
-                    refresh_hud,
-                    refresh_talent_panel.after(refresh_hud),
-                    pick_talent_keys.after(refresh_talent_panel),
+                    // 只在与 HUD 有关的数据变过时才重画。交战中例外（见 `hud_dirty`）：
+                    // 状态行里挂着实时的 elapsed 与血线。
+                    refresh_hud.run_if(hud_dirty),
+                    refresh_talent_panel
+                        .after(refresh_hud)
+                        .run_if(resource_changed::<crate::pilot::Pilot>),
+                    pick_talent_keys
+                        .after(refresh_talent_panel)
+                        .in_set(crate::state::SimSet::Input),
                     probe_ui,
                 ),
             );
@@ -108,6 +114,29 @@ enum HudSlot {
 }
 
 impl HudSlot {
+    /// 变体总数。
+    ///
+    /// 缓存数组与 `probe_ui` 的 `Local` 都按它定长。这两个长度以前是手写的
+    /// （一个 8、一个 6），于是 `probe_ui` 在 `Battle` / `Enemy` 上越界崩了一次——
+    /// **同一个枚举的长度写了两遍，就一定会有一遍是旧的**。
+    const COUNT: usize = 8;
+
+    /// 全部变体，顺序即 [`Self::index`] 的返回值。
+    ///
+    /// 只给测试用：生产路径不需要遍历槽位，而它存在的意义是让
+    /// `槽位表覆盖全部变体且下标连续` 有一份**手写清单**可以去对。
+    #[cfg(test)]
+    const ALL: [Self; Self::COUNT] = [
+        Self::Status,
+        Self::Hint,
+        Self::Title,
+        Self::Card,
+        Self::Roster,
+        Self::Log,
+        Self::Battle,
+        Self::Enemy,
+    ];
+
     /// 缓存下标。顺序与 [`HudCache`] 对齐。
     fn index(self) -> usize {
         match self {
@@ -125,7 +154,7 @@ impl HudSlot {
 
 /// 上一帧写进 UI 的文本。内容没变就不写——重写会触发整段文本重排。
 #[derive(Resource, Default)]
-struct HudCache([String; 8]);
+struct HudCache([String; HudSlot::COUNT]);
 
 /// 文本样式。字号用 `FontSize::Px`，颜色单独给 `TextColor`。
 pub(crate) fn text_style(size: f32, color: Color) -> (TextFont, TextColor) {
@@ -346,10 +375,11 @@ fn pick_talent_keys(
 }
 
 /// 无人值守模式：自动选天赋。
+///
+/// 判据在 `flags.rs` 里，因为它一次读三个环境变量，而本函数挂在每帧都会跑的
+/// 系统上（有待选时每帧调一次）。
 fn auto_talent() -> bool {
-    std::env::var("TOG_AUTO_TALENT").is_ok()
-        || std::env::var("TOG_AUTOPLAY").is_ok()
-        || std::env::var("TOG_SIM_INPUT").is_ok()
+    crate::flags::get().auto_talent
 }
 
 fn setup_hud(mut commands: Commands) {
@@ -540,6 +570,42 @@ fn click_battle(
         return;
     }
     next.set(AppState::Battle);
+}
+
+/// HUD 什么时候需要重画。
+///
+/// # 为什么不能"有变化才跑"
+///
+/// `refresh_hud` 每帧要拼 8 段字符串（全队名单里每尊还要 `pad_display` 一次），
+/// 而缓存只挡住了**写入** `Text`、没挡住**构造**。`Ready` 是玩家停留最久的
+/// 状态，空闲时这份构造每秒白跑 60 遍——而它换来的只是"跟上一帧比一次字符串"。
+///
+/// # 交战中为什么必须每帧跑
+///
+/// 状态行里挂着 `elapsed` 与血线百分比，这两个数每帧都在变。
+/// 判据放在这里而不是拆成六个 `run_if`：条件只有一个入口，
+/// 漏判的后果是"HUD 卡住不动"，而漏判一处的地方只有一个。
+fn hud_dirty(
+    state: Res<State<AppState>>,
+    phase: Option<Res<State<TurnPhase>>>,
+    roster: Res<Roster>,
+    log: Res<BattleLog>,
+    gear: Option<Res<GearPool>>,
+    session: Option<Res<BattleSession>>,
+    run: Option<Res<crate::run::Session>>,
+) -> bool {
+    if *state.get() == AppState::Battle {
+        return true;
+    }
+    // 进出战斗时 `BattleSession` 会被插入/移除，而那一刻状态一定也变了，
+    // 所以不必单独记"这个资源刚才在不在"。
+    state.is_changed()
+        || phase.as_ref().is_some_and(|p| p.is_changed())
+        || roster.is_changed()
+        || log.is_changed()
+        || gear.as_ref().is_some_and(|g| g.is_changed())
+        || session.as_ref().is_some_and(|s| s.is_changed())
+        || run.as_ref().is_some_and(|r| r.is_changed())
 }
 
 /// 每帧重建六个格子的文本，内容没变就不写。
@@ -752,8 +818,11 @@ fn refresh_hud(
         if cache.0[i] == fresh[i] {
             continue;
         }
+        // 两份数据一次拷贝：`text.0` 需要的是自己的一份 `String`，
+        // 缓存需要的也是。原先 `fresh[i].clone()` 多分配了一次，
+        // 而 `clone_from` 会复用已有缓冲——这里已经是热路径了。
         cache.0[i].clone_from(&fresh[i]);
-        text.0 = fresh[i].clone();
+        text.0.clone_from(&cache.0[i]);
     }
 }
 
@@ -872,9 +941,9 @@ const LOG_VISUAL_LINES: usize = 22;
 /// 这类偏差靠截图只能估，靠数字才能定方案——所以让它能被量。
 fn probe_ui(
     q: Query<(&HudSlot, &ComputedNode, &TextLayoutInfo)>,
-    mut last: Local<[Option<(f32, f32)>; 6]>,
+    mut last: Local<[Option<(f32, f32)>; HudSlot::COUNT]>,
 ) {
-    if std::env::var("TOG_UI_DEBUG").is_err() {
+    if !crate::flags::get().ui_debug {
         return;
     }
     for (slot, node, layout) in &q {
@@ -891,5 +960,34 @@ fn probe_ui(
             now.1,
             layout.glyphs.len()
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `ALL` 必须覆盖全部变体，且顺序与 `index()` 一致。
+    ///
+    /// 这条钉的是一个真实崩过的位置：`probe_ui` 的 `Local` 数组长度写的是 6，
+    /// 而 `HudSlot` 有 8 个变体——`Battle` / `Enemy` 一进来就
+    /// `index out of bounds`。长度现在从 `COUNT` 推出来，这段断言负责保证
+    /// `COUNT` 本身没有跟着变体数脱节。
+    #[test]
+    fn 槽位表覆盖全部变体且下标连续() {
+        assert_eq!(
+            HudSlot::ALL.len(),
+            HudSlot::COUNT,
+            "COUNT 与 ALL 长度不一致"
+        );
+        for (i, slot) in HudSlot::ALL.iter().enumerate() {
+            assert_eq!(slot.index(), i, "{slot:?} 的 index 与 ALL 的顺序不一致");
+        }
+        // 八个槽位都要有独立的缓存格：`HudCache` 与 `probe_ui` 都按 COUNT 定长。
+        let mut seen = [false; HudSlot::COUNT];
+        for slot in HudSlot::ALL {
+            assert!(!seen[slot.index()], "{slot:?} 的下标重复");
+            seen[slot.index()] = true;
+        }
     }
 }
