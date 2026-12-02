@@ -302,7 +302,7 @@ impl MergeBook {
 /// 队伍状态。整备阶段唯一的可变输入。
 ///
 /// # 容量为什么在 Roster 上
-/// `rooms.board.max_deployed` 是平衡数值（配置），但"还能不能再上一尊"这个判定
+/// `rooms.board` 给的是几何（有没有格子），"还能不能再上一尊"这个判定
 /// 属于阵容自己的不变量。放在资源里，测试可以构造一个容量 2 的 Roster 直接验证拒绝路径，
 /// 不必拉起一个 App 读配置。
 #[derive(Resource)]
@@ -351,6 +351,19 @@ impl Roster {
     #[must_use]
     pub fn has_room(&self) -> bool {
         self.gods.len() < self.capacity
+    }
+
+    /// 改容量：**只改上限，不动在场单位**。
+    ///
+    /// 这是"人口可以被负修正减少"的落点。规则只有一条但很关键：
+    /// 缩容量时**不踢人**——已经在场的单位不动，`has_room()` 自然为假，
+    /// 玩家撤到不超编之前无法再上阵。
+    ///
+    /// 为什么不是"缩小时随机踢掉多出来的"：那会让玩家在某一帧里凭空少一个人，
+    /// 而且找不到原因（`sync_roster_capacity` 的旧注释正是怕这个，
+    /// 于是选择了"永不缩"，结果所有负修正静默失效）。
+    pub fn set_capacity(&mut self, capacity: usize) {
+        self.capacity = capacity;
     }
 
     /// 上阵。返回新 id；位置被占或已满时返回 `None`。
@@ -404,20 +417,17 @@ impl Roster {
     pub fn from_config(config: &Config) -> Self {
         let demo = std::env::var("TOG_DEMO_LEVELS").is_ok();
 
-        // 人口上限 = min(棋盘格数, 棋手等级给的）。
+        // 人口上限 = `Pilot::deploy_cap`——**唯一真源**。
         //
-        // Lv1 是 3：起手三张牌正好放得下，**多一张都放不下**。
-        // 这是设计要的那个压力——想多上一位，先花体力把棋手抬上去
-        // （`docs/16 §1.2` 的人口列）。直接取棋盘格数（6）等于说"开局就能上满"，
-        // 棋手等级在游戏里无处落脚。
+        // 以前这里自己算一遍（`min(等级表, max_deployed)`），于是"容量"有两个实现：
+        // 装配时一份、升级时另一份，而两份都不认识天赋与铭文的修正。
+        // 现在两边都调同一个函数，修正加进去之后不会出现"升级时涨了、重开又没了"。
         //
-        // 演示态放开到棋盘满格：要给六个质变档位各摆一尊。
-        let pilot_lv = crate::pilot::demo_level().unwrap_or(1);
-        let board_max = usize::from(config.rooms.board.max_deployed);
+        // 演示态放开到几何上限：要给各质变档位各摆一尊。
         let capacity = if demo {
-            board_max
+            usize::from(config.rooms.board.geometric_capacity())
         } else {
-            usize::from(config.pilot.level(pilot_lv).deploy_cap).min(board_max)
+            usize::from(crate::pilot::Pilot::from_config(config).deploy_cap(config))
         };
 
         let mut roster = Self {
@@ -1445,5 +1455,71 @@ mod tests {
             assert!(target < seat, "红方应朝 z 减小的方向推进");
             assert!(seat - target <= CELL + RIVER, "一步不该超过一格加河宽");
         }
+    }
+
+    fn god_at(id: u32, row: u8, col: u8) -> GodEntry {
+        GodEntry {
+            id,
+            name: format!("试{id}"),
+            pantheon: PantheonView {
+                id: "Metal".to_string(),
+                name: "金".to_string(),
+                color: Color::WHITE,
+                is_neutral: false,
+            },
+            proto: tog_config::combat::ProtoKeyCfg::Warrior,
+            level: 1,
+            merges: 0,
+            awake: false,
+            rank: 1,
+            art: tog_core::Art::Cleave,
+            row,
+            col,
+        }
+    }
+
+    /// **缩上限不踢人**：容量可以因为棋手/铭文的负修正变小，但已在场的单位不动。
+    ///
+    /// `sync_roster_capacity` 原来只放大，理由是"不能凭空少一个人"。担心是对的，
+    /// 结论错了：只放大等于让所有负修正静默失效（`docs/19 §12.6`）。
+    /// 正确的行为是——改上限、不动人、超编时禁止继续上阵。
+    #[test]
+    fn 容量缩小时不踢人但禁止再上阵() {
+        let mut roster = Roster::empty(3);
+        for (i, (row, col)) in [(0, 3), (0, 4), (1, 2)].into_iter().enumerate() {
+            let id = u32::try_from(i).unwrap();
+            assert!(roster.deploy(god_at(id, row, col)).is_some());
+        }
+        assert!(!roster.has_room(), "三尊上满后不该还有空位");
+
+        roster.set_capacity(2);
+        assert_eq!(roster.gods.len(), 3, "缩容量不得把单位踢下去");
+        assert!(!roster.has_room(), "超编时应禁止继续上阵，而不是允许再上");
+    }
+
+    /// 容量能到 9，而棋盘只有 8 列——**同列重叠从"选择"变成"算术"**。
+    ///
+    /// 这是人口超过列数后唯一新增的战术层：9 尊里必有两尊共列，
+    /// 而 `pick_target` 是按列选目标的，所以"集火"从此不可避免。
+    /// 这条测试钉的是这个前提本身（8 列 < 9 尊），不是散列算法。
+    #[test]
+    fn 九尊在八列上必有一列两人() {
+        let s = shape();
+        assert_eq!(s.cols, 8);
+        let mut roster = Roster::empty(9);
+        // 前排铺满 8 列，再在最后一列叠一尊。
+        for col in 0..8u8 {
+            let id = u32::from(col);
+            assert!(roster.deploy(god_at(id, 0, col)).is_some());
+        }
+        assert!(
+            roster.deploy(god_at(99, 1, 7)).is_some(),
+            "容量 9 时第九尊必须放得下"
+        );
+        let stacked = roster.gods.iter().filter(|g| g.col == 7).count();
+        assert_eq!(
+            stacked, 2,
+            "9 尊在 8 列上必然有一列两人——同列集火从此不可避免"
+        );
     }
 }

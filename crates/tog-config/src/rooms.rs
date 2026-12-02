@@ -204,17 +204,40 @@ pub struct TotemCfg {
     pub no_penalty_on_mismatch: bool,
 }
 
-/// 九宫阵位。
+/// 战场几何。
+///
+/// # 为什么这里**没有**"最大上阵数"这个字段
+///
+/// 曾经有：`max_deployed: 6`。它被当成"设计允不允许上 7 个人"来用，
+/// 于是任何一个 `+人口` 的天赋都会被 `capacity = min(deploy_cap, max_deployed)`
+/// 静默吞掉，而且 `min()` 不报错、不留痕。
+///
+/// 上阵上限不是一个设计常数：天赋、棋手技能、铭文、效果牌都能改它
+/// （`docs/19 §12`）。棋盘能回答的只有一件事——**有没有格子**。
+/// 所以这里只留几何，容量由 [`BoardCfg::geometric_capacity`] 推出来。
 #[derive(Debug, Clone, Deserialize)]
 pub struct BoardCfg {
-    /// 行数。
+    /// 行数（含双方半场，河界不占行）。
     pub rows: u8,
     /// 列数。
     pub cols: u8,
-    /// 最大上阵数。
-    pub max_deployed: u8,
     /// 前/中/后排承伤权重（长度必须为 3）。
     pub row_hit_weight: Vec<f32>,
+}
+
+impl BoardCfg {
+    /// 单边可站的格子数——容量的**硬上界**。
+    ///
+    /// 取 `(rows / 2) * cols`，与游戏层 `BoardShape::rows_per_side` 同一口径
+    /// （奇数行向下取整，多出来的一行算远端）。
+    ///
+    /// 它回答的是"物理上放不放得下"，不是"设计上该不该放到这么多"。
+    /// 后者由基础阶梯与修正项的配平负责（`docs/19 §12.5`）。
+    #[must_use]
+    pub fn geometric_capacity(&self) -> u8 {
+        let per_side = (self.rows / 2).max(1);
+        per_side.saturating_mul(self.cols)
+    }
 }
 
 /// 时间预算（CI 断言用）。

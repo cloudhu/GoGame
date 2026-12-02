@@ -163,7 +163,12 @@ fn 棋盘尺寸来自配置而不是代码() {
     let c = config();
     assert_eq!(c.rooms.board.rows, 8);
     assert_eq!(c.rooms.board.cols, 8);
-    assert_eq!(c.rooms.board.max_deployed, 6);
+    // 【S2】棋盘只回答"有没有格子"：单边 `rows/2 × cols` = 4×8 = 32。
+    //
+    // 以前这里断言的是 `max_deployed == 6`。那个 6 被当成"设计上阵上限"用，
+    // 于是任何 `+人口` 的修正都会被 `min()` 静默吞掉（docs/19 §12.2 ③）。
+    // 现在容量由 `clamp(基础 + Σ修正, 1, 几何)` 算，棋盘只出上界。
+    assert_eq!(c.rooms.board.geometric_capacity(), 32);
 
     // 河界夹在两个半场之间、不占格子，所以行数必须是偶数，
     // 否则会有一整行卡在河中间，红蓝两半也就不等大了。
@@ -1205,14 +1210,22 @@ fn 全队槽位必须真能构成取舍() {
         usize::from(s.per_team) >= 1,
         "全队槽位为 0 会让整个装备系统静默失效"
     );
-    // 上界：人头装得下的量。写 18 的第二条理由是它超过 6 尊神 × 3 槽没有意义。
-    let cap = u32::from(s.per_god) * u32::from(c.rooms.board.max_deployed);
+    // 上界：人头装得下的量。取**基础**人口顶格（6），不取几何容量（32）——
+    // 用 32 × 3 = 96 等于把这条守卫废掉，而 `per_team` 的目标值在 docs/04 §4.3。
+    let deploy_max = c
+        .pilot
+        .levels
+        .iter()
+        .map(|l| l.deploy_cap)
+        .max()
+        .expect("有等级表");
+    let cap = u32::from(s.per_god) * u32::from(deploy_max);
     assert!(
         u32::from(s.per_team) <= cap,
-        "全队 {} 槽超过「每神 {} × 上阵上限 {}」= {cap}",
+        "全队 {} 槽超过「每神 {} × 基础上阵上限 {}」= {cap}",
         s.per_team,
         s.per_god,
-        c.rooms.board.max_deployed
+        deploy_max
     );
 }
 
@@ -1604,12 +1617,52 @@ fn 五行羁绊的三档在设计区间内() {
     assert!((tog_core::resonance_mult(5, &tiers) - 1.12).abs() < 1e-6);
     assert!((tog_core::resonance_mult(7, &tiers) - 1.20).abs() < 1e-6);
 
-    // 7 人档在 S1 是**结构性不可达**的（人口上限 6、每行只有 6 尊），
-    // 这一条把那个事实写死，免得后来的人以为"没测过"是疏忽。
-    let cap = u32::from(c.pilot.levels.last().expect("有满级").deploy_cap);
+    // 7 人档不是"不可达"，而是**要投资才够得着**：
+    // 基础顶格 6 到不了 7，天赋树的阵位扩展才把人数推上去。
+    // 这一条同时钉住两件事——
+    //   · 基础不许偷偷涨到 7（否则第三档变免费，`+人口` 天赋当场失去价值）；
+    //   · 修正确实能推到 7 以上（否则第三档是死配置，与 U6 同一个病）。
+    let base = c.pilot.levels.last().expect("有满级").deploy_cap;
+    assert_eq!(
+        base, 6,
+        "基础人口顶格应是 6：再往上要靠修正，不能白送（docs/19 §12.7 方案 A）"
+    );
+    let geo = c.rooms.board.geometric_capacity();
+    let invested = tog_config::pilot::effective_capacity(base, [1, 1, 1], geo);
+    assert_eq!(
+        invested, 9,
+        "基础 6 + 天赋树三格 = 9——这是设计案里\"有的棋手能到 9 人\"的那条线"
+    );
     assert!(
-        cap < 7,
-        "人口上限已经到 {cap}，7 人档变成可达——docs/19 §7 U6 可以销账，但必须同时补实测"
+        invested >= 7,
+        "修正后仍然够不到 7，第三档羁绊就是死配置"
+    );
+
+    // 配置里真的存在这些正修正，不是测试里凭空写的 [1,1,1]。
+    // 正修正总数 = 天赋树 3 格 + 符文「兵符」1 格 = 4，顶到 10 人。
+    let talent_slots = c
+        .meta
+        .branches
+        .iter()
+        .flat_map(|b| &b.nodes)
+        .filter_map(|n| n.effect.deploy_delta())
+        .filter(|d| *d > 0)
+        .count() as i32;
+    let rune_slots = c
+        .meta
+        .runes
+        .iter()
+        .filter_map(|r| r.effect.deploy_delta())
+        .filter(|d| *d > 0)
+        .count() as i32;
+    assert_eq!(
+        talent_slots + rune_slots,
+        4,
+        "正修正共 4 格（天赋 3 + 符文 1）；改这个数等于改人口上限的可达峰值"
+    );
+    assert!(
+        i32::from(base) + talent_slots + rune_slots <= i32::from(geo),
+        "满配人口超过几何容量，多出来的位子放不下"
     );
 }
 
@@ -1877,5 +1930,72 @@ fn 敌人五行跟着房走而不是跟着局走() {
         c.enemies.room_element(99),
         None,
         "未知房号应当是 None 而不是 panic"
+    );
+}
+
+/// 人口是**表达式**，不是常数：`clamp(基础 + Σ修正, 1, 几何上限)`。
+///
+/// 这一条的存在理由：这条轴曾经定义了三处效果类型（`PilotEffect::DeployCap`、
+/// `MetaEffect::GrantDeploySlot`、`TradeDeploySlotForStamina`），却**没有一个消费者**——
+/// `Pilot::deploy_cap` 只是一行查表。后果不是"少一个功能"，是祭司这个棋手是纯收益：
+/// 配置标价"人口 −1"，实拿"起手 +3 体力、每波 +1"，那一格从来没扣过。
+///
+/// 所以这里同时验三件事：修正真的生效、两端真的被夹住、几何上界不是 6 也不是 8。
+#[test]
+fn 人口是表达式且两端被夹住() {
+    let c = config();
+    let base = c.pilot.levels.last().expect("有满级").deploy_cap;
+    let geo = c.rooms.board.geometric_capacity();
+
+    // ① 祭司的 −1 必须真的扣掉一格。满级 6 → 5。
+    let priest = c
+        .pilot
+        .pilots
+        .iter()
+        .find(|p| p.name == "祭司")
+        .expect("配置里应有祭司");
+    let priest_mods: Vec<i8> = priest.deploy_mods().into_iter().map(|(_, d)| d).collect();
+    assert_eq!(priest_mods, vec![-1], "祭司的代价应恰好是人口 −1");
+    assert_eq!(
+        tog_config::pilot::effective_capacity(base, priest_mods.iter().copied(), geo),
+        5,
+        "满级 6 被祭司扣成 5——这条以前从来没生效过"
+    );
+
+    // ①-b 祭司真正的代价不是"少一份战力"，是**掉一个档位**。
+    // 人多不加战力（god_pv 除以人数），所以那一格的痛点在羁绊：
+    // 满级 5 席够得着第二档（5），永远够不着第三档（7）。
+    let tier3 = c
+        .factions
+        .resonance
+        .tiers
+        .last()
+        .expect("有三档")
+        .count;
+    assert!(
+        base - 1 < tier3,
+        "祭司满级 {}(=6-1) 席仍够到第三档（{tier3}），那它的代价就白写了",
+        base - 1
+    );
+
+    // ② 负修正不能把 Lv1 压到 0：3 − 1 = 2，仍然放得下。
+    assert_eq!(tog_config::pilot::effective_capacity(3, [-1], geo), 2);
+
+    // ③ 上界是几何的：修正堆到 30 也只会停在 32，不会溢出、也不会被某个常数截在 6。
+    assert_eq!(tog_config::pilot::effective_capacity(base, [30], geo), 32);
+
+    // ④ 下界是 1：任何负修正都不能让发牌直接死。
+    assert_eq!(tog_config::pilot::effective_capacity(1, [-9], geo), 1);
+
+    // ⑤ 默认棋手（苦行僧）的代价不碰人口：它不该动基线。
+    let ascetic = c
+        .pilot
+        .pilots
+        .iter()
+        .find(|p| p.name == "苦修者")
+        .expect("配置里应有苦修者");
+    assert!(
+        ascetic.deploy_mods().is_empty(),
+        "苦修者的人口修正应为空（它的代价是香火 −30%），否则默认量具的读数会自己漂"
     );
 }

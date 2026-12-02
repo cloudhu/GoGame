@@ -291,10 +291,14 @@ impl Config {
                     )));
                 }
             }
-            // 6 格棋盘是硬约束（`docs/01`）。人口超过格数 = 有格位永远用不上。
-            if lv.deploy_cap > 6 {
+            // 【S2】原来这里卡 6，注释引用 `docs/01`「6 格棋盘是硬约束」——
+            // 而 `docs/01` 里连"棋盘"两个字都没有，这个 6 没有出处。
+            // 棋盘能回答的只有"放不放得下"，所以上界换成几何格数（单边 4×8 = 32）。
+            // "设计上允不允许 9 个人"由修正项的配平负责，不由这里决定（docs/19 §12.5）。
+            let geo = self.rooms.board.geometric_capacity();
+            if lv.deploy_cap > geo {
                 return Err(ConfigError::Validation(format!(
-                    "Lv{} 的人口上限 {} 超过棋盘 6 格",
+                    "Lv{} 的人口基础上限 {} 超过棋盘几何容量 {geo}（单边 rows/2 × cols）",
                     lv.level, lv.deploy_cap
                 )));
             }
@@ -317,15 +321,49 @@ impl Config {
                 p.xp_per_wave
             )));
         }
-        // 起手与满级两端的值写死：它们是"最终能上几个人、能买到几阶"的答案，
-        // 中间怎么走可以调，两端不能悄悄漂移。
+        // 起手一端仍然写死 3：它是"开局只能上三尊"的锚，动它会整体前移节奏。
+        // 满级一端不再写死 6 —— 基础到 6，修正再往上加（天赋树 B2/B5/B7 各 +1 → 9）。
+        // 把它写成 6 等于宣布"人口是常数"，而它本来就是可以被投资改的变量（docs/19 §12.5）。
         let first = &p.levels[0];
         let last = &p.levels[p.levels.len() - 1];
-        if first.deploy_cap != 3 || last.deploy_cap != 6 {
+        if first.deploy_cap != 3 {
             return Err(ConfigError::Validation(format!(
-                "人口上限应从 3 到 6，实际 {} → {}",
-                first.deploy_cap, last.deploy_cap
+                "Lv1 的人口基础应为 3，实际 {}——起手三尊是节奏锚，不是可调项",
+                first.deploy_cap
             )));
+        }
+        if last.deploy_cap < 5 {
+            return Err(ConfigError::Validation(format!(
+                "满级的人口基础只有 {}，应 ≥ 5——低于这个数，中期凑三人羁绊就没有余量",
+                last.deploy_cap
+            )));
+        }
+        // 每条棋手线的有效容量都要落在 [1, geo]。
+        //
+        // 放在加载期而不是只靠运行时 clamp：clamp 会把配置错误**静默吞掉**，
+        // 玩家只看到"人口不对"，看不到是哪条配置写坏了。
+        let geo = i32::from(self.rooms.board.geometric_capacity());
+        let base_max = i32::from(last.deploy_cap);
+        for pilot in &p.pilots {
+            let mods: Vec<i32> = pilot
+                .deploy_mods()
+                .into_iter()
+                .map(|(_, d)| i32::from(d))
+                .collect();
+            let up: i32 = base_max + mods.iter().filter(|d| **d > 0).sum::<i32>();
+            let down: i32 = base_max + mods.iter().filter(|d| **d < 0).sum::<i32>();
+            if up > geo {
+                return Err(ConfigError::Validation(format!(
+                    "棋手「{}」满级人口 {up} 超过棋盘几何容量 {geo}——多出来的格子放不下",
+                    pilot.name
+                )));
+            }
+            if down < 1 {
+                return Err(ConfigError::Validation(format!(
+                    "棋手「{}」的负修正把人压到 {down}，人口必须 ≥ 1，否则一张牌都放不下",
+                    pilot.name
+                )));
+            }
         }
         if first.rank_cap != 2 || last.rank_cap != 5 {
             return Err(ConfigError::Validation(format!(
@@ -816,7 +854,18 @@ impl Config {
         // 结构里缺这个数会导致"6 神各 3 槽 = 18 个位置配 20 件库存"，
         // 那时取舍与量具同时失效。它必须落在 (0, per_god × 上阵上限] 里。
         let slots = &self.equipment.slots;
-        let deploy_max = u32::from(self.rooms.board.max_deployed);
+        // 人头数取**基础**人口的顶格，不取几何容量（32）——
+        // 这条上界的意思是"人头装得下多少槽"，用 32 会把守卫直接废掉。
+        // 修正项（天赋 +3 → 9 人）会让实际人头更多，但这个上界本来就只是防呆，
+        // 不是"全队槽位的目标值"（目标值在 `per_team`，见 docs/04 §4.3）。
+        let deploy_max = u32::from(
+            self.pilot
+                .levels
+                .iter()
+                .map(|l| l.deploy_cap)
+                .max()
+                .unwrap_or(1),
+        );
         let cap = u32::from(slots.per_god) * deploy_max.max(1);
         if slots.per_team == 0 || u32::from(slots.per_team) > cap {
             return Err(ConfigError::Validation(format!(

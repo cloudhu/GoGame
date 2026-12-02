@@ -1844,13 +1844,22 @@ fn refresh_card_ui(
             // 棋手等级放在这里而不是单独开一块面板：它和体力是同一笔预算，
             // 分两块放会让玩家以为它们是两件事。
             CardUi::StaminaHint => (
-                format!(
-                    "下回合 +{} · {} Lv{}（人口 {}）",
-                    stamina.per_turn,
-                    pilot.name(&data.config),
-                    pilot.level(),
-                    pilot.deploy_cap(&data.config)
-                ),
+                {
+                    // 人口写成"6+3=9"而不是只写 9：玩家看到一个比等级表大的数，
+                    // 必须能当场归因到天赋/棋手上，否则会以为界面算错了。
+                    let (base, delta, real) = pilot.capacity_breakdown(&data.config);
+                    let pop = if delta == 0 {
+                        format!("人口 {real}")
+                    } else {
+                        format!("人口 {base}{delta:+}={real}")
+                    };
+                    format!(
+                        "下回合 +{} · {} Lv{}（{pop}）",
+                        stamina.per_turn,
+                        pilot.name(&data.config),
+                        pilot.level(),
+                    )
+                },
                 INK_DIM,
             ),
             CardUi::Toast => (
@@ -2124,19 +2133,47 @@ fn buy_pilot_xp(
     }
 }
 
-/// 阵容容量跟着棋手等级走。
+/// 阵容容量跟着棋手等级与人口修正走。
 ///
-/// 只放大不缩小：已经站在场上的单位不能因为"等级算错了"被踢下去——
-/// 那会让玩家在战斗中凭空少一个人，而找不到原因。
+/// # 为什么现在允许缩小
+///
+/// 原来只放大（`if cap > roster.capacity`），理由是"不能因为等级算错了把单位踢下去"。
+/// 那个担心是对的，但结论错了：容量既然可以被天赋/铭文**减**（祭司 `DeployCap(-1)`），
+/// 只放大等于让所有负修正失效——而失效是静默的，玩家只会觉得"这个棋手的代价好像不存在"。
+///
+/// 正确的做法是**缩上限不踢人**：
+/// - 已经在场的单位不动（不会凭空少一个人）
+/// - 场上人数 > 容量时，`has_room()` 自然为假，禁止继续上阵
+/// - 玩家自己撤到不超编为止，界面上的 `n/cap` 会把这件事说清楚
 fn sync_roster_capacity(
     mut roster: ResMut<crate::board::Roster>,
     pilot: Res<Pilot>,
     data: Res<GameData>,
 ) {
     let cap = usize::from(pilot.deploy_cap(&data.config));
-    if cap > roster.capacity {
-        roster.capacity = cap;
+    if cap == roster.capacity {
+        return;
+    }
+    let before = roster.capacity;
+    roster.set_capacity(cap);
+    if cap > before {
         println!("人口上限提升到 {cap}（棋手 Lv{}）", pilot.level());
+    } else {
+        let why: Vec<String> = pilot
+            .capacity_mods
+            .iter()
+            .map(|m| format!("{} {:+}", m.source, m.delta))
+            .collect();
+        println!(
+            "人口上限降到 {cap}（棋手 Lv{}，{}）：场上 {} 尊，撤到 {cap} 以内前无法再上阵",
+            pilot.level(),
+            if why.is_empty() {
+                "等级表".to_string()
+            } else {
+                why.join("、")
+            },
+            roster.gods.len()
+        );
     }
 }
 

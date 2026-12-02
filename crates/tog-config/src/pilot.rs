@@ -440,6 +440,33 @@ impl PilotEffect {
             Self::ReforgeFree => Axis::Reforge,
         }
     }
+
+    /// 这一条对人口上限的修正；不碰人口时返回 `None`。
+    ///
+    /// # 为什么要有这个访问器
+    ///
+    /// `DeployCap` 从 S0 就存在，但只被 [`Self::sign`] 与 [`Self::axis`] 读过——
+    /// 也就是说它只参与"代价/收益审计"，从来没有真的改过容量。
+    /// 症状是**祭司是纯收益**：配置标价"人口 −1"，实拿"起手 +3 体力、每波 +1"，
+    /// 那一格从来没扣过（详见 `docs/19 §12.6`）。
+    ///
+    /// 把"读人口修正"收敛成一个方法，是为了让新增效果**必须**在这里表态：
+    /// 漏写就编译不过（match 不穷尽），而不是静默地不生效。
+    #[must_use]
+    pub fn deploy_delta(self) -> Option<i8> {
+        match self {
+            Self::DeployCap(v) => Some(v),
+            // 其余七条与人口无关。写成显式列举而不是 `_ => None`：
+            // 将来加一条碰人口的效果时，编译器会在这里拦住我。
+            Self::FaithPct(_)
+            | Self::TagsPerGod(_)
+            | Self::StaminaStart(_)
+            | Self::StaminaPerTurn(_)
+            | Self::GearSlotsPerGod(_)
+            | Self::FreeSwapPerRoom(_)
+            | Self::ReforgeFree => None,
+        }
+    }
 }
 
 /// 一位棋手。
@@ -455,6 +482,25 @@ pub struct PilotCfg {
     pub gain: Vec<PilotEffect>,
     /// 一句话说明（界面用，须写出代价）。
     pub desc: String,
+}
+
+impl PilotCfg {
+    /// 这位棋手自带的全部人口修正（含代价与收益两侧）。
+    ///
+    /// 返回 `(来源, 增量)`：来源写"棋手名 + 键"，用于界面与日志——
+    /// 玩家只看到"人口 6"时无法判断是自己等级不够还是被棋手扣了一格，
+    /// 而这类"少一个位子却找不到原因"的体验，正是 `sync_roster_capacity`
+    /// 当初决定"只放大不缩小"的起因。把来源带上，才敢让它缩。
+    #[must_use]
+    pub fn deploy_mods(&self) -> Vec<(String, i8)> {
+        self.cost
+            .iter()
+            .chain(self.gain.iter())
+            .filter_map(|e| e.deploy_delta())
+            .filter(|d| *d != 0)
+            .map(|d| (format!("棋手·{}", self.name), d))
+            .collect()
+    }
 }
 
 // ══ 主动技 ════════════════════════════════════════════════
@@ -542,6 +588,34 @@ pub struct LevelCfg {
     pub rank_cap: u8,
     /// 该级是否给一次天赋三选一，以及给哪一档。
     pub talent_tier: Option<TalentTier>,
+}
+
+/// 有效人口上限：`clamp(基础 + Σ修正, 1, 几何上限)`。
+///
+/// # 三个分量各自回答什么
+///
+/// - **基础**来自等级表（`levels[].deploy_cap`），是"白送的部分"；
+/// - **修正**来自天赋 / 棋手技能 / 铭文 / 效果牌，可正可负；
+/// - **几何上限**来自棋盘（`BoardCfg::geometric_capacity`），只回答"放不放得下"。
+///
+/// # 为什么下界是 1 而不是 0
+///
+/// 0 会让发牌直接死：一张牌都放不下，玩家只能看着手牌。配置写错要能被夹住，
+/// 而不是把整局变成死局。
+///
+/// # 为什么上界是几何的
+///
+/// 超了就没有格子放，这是硬事实。"设计上允不允许 9 个人"是配平问题，
+/// 该由修正项的配平去管，不该由棋盘字段替设计做决定（`docs/19 §12.5`）。
+///
+/// 参数收 `IntoIterator<Item = i8>` 而不是切片：调用方手里的修正可能是
+/// `Vec<CapacityMod>` 的字段投影，也可能是配置效果的即时映射，两种都要能直接传。
+#[must_use]
+pub fn effective_capacity(base: u8, mods: impl IntoIterator<Item = i8>, geometric: u8) -> u8 {
+    let geo = i32::from(geometric.max(1));
+    let total = i32::from(base) + mods.into_iter().map(i32::from).sum::<i32>();
+    // clamp 之后必在 1..=geo（geo ≤ 255），`try_from` 只是把那条保证写成代码而不是注释。
+    u8::try_from(total.clamp(1, geo)).unwrap_or(1)
 }
 
 /// `pilot.ron` 根。

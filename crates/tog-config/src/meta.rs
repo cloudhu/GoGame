@@ -189,6 +189,28 @@ pub enum MetaEffect {
 }
 
 impl MetaEffect {
+    /// 这一条对人口上限的修正；不碰人口时返回 `None`。
+    ///
+    /// 与 `PilotEffect::deploy_delta` 同一形状、同一目的：把"读人口修正"
+    /// 收敛到一个入口，免得它继续只被代价审计读着、却从不真的改容量。
+    ///
+    /// 目前只有两条碰人口：`GrantDeploySlot`（天赋树/符文）与
+    /// `TradeDeploySlotForStamina`（铭文，祭司那条线）。
+    ///
+    /// # 为什么这里用 `_ => None` 而不是穷尽列举
+    ///
+    /// `MetaEffect` 有三十余个变体，穷尽列举会把这条方法变成一个必须同步维护的清单，
+    /// 而真正的防线是**契约测试**：`碰人口的效果都要能被这里读出来`
+    /// 逐条点名了这两条。新增一条碰人口的效果时，那条测试会先红。
+    #[must_use]
+    pub fn deploy_delta(self) -> Option<i8> {
+        match self {
+            Self::GrantDeploySlot(v) => Some(v),
+            Self::TradeDeploySlotForStamina { deploy, .. } => Some(deploy),
+            _ => None,
+        }
+    }
+
     /// 是否属于"铭文专用"那一组。
     ///
     /// 铭文只能用这八种，因为它们全部是成对的 trade 或技能改写，
