@@ -107,13 +107,75 @@ impl Session {
         // 与 `begin_battle` 同源：重打时这里显示的是折后的敌人。
         let enemy = self.run.enemy_pv().unwrap_or(wave.enemy_pv) as f32;
         let mine = team_pv(roster, rules, config);
+        // 敌方五行与 `begin_battle` 同一个来源（`enemies.ron` 按房打标签）。
+        // 面板与实战各查一次是安全的：它们是同一次纯函数查询，
+        // 不像"面板按公式算、实战按另一条公式算"那样会分叉。
+        let enemy_element = config.enemies.room_element(wave.room);
         Some(EnemyPreview {
             enemy_pv: enemy,
             team_pv: mine,
             verdict: Verdict::of(mine, enemy),
             resonance: resonance_label(roster, config),
+            element: enemy_element,
+            counter: counter_label(roster, enemy_element, config, rules),
         })
     }
+}
+
+/// 相克提示：我方哪几行在吃加成 / 吃亏。
+///
+/// # 为什么必须显示出来
+///
+/// 相克是 ±15% 的乘区，作用在每一次出手上，但它在战斗里**没有单独的提示**——
+/// 玩家看到的是血条掉得快一点或慢一点，而那个差别要跨好几场才能察觉。
+/// 面板上不写这一行，相克就退化成一个"配了但玩家学不会"的机制，
+/// 而"配了没人读"正是这一版被反复咬的那类洞。
+///
+/// 只列**已上阵**的行：手里没有木行牌的时候写"木 +15%"是在教玩家
+/// 去打一场他打不了的仗。没有相克关系（同属性、或敌人无五行）时返回空串，
+/// 调用方整行不显示——常驻面板上写"无相克"会让人以为那是个坏掉的开关。
+///
+/// 数值用 `rules.battle.elements`，与 `combat::element_mult` 同源：
+/// 这里写死 15% 而配置改成 20% 的话，面板会长期撒谎而测试不会红。
+fn counter_label(
+    roster: &Roster,
+    enemy: Option<tog_core::Element>,
+    config: &Config,
+    rules: &Rules,
+) -> String {
+    let Some(enemy) = enemy else {
+        return String::new();
+    };
+    let el = &rules.battle.elements;
+    let mut seen: Vec<&str> = Vec::new();
+    let mut parts: Vec<String> = Vec::new();
+    for god in &roster.gods {
+        let id = god.pantheon.id.as_str();
+        // 同一行站三尊只写一次：面板要回答"我这套阵容克不克他"，
+        // 不是"我有几个单位在克他"——后者是战力面板的事。
+        if seen.contains(&id) {
+            continue;
+        }
+        seen.push(id);
+        let Some(mine) = config.factions.element_of(id) else {
+            continue;
+        };
+        let name = config
+            .factions
+            .pantheons
+            .iter()
+            .find(|p| p.id == id)
+            .map_or(id, |p| p.name.as_str());
+        if mine.beats() == enemy {
+            parts.push(format!("{name}+{:.0}%", (el.advantage - 1.0) * 100.0));
+        } else if enemy.beats() == mine {
+            parts.push(format!("{name}-{:.0}%", (1.0 - el.disadvantage) * 100.0));
+        }
+    }
+    if parts.is_empty() {
+        return String::new();
+    }
+    format!("相克 {}", parts.join(" "))
 }
 
 /// 整备阶段展示的敌情。
@@ -125,8 +187,14 @@ pub struct EnemyPreview {
     pub team_pv: f32,
     /// 三档判定。
     pub verdict: Verdict,
-    /// 生效中的阵营共鸣，形如 `共鸣 儒×2 +10%`。没有时为空串。
+    /// 生效中的五行羁绊，形如 `羁绊 金×3 +6%`。没有时为空串。
     pub resonance: String,
+    /// 敌方五行。`None` = 这一房没有敌人（或没打标签）。
+    pub element: Option<tog_core::Element>,
+    /// 相克提示，形如 `相克 木+15% 水-10%`（**我方伤害**的增减）。
+    ///
+    /// 只列已上阵的行；没有相克关系时为空串，调用方整行不显示。
+    pub counter: String,
 }
 
 impl EnemyPreview {
@@ -188,7 +256,7 @@ impl Verdict {
 /// 同阵营尊数：`(阵营 id, 尊数)`，按 id 排序。
 ///
 /// 共鸣判定只看"这个阵营场上有几尊"。**同名合并出来的那几张不算**——
-/// 两张孔子合成一尊仍然是 1 尊，否则起手那对同名卡就自动满足共鸣，
+/// 两张关胜合成一尊仍然是 1 尊，否则起手那对同名卡就自动满足共鸣，
 /// "凑同阵营"这个决策在开局就被白送了。
 #[must_use]
 pub fn resonance_counts(roster: &Roster) -> Vec<(&str, usize)> {
@@ -223,7 +291,7 @@ pub fn god_pv(roster: &Roster, rules: &Rules, config: &Config) -> Vec<f32> {
     }
     let n = roster.gods.len() as f32;
     let counts = resonance_counts(roster);
-    let res = config.factions.resonance;
+    let tiers = resonance_tiers(config);
     let margin = config.enemies.curve.player_headroom as f32;
     roster
         .gods
@@ -233,7 +301,7 @@ pub fn god_pv(roster: &Roster, rules: &Rules, config: &Config) -> Vec<f32> {
                 .iter()
                 .find(|(id, _)| *id == god.pantheon.id)
                 .map_or(0, |(_, c)| *c);
-            let mult = tog_core::resonance_mult(count, res.threshold, res.pct);
+            let mult = tog_core::resonance_mult(count, &tiers);
             rules.base_stats.atk * margin * rules.level.mult(god.level) * mult / n
         })
         .collect()
@@ -250,34 +318,53 @@ pub fn team_pv(roster: &Roster, rules: &Rules, config: &Config) -> f32 {
     god_pv(roster, rules, config).iter().sum()
 }
 
-/// 当前生效的阵营共鸣，给 HUD 的一行字：`共鸣 儒×2 +10%`。
+/// 五行羁绊的档位表，折成规则层要的 `(人数, 加成)`。
 ///
-/// 空串表示没有共鸣——**不写"无共鸣"**：一块常驻面板上写着"无"，
+/// 每次都现折而不是缓存：5 个元组的折算是纳秒级，而"缓存一份、配置改了忘更新"
+/// 会让面板与战斗用两套数——那种错不会报错，只会让 HUD 的数字对不上实际血量。
+#[must_use]
+fn resonance_tiers(config: &Config) -> Vec<(u8, f32)> {
+    config
+        .factions
+        .resonance
+        .tiers
+        .iter()
+        .map(|t| (t.count, t.pct))
+        .collect()
+}
+
+/// 当前生效的五行羁绊，给 HUD 的一行字：`羁绊 金×3 +6%`。
+///
+/// 【S1】从"单档"改成"三档"，所以一行字里可能出现多行并列：
+/// `羁绊 金×3 +6% 水×5 +12%`。每一行显示**它自己达成的那一档**，
+/// 而不是全队统一一个百分比——三档之后"全队一个数"已经是错的。
+///
+/// 空串表示没有羁绊——**不写"无羁绊"**：一块常驻面板上写着"无"，
 /// 玩家会以为那是一个坏掉的开关。没有就不占地方。
 #[must_use]
 pub fn resonance_label(roster: &Roster, config: &Config) -> String {
-    let res = config.factions.resonance;
+    let tiers = resonance_tiers(config);
     let hits: Vec<String> = resonance_counts(roster)
         .into_iter()
-        .filter(|(_, c)| *c >= usize::from(res.threshold))
-        .map(|(id, c)| {
+        .filter_map(|(id, c)| {
+            // 未达第一档就整条不显示：显示"金×2 +0%"只会让人以为系统坏了。
+            let mult = tog_core::resonance_mult(c, &tiers);
+            if (mult - 1.0).abs() < 1e-6 {
+                return None;
+            }
             let name = config
                 .factions
                 .pantheons
                 .iter()
                 .find(|p| p.id == id)
                 .map_or(id, |p| p.name.as_str());
-            format!("{name}×{c}")
+            Some(format!("{name}×{c} +{:.0}%", (mult - 1.0) * 100.0))
         })
         .collect();
     if hits.is_empty() {
         return String::new();
     }
-    format!(
-        "共鸣 {} +{:.0}%",
-        hits.join(" "),
-        f64::from(res.pct) * 100.0
-    )
+    format!("羁绊 {}", hits.join(" "))
 }
 
 /// 房号 → 幕名。
@@ -394,23 +481,29 @@ mod tests {
 
     /// 造一尊用于测试的单位。等级会在 `apply_levels` 里被覆盖，这里填 1 即可。
     fn god(name: &str, row: u8, col: u8) -> crate::board::GodEntry {
-        let mut g = god_of(name, "Confucian", row, col);
+        let mut g = god_of(name, "Metal", row, col);
         g.id = 0;
         g
     }
 
-    /// 同 [`god`]，但指定阵营——共鸣判的是阵营，夹具必须能造出"两尊同阵营"。
-    fn god_of(name: &str, pantheon: &str, row: u8, col: u8) -> crate::board::GodEntry {
-        let (cn, color) = match pantheon {
-            "Buddhist" => ("释", Color::srgb(0.24, 0.50, 0.72)),
-            "Daoist" => ("道", Color::srgb(0.82, 0.66, 0.26)),
-            _ => ("儒", Color::srgb(0.78, 0.26, 0.22)),
+    /// 同 [`god`]，但指定**行**——羁绊判的是行，夹具必须能造出"同一行三尊"。
+    ///
+    /// 颜色取 [`crate::board::pantheon_color`]，不在这里另抄一份：
+    /// 抄一份的后果是相克/羁绊测试与卡面配色各说各话，而两边都不会报错。
+    fn god_of(name: &str, element: &str, row: u8, col: u8) -> crate::board::GodEntry {
+        let cn = match element {
+            "Wood" => "木",
+            "Water" => "水",
+            "Fire" => "火",
+            "Earth" => "土",
+            _ => "金",
         };
+        let color = crate::board::pantheon_color(element);
         crate::board::GodEntry {
             id: 0,
             name: name.to_string(),
             pantheon: crate::board::PantheonView {
-                id: pantheon.to_string(),
+                id: element.to_string(),
                 name: cn.to_string(),
                 color,
             },
@@ -458,8 +551,8 @@ mod tests {
             rallied: false,
         };
         let mut roster = Roster::empty(6);
-        roster.deploy(god("孔子", 0, 2));
-        roster.deploy(god("地藏", 0, 4));
+        roster.deploy(god("关胜", 0, 2));
+        roster.deploy(god("宋江", 0, 4));
         apply_levels(&mut roster, &session, &rules);
         let expect = session.run.level();
         for g in &roster.gods {
@@ -496,9 +589,9 @@ mod tests {
         // 直接造三尊，不走 `from_config`：起手是空棋盘（那是有意的），
         // 而这条测的是"等级怎么算"，需要一个有多尊、可比的阵容。
         let mut roster = Roster::empty(6);
-        roster.deploy(god("孔子", 0, 2));
-        roster.deploy(god("地藏", 0, 4));
-        roster.deploy(god("老子", 1, 3));
+        roster.deploy(god("关胜", 0, 2));
+        roster.deploy(god("宋江", 0, 4));
+        roster.deploy(god("呼延灼", 1, 3));
         let max = session.merge_max;
         for _ in 0..2 {
             roster
@@ -546,64 +639,187 @@ mod tests {
         assert_eq!(Verdict::of(100.0, 0.0), Verdict::Edge);
     }
 
-    /// 同阵营两尊 → 这两人各 +10%，总战力正好是"三系各一尊"的 1.1 倍。
+    /// 同一行三尊 → 这三人各 +6%，总战力正好是"四行各一尊"的对应倍数。
     ///
-    /// # 这条测试守的是"共鸣真的进了战力"
+    /// # 这条测试守的是"羁绊真的进了战力"
     ///
-    /// 共鸣是这一版唯一一条**玩家看得见、但配置里只有一个数**的规则。
+    /// 羁绊是这一版唯一一条**玩家看得见、但配置里只有三个数**的规则。
     /// 它有三个可能失效且都不报错的形态：
     /// ① 只写在 `factions.ron` 里，没人读（`flame` 那个洞的老形态）；
-    /// ② 读了，但只进了面板 `team_pv`，开战装配没进——面板说 +10%，打起来没有；
+    /// ② 读了，但只进了面板 `team_pv`，开战装配没进——面板说 +6%，打起来没有；
     /// ③ 反过来：装配进了，面板没进。
     /// 这条断言同时钉住 ① 和 ②（它直接比 `god_pv` 的和），
     /// 面板与装配共用同一个函数则钉住 ③。
+    ///
+    /// # 与旧版（两尊成共鸣）的差别不只是数字
+    ///
+    /// 门槛从 2 抬到 3 之后，"两尊"不再有任何效果，而**六尊同行只有 +12%**——
+    /// 第三档要 7 尊，人口上限是 6，够不到。这两件事都是设计，不是漏配，
+    /// 所以下面各有一条断言把它们钉在代码里；哪天有人把第三档的门槛改成 6、
+    /// 或者把人口上限改成 7，这里会红。
     #[test]
-    fn 同阵营两尊吃到共鸣() {
+    fn 同一行三尊吃到羁绊() {
         let c = config();
         let rules = c.rules().expect("grades.ron 应能折成规则包");
-        let pct = c.factions.resonance.pct;
+        let t1 = c.factions.resonance.tiers[0].pct;
+        let t2 = c.factions.resonance.tiers[1].pct;
+        let t3 = c.factions.resonance.tiers[2].pct;
+        // 第三档的存在感只在这两行断言里——它在本轮**够不到**，所以没有别的地方
+        // 会用到 `t3`。不写这两行的话，它就是一个"配置里有、代码里没人读"的数，
+        // 而那正是 `flame` 那个洞的老形态。
+        assert_eq!(
+            c.factions.resonance.tiers[2].count, 7,
+            "第三档门槛是 7 尊；人口上限 6，本轮结构性不可达（docs/19 §7 U6）"
+        );
+        assert!(t3 > t2 && t2 > t1, "三档必须严格递增");
 
-        // 基线：三系各一尊，谁都不成共鸣。
+        // 基线：四行各一尊，谁都不成羁绊。
         let mut mixed = Roster::empty(6);
-        mixed.deploy(god_of("孔子", "Confucian", 0, 2));
-        mixed.deploy(god_of("地藏", "Buddhist", 0, 3));
-        mixed.deploy(god_of("老子", "Daoist", 0, 4));
+        mixed.deploy(god_of("关胜", "Metal", 0, 2));
+        mixed.deploy(god_of("吴用", "Wood", 0, 3));
+        mixed.deploy(god_of("宋江", "Water", 0, 4));
+        mixed.deploy(god_of("李逵", "Fire", 0, 5));
         let base = team_pv(&mixed, &rules, &c);
-        assert_eq!(resonance_label(&mixed, &c), "", "三系各一尊不该有共鸣");
+        assert_eq!(resonance_label(&mixed, &c), "", "四行各一尊不该有羁绊");
 
-        // 两尊儒 + 一尊释：儒那两尊各 ×1.1。
+        // 两尊金：门槛是 3，所以**什么都不该发生**。
+        // 这一条单独立出来，是因为旧版门槛是 2；门槛改了而测试没改，
+        // 会表现为"明明没凑够却涨了"，而那比不涨更难发现。
+        let mut pair = Roster::empty(6);
+        pair.deploy(god_of("关胜", "Metal", 0, 2));
+        pair.deploy(god_of("秦明", "Metal", 0, 3));
+        pair.deploy(god_of("吴用", "Wood", 0, 4));
+        assert_eq!(resonance_label(&pair, &c), "", "两尊金还没到第一档");
+
+        // 三尊金 + 一尊木：金那三尊各 ×(1+t1)。
         let mut stacked = Roster::empty(6);
-        stacked.deploy(god_of("孔子", "Confucian", 0, 2));
-        stacked.deploy(god_of("荀子", "Confucian", 1, 3));
-        stacked.deploy(god_of("地藏", "Buddhist", 0, 4));
+        stacked.deploy(god_of("关胜", "Metal", 0, 2));
+        stacked.deploy(god_of("秦明", "Metal", 0, 3));
+        stacked.deploy(god_of("张清", "Metal", 1, 3));
+        stacked.deploy(god_of("吴用", "Wood", 0, 4));
         let pvs = god_pv(&stacked, &rules, &c);
-        let expect = base / 3.0; // 三尊同级、同余量时每人一份
-        assert!((pvs[0] - expect * (1.0 + pct)).abs() < 1e-3);
-        assert!((pvs[1] - expect * (1.0 + pct)).abs() < 1e-3);
-        assert!((pvs[2] - expect).abs() < 1e-3, "不同阵营的那一尊不涨");
-        // 总和 = 基线 × (2×1.1 + 1) / 3
-        let ratio = (2.0 * (1.0 + pct) + 1.0) / 3.0;
+        let expect = base / 4.0; // 四尊同级、同余量时每人一份
+        for (i, pv) in pvs.iter().enumerate().take(3) {
+            assert!(
+                (pv - expect * (1.0 + t1)).abs() < 1e-3,
+                "第 {i} 尊金没吃到第一档：{pv} vs {}",
+                expect * (1.0 + t1)
+            );
+        }
+        assert!((pvs[3] - expect).abs() < 1e-3, "不同行的那一尊不涨");
+        // 总和 = 基线 × (3×(1+t1) + 1) / 4
+        let ratio = (3.0 * (1.0 + t1) + 1.0) / 4.0;
         assert!(
             (team_pv(&stacked, &rules, &c) - base * ratio).abs() < 1e-2,
-            "共鸣没有进战力：{:.1} vs {:.1}",
+            "羁绊没有进战力：{:.1} vs {:.1}",
             team_pv(&stacked, &rules, &c),
             base * ratio
         );
         assert_eq!(
             resonance_label(&stacked, &c),
-            format!("共鸣 儒×2 +{:.0}%", pct * 100.0)
+            format!("羁绊 金×3 +{:.0}%", t1 * 100.0)
         );
 
-        // 多凑不再叠：三尊儒 = 两尊儒的倍率，不是 1.2/1.3。
-        let mut tri = Roster::empty(6);
-        tri.deploy(god_of("孔子", "Confucian", 0, 2));
-        tri.deploy(god_of("荀子", "Confucian", 1, 3));
-        tri.deploy(god_of("周公", "Confucian", 1, 4));
-        let p3 = god_pv(&tri, &rules, &c);
+        // 五尊金：跳到第二档，且**不是**两档相加。
+        // 相加在这里是最容易写出来的错（把 `count>=threshold` 的倍率全乘一遍），
+        // 而且它只在"刚好跨两档"时露头，平时的三尊档完全看不出来。
+        //
+        // 基线换成**同样 6 人**的阵容：`god_pv` 按人数摊，5 尊和 6 尊的
+        // 个人战力不是同一个基数，拿 4 人的 `expect` 直接比会得到一个
+        // 看起来像"第二档没生效"的假红（0.747 倍）。
+        let mut mixed6 = Roster::empty(6);
+        mixed6.deploy(god_of("关胜", "Metal", 0, 2));
+        mixed6.deploy(god_of("秦明", "Metal", 0, 3));
+        mixed6.deploy(god_of("吴用", "Wood", 0, 4));
+        mixed6.deploy(god_of("宋江", "Water", 1, 2));
+        mixed6.deploy(god_of("李逵", "Fire", 1, 3));
+        mixed6.deploy(god_of("呼延灼", "Earth", 1, 4));
+        let per6 = team_pv(&mixed6, &rules, &c) / 6.0;
+        // 两尊金还没到门槛，所以 6 人基线的每人份就是纯净的基数。
+        assert_eq!(resonance_label(&mixed6, &c), "", "两尊金不该成羁绊");
+
+        let mut five = Roster::empty(6);
+        for (i, n) in ["关胜", "秦明", "张清", "朱仝", "鲁智深"]
+            .iter()
+            .enumerate()
+        {
+            five.deploy(god_of(n, "Metal", u8::try_from(i).unwrap_or(0), 2));
+        }
+        five.deploy(god_of("吴用", "Wood", 1, 4));
+        let p5 = god_pv(&five, &rules, &c);
         assert!(
-            (p3[0] - expect * (1.0 + pct)).abs() < 1e-3,
-            "第三尊不再加码"
+            (p5[0] - per6 * (1.0 + t2)).abs() < 1e-3,
+            "五尊金应当只有第二档 +{:.0}%，实际 ×{:.3}",
+            t2 * 100.0,
+            p5[0] / per6
         );
+        assert!(
+            p5[0] < per6 * (1.0 + t1 + t2),
+            "两档相乘了：第二档是绝对值，不是在第一档之上再加一档"
+        );
+
+        // 六尊金（人口上限）：仍然只有 +12%——第三档要 7 尊，够不到。
+        //
+        // 这条断言的作用不是"验数值"，是**把不可达写进代码**。
+        // 不写的话，`tier3` 就是一个只有配置文件里存在、永远不生效的数，
+        // 而"配置里有、实机没有"正是这一版被反复咬的那类洞。
+        let mut six = Roster::empty(6);
+        for (i, n) in ["关胜", "秦明", "张清", "朱仝", "鲁智深", "武松"]
+            .iter()
+            .enumerate()
+        {
+            six.deploy(god_of(n, "Metal", u8::try_from(i).unwrap_or(0), 2));
+        }
+        let p6 = god_pv(&six, &rules, &c);
+        assert!(
+            (p6[0] - per6 * (1.0 + t2)).abs() < 1e-3,
+            "六尊金应当停在第二档 +{:.0}%，实际 ×{:.3}",
+            t2 * 100.0,
+            p6[0] / per6
+        );
+    }
+
+    /// 相克提示只列已上阵的行，且方向不能反。
+    ///
+    /// # 为什么方向最容易写反
+    ///
+    /// 五行里有两条关系同时成立且**指向相反**：木克土（木打土 +15%）、
+    /// 土克水（水打土 −10%）。同一条 `beats()` 一条边，
+    /// 站在"我是木"和"我是水"两侧读出来的结论完全相反。
+    /// 写反了不会 panic、不会报错，只会在面板上给玩家一个恰好错的建议——
+    /// 这是最难被发现的一类错，因为面板本身"看起来是对的"。
+    #[test]
+    fn 相克提示按我方行分方向() {
+        let c = config();
+        let rules = c.rules().expect("grades.ron 应能折成规则包");
+
+        // 第 5 房（幕一 BOSS）五行是土。
+        let enemy = c.enemies.room_element(5).expect("第 5 房应有五行");
+        assert_eq!(enemy, tog_core::Element::Earth);
+
+        // 木克土 → 木行 +15%；土克水 → 水行 −10%；金与土互不相克 → 不出现。
+        let mut roster = Roster::empty(6);
+        roster.deploy(god_of("吴用", "Wood", 0, 2));
+        roster.deploy(god_of("宋江", "Water", 0, 3));
+        roster.deploy(god_of("关胜", "Metal", 0, 4));
+        assert_eq!(
+            counter_label(&roster, Some(enemy), &c, &rules),
+            "相克 木+15% 水-10%"
+        );
+
+        // 整行只写一次：三尊金也只写"金"，不是"金金金"。
+        let mut three = Roster::empty(6);
+        for (i, n) in ["关胜", "秦明", "张清"].iter().enumerate() {
+            three.deploy(god_of(n, "Metal", u8::try_from(i).unwrap_or(0), 2));
+        }
+        assert_eq!(
+            counter_label(&three, Some(enemy), &c, &rules),
+            "",
+            "金与土互不相克：这一格必须是空串，让调用方整行不显示"
+        );
+
+        // 敌人无五行：整行不显示，而不是"相克 全部 0%"。
+        assert_eq!(counter_label(&three, None, &c, &rules), "");
     }
 
     /// 空阵容的战力是 0，判定必须是劣势——空盘上去就是输，没必要说得好听。

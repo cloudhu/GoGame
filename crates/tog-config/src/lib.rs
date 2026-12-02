@@ -35,6 +35,8 @@ pub mod rooms;
 pub mod run;
 pub mod shop;
 
+use crate::combat::ProtoKeyCfg;
+use crate::factions::ElementCfg;
 use serde::de::DeserializeOwned;
 use std::path::{Path, PathBuf};
 use tog_core::combat::{BattleRules, Crushing};
@@ -170,6 +172,7 @@ impl Config {
             timeout_secs: self.enemies.timeout.seconds,
             mitigation: self.combat.mitigation.to_mitigation(),
             def_growth: self.combat.def_growth,
+            elements: self.combat.elements.to_elements(),
             crushing: Crushing {
                 min_level: crushing_min,
                 level_ratio: self.grades.crushing.level_threshold,
@@ -295,9 +298,9 @@ impl Config {
                     lv.level, lv.deploy_cap
                 )));
             }
-            if lv.rank_cap > 6 {
+            if lv.rank_cap > 5 {
                 return Err(ConfigError::Validation(format!(
-                    "Lv{} 的阶位上限 {} 超过 6 阶",
+                    "Lv{} 的阶位上限 {} 超过 5 阶（S1 已从 6 阶收敛）",
                     lv.level, lv.rank_cap
                 )));
             }
@@ -324,10 +327,27 @@ impl Config {
                 first.deploy_cap, last.deploy_cap
             )));
         }
-        if first.rank_cap != 2 || last.rank_cap != 6 {
+        if first.rank_cap != 2 || last.rank_cap != 5 {
             return Err(ConfigError::Validation(format!(
-                "阶位上限应从 2 到 6，实际 {} → {}（Lv1 只出 1–2 阶，见 docs/16 §4.3）",
+                "阶位上限应从 2 到 5，实际 {} → {}（Lv1 只出 1–2 阶，见 docs/16 §4.3）",
                 first.rank_cap, last.rank_cap
+            )));
+        }
+        // 6 个棋手等级、阶位上限从 2 到 5 只有 **4 个取值**，所以平台期不是
+        // 选择题而是算术：6 − 4 = 2 级。这条断言钉的不是"必须 2 级"，而是
+        // "别出现第 3 级平台期"——那说明有一级连涨都没涨，
+        // 而多出来的平台期会让"升级"在某一段连续两级毫无反馈。
+        // 真正的设计选择是**它们落在哪两级**：当前落在 Lv3→4 与 Lv5→6，
+        // 即 4 阶（主力池）与 5 阶（顶端）各多留一级。放顶端不是浪费——
+        // 5 阶要"像惊喜不像标配"，多一级 4% 到 10% 的爬坡正是为此。
+        let plateaus = p
+            .levels
+            .windows(2)
+            .filter(|w| w[1].rank_cap == w[0].rank_cap)
+            .count();
+        if plateaus != 2 {
+            return Err(ConfigError::Validation(format!(
+                "6 个棋手等级配 2–5 四个阶位上限，应有 2 级平台期，实际 {plateaus} 级"
             )));
         }
 
@@ -669,6 +689,60 @@ impl Config {
                 prev = Some((room.slot, f64::from(room.base)));
             }
         }
+
+        // ── 敌人五行：战斗位必须有、歇脚位必须无、五行都得露面 ──
+        //
+        // 这三条合起来回答的是同一个问题："五行的相克能不能真的被玩家用上？"
+        // 只加字段不校验的后果是——某天有人给歇脚位填了个 `Some(Fire)`，
+        // 或者把 12 个战斗位全填成同一个元素，配置照样加载成功，
+        // 而相克在实机里从"战术"退化成"要么全程 ×1.15、要么全程 ×0.90"。
+        let mut counts = [0u8; 5];
+        let idx = |el: ElementCfg| match el {
+            ElementCfg::Metal => 0,
+            ElementCfg::Wood => 1,
+            ElementCfg::Water => 2,
+            ElementCfg::Fire => 3,
+            ElementCfg::Earth => 4,
+        };
+        for room in &self.enemies.rooms {
+            let fighting = room.kind != "none";
+            match (fighting, room.element) {
+                (true, None) => {
+                    return Err(ConfigError::Validation(format!(
+                        "第 {} 房是 {}，但没有五行标签：相克在这房恒为 1.0",
+                        room.room, room.kind
+                    )));
+                }
+                (false, Some(_)) => {
+                    return Err(ConfigError::Validation(format!(
+                        "第 {} 房是歇脚位，不该有五行标签",
+                        room.room
+                    )));
+                }
+                (true, Some(el)) => {
+                    counts[idx(el)] += 1;
+                }
+                (false, None) => {}
+            }
+        }
+        // 每行至少两房。为什么是 2 而不是 1：一局 15 房里同一行只出现一次，
+        // 玩家没机会"换个行再打同一房"来比较相克收益，等于没学会这个机制。
+        // 2 是"能对照一次"的最小数量，不是审美选择。
+        for el in [
+            ElementCfg::Metal,
+            ElementCfg::Wood,
+            ElementCfg::Water,
+            ElementCfg::Fire,
+            ElementCfg::Earth,
+        ] {
+            let n = counts[idx(el)];
+            if n < 2 {
+                return Err(ConfigError::Validation(format!(
+                    "五行 {el:?} 只占 {n} 个战斗房，至少要 2 个：否则一整局里玩家没机会对照同行的两次相克"
+                )));
+            }
+        }
+
         Ok(())
     }
 
@@ -993,25 +1067,97 @@ impl Config {
 
     fn check_factions(&self) -> Result<(), ConfigError> {
         let pantheons = &self.factions.pantheons;
-        if pantheons.len() != 8 {
+        // 5 行对应五行。行数是**骨架**，不是内容量——它决定羁绊档位
+        // （3/5/7 人档要凑得出同系）与相克环（5 条边正好成环）。
+        if pantheons.len() != 5 {
             return Err(ConfigError::Validation(format!(
-                "应定义 8 个阵营，实际 {}",
+                "应定义 5 个行（金木水火土），实际 {}",
                 pantheons.len()
             )));
         }
         let ids: Vec<&str> = pantheons.iter().map(|p| p.id.as_str()).collect();
-        for pantheon in pantheons {
-            if pantheon.gods.len() != 4 {
+        // 五行必须各出现一次：两行同属一个 element 会让相克环少一条边，
+        // 而症状只是"某个方向永远不克制"，不会报错。
+        for want in [
+            tog_core::Element::Metal,
+            tog_core::Element::Wood,
+            tog_core::Element::Water,
+            tog_core::Element::Fire,
+            tog_core::Element::Earth,
+        ] {
+            let n = pantheons
+                .iter()
+                .filter(|p| p.element.to_element() == want)
+                .count();
+            if n != 1 {
                 return Err(ConfigError::Validation(format!(
-                    "阵营 {} 应有 4 尊神祇，实际 {}",
+                    "五行 {} 有 {n} 个行归属，应恰好 1 个——相克是五行成环，重复会让环断开",
+                    want.name()
+                )));
+            }
+        }
+
+        // ══ 30 张白盒的可测性 ══════════════════════════════
+        //
+        // 每行 6 尊、六原型各一，是 S1 的**验收前提**而不是审美选择：
+        // 6 原型 × 5 行 = 30 = 白盒规模，机制签名 (原型, 战技) 才能两两不同。
+        // 谁把某行改成 5 尊或 7 尊，这里当场报错——否则"机制重复率 0%"这句话
+        // 会在无人察觉的情况下变成假话。
+        let mut art_pairs: std::collections::HashMap<(String, tog_core::Art), String> =
+            std::collections::HashMap::new();
+        for pantheon in pantheons {
+            if pantheon.gods.len() != 6 {
+                return Err(ConfigError::Validation(format!(
+                    "行 {} 应有 6 尊将（六原型各一），实际 {}",
                     pantheon.id,
                     pantheon.gods.len()
                 )));
             }
             if pantheon.god_by_role("Core").is_none() {
                 return Err(ConfigError::Validation(format!(
-                    "阵营 {} 缺少 Core 神祇",
+                    "行 {} 缺少 Core",
                     pantheon.id
+                )));
+            }
+            let mut protos: Vec<ProtoKeyCfg> = Vec::new();
+            let mut ranks: Vec<u8> = Vec::new();
+            for god in &pantheon.gods {
+                if !(1..=5).contains(&god.rank) {
+                    return Err(ConfigError::Validation(format!(
+                        "{} 的阶位是 {}，应在 1..=5（S1 已从 6 阶收敛到 5 阶）",
+                        god.name, god.rank
+                    )));
+                }
+                protos.push(god.proto);
+                ranks.push(god.rank);
+
+                let key = (format!("{:?}", god.proto), god.art.to_art());
+                if let Some(other) = art_pairs.insert(key.clone(), god.name.clone()) {
+                    return Err(ConfigError::Validation(format!(
+                        "{} 与 {} 同为 {:?} + 「{}」——同原型同战技的两张牌进战斗后逐位可互换，\
+                         卡面写两个名字没有意义（30 张白盒要求 (原型,战技) 全表唯一）",
+                        god.name,
+                        other,
+                        god.proto,
+                        god.art.to_art().name()
+                    )));
+                }
+            }
+            protos.sort();
+            protos.dedup();
+            if protos.len() != ProtoKeyCfg::ALL.len() {
+                return Err(ConfigError::Validation(format!(
+                    "行 {} 只覆盖 {} 个原型，应 6 个各一（否则该行凑不出某些形状的三人队）",
+                    pantheon.id,
+                    protos.len()
+                )));
+            }
+            // 1 阶与 5 阶都必须在场：1 阶决定 Lv1 能不能凑出三人羁绊，
+            // 5 阶决定这一行有没有"改变规则"级核心。
+            if !ranks.contains(&1) || !ranks.contains(&5) {
+                return Err(ConfigError::Validation(format!(
+                    "行 {} 的阶位缺 1 阶或 5 阶（实际 {:?}）——早期凑不出队，或后期没有核心",
+                    pantheon.id, ranks
                 )));
             }
         }
@@ -1059,21 +1205,40 @@ impl Config {
 
         self.check_arts()?;
 
-        // 共鸣：阈值 < 2 等于"人人都算同阵营"，那就是一条全局加成，
-        // 而不是一个"要不要凑同阵营"的决策。
-        let res = &self.factions.resonance;
-        if res.threshold < 2 {
+        // ── 五行羁绊的三档 ────────────────────────────────
+        //
+        // 三条，每条都对应一个"配错了但不会报错"的形态：
+        // - 第一档 < 2 等于给全队白送战力（一个人也算羁绊）；
+        // - 档位不递增会让"凑 5 个反而比 3 个弱"，玩家只会以为系统坏了；
+        // - 加成越界（≤0 或 >25%）不是"凑一凑"而是"不凑就别玩"。
+        let tiers = &self.factions.resonance.tiers;
+        if tiers.is_empty() {
+            return Err(ConfigError::Validation(
+                "五行羁绊没有任何档位：那等于这条规则不存在".to_string(),
+            ));
+        }
+        if tiers[0].count < 2 {
             return Err(ConfigError::Validation(format!(
-                "阵营共鸣的阈值是 {}，必须 ≥ 2——写 1 等于给全队一份白送的战力",
-                res.threshold
+                "五行羁绊的第一档门槛是 {}，必须 ≥ 2——写 1 等于给全队一份白送的战力",
+                tiers[0].count
             )));
         }
-        if !(0.0..=0.25).contains(&res.pct) || res.pct <= 0.0 {
-            return Err(ConfigError::Validation(format!(
-                "阵营共鸣的加成是 {:.3}，应在 (0, 0.25] 内——\
-                 超过 25% 就不是「凑一凑」，而是「不凑就别玩」",
-                res.pct
-            )));
+        let mut prev = 0u8;
+        for t in tiers {
+            if t.count <= prev {
+                return Err(ConfigError::Validation(format!(
+                    "五行羁绊的档位门槛必须严格递增，{} 出现在 {} 之后",
+                    t.count, prev
+                )));
+            }
+            prev = t.count;
+            if !(0.0..=0.25).contains(&t.pct) || t.pct <= 0.0 {
+                return Err(ConfigError::Validation(format!(
+                    "五行羁绊 {} 人档的加成是 {:.3}，应在 (0, 0.25] 内——\
+                     超过 25% 就不是「凑一凑」，而是「不凑就别玩」",
+                    t.count, t.pct
+                )));
+            }
         }
         Ok(())
     }
@@ -1204,9 +1369,9 @@ impl Config {
                     row.level
                 )));
             }
-            if row.ranks.len() != 6 {
+            if row.ranks.len() != 5 {
                 return Err(ConfigError::Validation(format!(
-                    "Lv{} 的 rank_table 应有 6 列（1–6 阶），实际 {}",
+                    "Lv{} 的 rank_table 应有 5 列（1–5 阶，S1 已从 6 阶收敛），实际 {}",
                     row.level,
                     row.ranks.len()
                 )));
@@ -1337,21 +1502,21 @@ impl Config {
         }
         if !s.start_deck.iter().any(|item| item.count >= 2) {
             return Err(ConfigError::Validation(
-                "起手卡组没有一对同名：第一局里看不到合成（Lv1 商店不出 5–6 阶，                 靠随机凑不出第二张）"
+                "起手卡组没有一对同名：第一局里看不到合成（Lv1 商店的 rank_cap 是 2，                 靠随机凑不出第二张 5 阶）"
                     .to_string(),
             ));
         }
 
         // ── ④ 阶位归属：每阵营跨度 ≥ 3、每阶神数对得上 ──────
-        let mut per_rank = [0u32; 6];
+        let mut per_rank = [0u32; 5];
         let mut total = 0u32;
         for pantheon in &self.factions.pantheons {
             let mut lo = u8::MAX;
             let mut hi = 0u8;
             for god in &pantheon.gods {
-                if !(1..=6).contains(&god.rank) {
+                if !(1..=5).contains(&god.rank) {
                     return Err(ConfigError::Validation(format!(
-                        "{} 的阶位是 {}，必须在 1–6 之间",
+                        "{} 的阶位是 {}，必须在 1–5 之间",
                         god.name, god.rank
                     )));
                 }
@@ -1362,8 +1527,8 @@ impl Config {
             }
             if hi - lo < 3 {
                 return Err(ConfigError::Validation(format!(
-                    "阵营 {} 的阶位跨度只有 {}（{}–{}），应 ≥ 3——\
-                     否则低等级锁定该阵营时凑不齐四尊",
+                    "行 {} 的阶位跨度只有 {}（{}–{}），应 ≥ 3——\
+                     否则低等级锁定该行时凑不齐三人队",
                     pantheon.id,
                     hi - lo,
                     lo,
@@ -1371,23 +1536,26 @@ impl Config {
                 )));
             }
         }
-        if total != 32 {
+        if total != 30 {
             return Err(ConfigError::Validation(format!(
-                "应有 32 尊神，实际 {total}"
+                "应有 30 尊将（S1 白盒），实际 {total}"
             )));
         }
-        // 每阶神数是设计表里的硬数字（docs/16 §4.2）。写死是刻意的：
+        // 每阶将数是设计表里的硬数字（docs/16 §4.2）。写死是刻意的：
         // 它决定"哪一阶是主力池"，改了就是改玩法，那就该同时改文档并显式更新一次。
         //
-        // 2026-12-02 显式更新：把 4 尊 3 阶辅助（孟子/观音/列子/芙蕾雅）降到 2 阶。
+        // 2026-12-02 显式更新：把 4 尊 3 阶辅助（白胜/燕顺/郁保四/朱仝）降到 2 阶。
         // 3 → 2 的不是"调平衡"，是**让 Lv1 的池子够宽**：升到 Lv1 的可抽池
         // 从 8 尊变成 12 尊，三选一里"同原型 ≥2"的概率随之下降，
         // 玩家在起手那几刷里才真的在做选择，而不是被同一张牌反复砸中。
         // Lv2 以上总池不变（这些神本来就在 Lv2 的阶位上限内）。
-        for (i, want) in [4u32, 8, 4, 6, 5, 5].into_iter().enumerate() {
+        // 2026-12-02 S1：6 阶 → 5 阶，白盒分布改为 10/5/5/5/5。
+        // 1 阶 10 尊（33%）是刻意的：Lv1 的 rank_cap 是 2，起手只有 1–2 阶可抽，
+        // 一阶池不够宽就凑不出同系三人羁绊（S1 验收②）。
+        for (i, want) in [10u32, 5, 5, 5, 5].into_iter().enumerate() {
             if per_rank[i] != want {
                 return Err(ConfigError::Validation(format!(
-                    "{} 阶有 {} 尊神，设计表是 {want} 尊",
+                    "{} 阶有 {} 尊将，设计表是 {want} 尊",
                     i + 1,
                     per_rank[i]
                 )));
@@ -1471,9 +1639,13 @@ impl Config {
                 p.awake_pv_mult
             )));
         }
-        if p.gear_by_rank.len() != 6 {
+        // S1：6 阶 → 5 阶，这一项随之从 6 项变成 5 项。
+        // 写成 `rank_table` 的列数而不是字面量 5：阶位上限变了、这里忘了改，
+        // 症状会是"5 阶抽到 6 阶的装备映射"或数组越界，两者都不好查。
+        let rank_cols = s.rank_table.first().map_or(0, |r| r.ranks.len());
+        if p.gear_by_rank.len() != rank_cols {
             return Err(ConfigError::Validation(format!(
-                "gear_by_rank 应有 6 项（1–6 阶），实际 {}",
+                "gear_by_rank 应有 {rank_cols} 项（与 rank_table 的列数一致），实际 {}",
                 p.gear_by_rank.len()
             )));
         }

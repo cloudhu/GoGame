@@ -1,4 +1,14 @@
-//! `config/factions.ron`：8 阵营、11 词条、8 流派、双子共鸣、掉落权重与节奏。
+//! `config/factions.ron`：5 行、11 词条、5 流派、相生相克、掉落权重与节奏。
+//!
+//! # v3（水浒108 · S1）
+//!
+//! 8 神系 × 4 神 → **5 行 × 6 将**。这不是"换名字"，是换骨架：
+//! 阵营数、每阵营人数、阶位上界（6 → 5）、共鸣档位（1 档 → 3 档）同时变。
+//! 迁移的对账与验收条件在 `docs/19-水浒108改造对账.md`。
+//!
+//! `element` 是**新字段，且不是装饰**：它进战斗结算（相克 +15% / −10%），
+//! 由 `tog_core::combat::Element` 使用。其余字段（`core_mechanic` / `resource` /
+//! `death_line` …）仍然只做卡面显示——那不是本文件能解决的，记在 `docs/19 §7`。
 //!
 //! 未建模的字段（`opposition` / `faction_passives` / `boss_resistance` /
 //! `scouting`）目前没有代码消费。serde 默认忽略未知字段，
@@ -46,6 +56,21 @@ impl FactionsFile {
             .find(|r| r.pair.iter().any(|p| p == pantheon))
     }
 
+    /// 某阵营的五行。未知阵营返回 `None`。
+    ///
+    /// 返回 `Option` 而不是"回到第一行"：`None` 的语义是**无五行**，
+    /// 相克倍率恒为 1.0。这个区分在实机里是有用的——
+    /// 玩家的五行从这里查（阵营 → 行），敌人的五行从
+    /// [`EnemiesFile::room_element`](crate::enemies::EnemiesFile::room_element) 查（房 → 行），
+    /// 两条路都可能拿不到，拿不到时相克就该安静地不生效，而不是替调用方挑一行。
+    #[must_use]
+    pub fn element_of(&self, pantheon: &str) -> Option<tog_core::Element> {
+        self.pantheons
+            .iter()
+            .find(|p| p.id == pantheon)
+            .map(|p| p.element.to_element())
+    }
+
     /// 某阵营的**本命词条**：`native` 指向本阵营，且乘法维度与阵营一致的那一条。
     ///
     /// 为什么要"维度一致"这一条件：儒的本命词条有两条（供奉 / 礼序），
@@ -77,7 +102,9 @@ pub struct PantheonCfg {
     pub full_name: String,
     /// 文化来源。
     pub culture: String,
-    /// 核心机制名。
+    /// 五行归属。**进战斗结算**（相克），不是显示字段。
+    pub element: ElementCfg,
+    /// 核心机制名（械/荣/谲/燎/壁）。卡面显示用，不进战斗。
     pub core_mechanic: String,
     /// 专属资源名。
     pub resource: String,
@@ -93,7 +120,7 @@ pub struct PantheonCfg {
     pub death_line: String,
     /// 克制它的东西。
     pub counter: String,
-    /// 4 尊神祇。
+    /// 6 尊将（S1 白盒阶段，六大原型各一）。
     pub gods: Vec<GodCfg>,
 }
 
@@ -119,7 +146,7 @@ pub struct GodCfg {
     /// 这是字段**不是可选**：`#[serde(default)]` 会让漏写的神祇悄悄退化成某个默认原型，
     /// 而症状是"这尊神打不出伤害"，查起来要翻六个文件。宁可加载期直接炸。
     pub proto: ProtoKeyCfg,
-    /// 商店阶位 1..=6（`docs/16 §4.2`）。
+    /// 商店阶位 1..=5（`docs/16 §4.2`）。
     ///
     /// 阶位是**神的属性**，所以放在这里而不是 `shop.ron`。
     /// 若另建一张「神 → 阶位」的映射表，那张表与本字段必有一处会漂——
@@ -168,6 +195,42 @@ impl ArtCfg {
             Self::Charge => tog_core::Art::Charge,
             Self::Bulwark => tog_core::Art::Bulwark,
             Self::LastStand => tog_core::Art::LastStand,
+        }
+    }
+}
+
+/// 五行。
+///
+/// 配置侧镜像。与 [`ArtCfg`] 同理，`tog-core` 不依赖 serde 所以两侧各写一份，
+/// 映射在 [`ElementCfg::to_element`] 里一次写死：`match` 穷尽，
+/// 加一行时两边都会编译报错。
+///
+/// **相克关系不在这里**，在 `tog_core::Element::beats`。因为它属于五行定义，
+/// 不是可调参数——做成配置项只会多一个能配错的地方。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum ElementCfg {
+    /// 金。
+    Metal,
+    /// 木。
+    Wood,
+    /// 水。
+    Water,
+    /// 火。
+    Fire,
+    /// 土。
+    Earth,
+}
+
+impl ElementCfg {
+    /// 折成规则层的五行。
+    #[must_use]
+    pub fn to_element(self) -> tog_core::Element {
+        match self {
+            Self::Metal => tog_core::Element::Metal,
+            Self::Wood => tog_core::Element::Wood,
+            Self::Water => tog_core::Element::Water,
+            Self::Fire => tog_core::Element::Fire,
+            Self::Earth => tog_core::Element::Earth,
         }
     }
 }
@@ -463,20 +526,34 @@ pub struct ArtsCfg {
     pub carve_ratio: f32,
 }
 
-/// 阵营共鸣：同一阵营凑够 `threshold` 尊，该阵营每尊神战力 ×`1 + pct`。
+/// 五行羁绊的一档：同属一行凑够 `count` 尊，该行每尊战力 ×`1 + pct`。
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct ResonanceTierCfg {
+    /// 触发所需同阵营尊数。
+    pub count: u8,
+    /// 战力加成比例，`0.12` 表示 +12%。
+    pub pct: f32,
+}
+
+/// 五行羁绊：同阵营人数达到某一档，该阵营每尊战力按档位加成。
 ///
 /// # 为什么是一条全局规则，不是每阵营一份
 ///
 /// 每阵营一份会立刻撞上"属性分腿"的洞：法师的 `atk` 是 0、战士的 `crit_rate` 是 0，
-/// 把"儒 = 防御 +10%"写在配置里，落到法师身上就是一个乘 1.1 仍是 0 的空操作。
+/// 把"金 = 攻击 +10%"写在配置里，落到法师身上就是一个乘 1.1 仍是 0 的空操作。
 /// 战力倍率没有这个洞（见 `tog_core::run::resonance_mult`）。
 ///
 /// 八阵营的性格差异留给**流派与阵营机制**——那是另一层的事，
 /// 现在把性格写进共鸣，只会得到一个"看起来有性格、实际只有一条腿"的假差异。
-#[derive(Debug, Clone, Copy, Deserialize)]
+///
+/// # 为什么是阶梯而不是"人越多线性越强"
+///
+/// 阶梯给出的是"要不要为了下一档多上一个同类"的**决策点**；线性只会让
+/// "能凑就凑满"成为唯一解，那等于取消决策。
+#[derive(Debug, Clone, Deserialize)]
 pub struct ResonanceCfg {
-    /// 触发所需同阵营尊数。必须 ≥ 2：写 1 等于给全队加成。
-    pub threshold: u8,
-    /// 战力加成比例，`0.10` 表示 +10%。
-    pub pct: f32,
+    /// 档位，`count` 必须严格递增。
+    pub tiers: Vec<ResonanceTierCfg>,
+    /// 说明。
+    pub note: String,
 }

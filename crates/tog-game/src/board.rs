@@ -57,8 +57,14 @@ pub const RIVER: f32 = 0.70;
 /// 再大前后排就会互相遮挡，站位读不出来；再小则看不清等级带来的放大。
 pub const GOD_BASE_SCALE: f32 = 0.45;
 
-/// 上阵名单的三系（其余 5 个阵营待阵营选择系统落地后开放）。
-const ROSTER_PANTHEONS: [&str; 3] = ["Confucian", "Buddhist", "Daoist"];
+/// 演示阵容取哪一行。
+///
+/// 【S1】从"三系各取 Core + Support（3+3）"改成**整行 6 尊**（金）。
+/// 理由是这一版的骨架要展示的东西变了：
+///   · 五行羁绊有三档（3/5/7），而 3 个不同行各 2 尊**永远凑不出第一档**；
+///   · 金行恰好六原型各一，演示阵就能同时展示"六种形状"与"羁绊 5 人档"。
+/// 代价是看不到别的行——那属于 S2（108 入池）之后再做混编演示。
+const ROSTER_PANTHEONS: [&str; 1] = ["Metal"];
 
 /// 神系（阵营）的表现信息。
 ///
@@ -86,17 +92,17 @@ impl PantheonView {
     }
 }
 
-/// 8 阵营配色。未知 id 回落为中性灰——宁可难看，也不要 panic。
+/// 五行配色。未知 id 回落为中性灰——宁可难看，也不要 panic。
+///
+/// 取的是传统五色的中间调（不取纯色）：金 = 赭白、木 = 青、水 = 玄、
+/// 火 = 赤、土 = 黄。战场上六尊同色系单位要能互相分辨，所以明度拉开。
 pub(crate) fn pantheon_color(id: &str) -> Color {
     match id {
-        "Confucian" => Color::srgb(0.78, 0.26, 0.22),
-        "Buddhist" => Color::srgb(0.24, 0.50, 0.72),
-        "Daoist" => Color::srgb(0.82, 0.66, 0.26),
-        "Aesir" => Color::srgb(0.35, 0.62, 0.88),
-        "Vanir" => Color::srgb(0.32, 0.72, 0.46),
-        "Jotunn" => Color::srgb(0.62, 0.78, 0.92),
-        "Vedic" => Color::srgb(0.86, 0.55, 0.20),
-        "NewWorld" => Color::srgb(0.52, 0.56, 0.62),
+        "Metal" => Color::srgb(0.78, 0.74, 0.62),
+        "Wood" => Color::srgb(0.32, 0.68, 0.44),
+        "Water" => Color::srgb(0.30, 0.52, 0.80),
+        "Fire" => Color::srgb(0.82, 0.30, 0.24),
+        "Earth" => Color::srgb(0.80, 0.64, 0.30),
         _ => Color::srgb(0.55, 0.55, 0.58),
     }
 }
@@ -150,7 +156,7 @@ pub struct GodEntry {
     ///
     /// 与 `proto` 一样是**进战斗的第三样东西**：`proto` 决定属性怎么摊成形状，
     /// 战技决定这份属性按什么节拍花出去。没有它，同阶同原型的两位神
-    /// （例如老子与尼约德）在战斗里逐位可互换——卡面是两个名字，打起来是同一个人。
+    /// （例如同为坦克的呼延灼与孟康）在战斗里逐位可互换——卡面是两个名字，打起来是同一个人。
     ///
     /// 从卡带进来，不从配置反查：`GodEntry` 是"上阵那一刻的镜像"，
     /// 反查要带 `CardPool`（一个 `Res`）进战斗装配，而那条路每多一个依赖，
@@ -438,43 +444,29 @@ impl Roster {
 /// 阶位一起带上：合成的材料判定要看它（`MergeKey` 的三要素之一），
 /// 而这张表已经是"这套阵容的身份表"，再单开一份映射迟早会漂。
 fn demo_picks(config: &Config) -> Vec<(String, PantheonView, ProtoKeyCfg, u8, tog_core::Art)> {
-    let find = |id: &str| {
-        config
+    let mut picks: Vec<(String, PantheonView, ProtoKeyCfg, u8, tog_core::Art)> = Vec::new();
+    for id in ROSTER_PANTHEONS {
+        let pantheon = config
             .factions
             .pantheons
             .iter()
             .find(|p| p.id == id)
-            .unwrap_or_else(|| panic!("配置缺少阵营 {id}（检查 ROSTER_PANTHEONS 与 factions.ron）"))
-    };
-    let mut picks: Vec<(String, PantheonView, ProtoKeyCfg, u8, tog_core::Art)> = Vec::new();
-    for id in ROSTER_PANTHEONS {
-        let pantheon = find(id);
-        let core = pantheon
-            .god_by_role("Core")
-            .unwrap_or_else(|| panic!("阵营 {id} 缺少 Core 神祇（Config::validate 本应拦住）"));
-        picks.push((
-            core.name.clone(),
-            PantheonView::new(pantheon),
-            core.proto,
-            core.rank,
-            core.art.to_art(),
-        ));
-    }
-    for id in ROSTER_PANTHEONS {
-        let pantheon = find(id);
-        if let Some(support) = pantheon.god_by_role("Support") {
+            .unwrap_or_else(|| panic!("配置缺少行 {id}（检查 ROSTER_PANTHEONS 与 factions.ron）"));
+        // 【S1】整行 6 尊全上，而不是"Core + Support"。
+        // 六尊恰好覆盖六个原型，于是演示阵本身就是"同系五人档 + 六种形状"的样本；
+        // 旧的 3+3 取法在三系各 2 尊下连羁绊第一档（3 人）都凑不出。
+        for god in &pantheon.gods {
             picks.push((
-                support.name.clone(),
+                god.name.clone(),
                 PantheonView::new(pantheon),
-                support.proto,
-                support.rank,
-                support.art.to_art(),
+                god.proto,
+                god.rank,
+                god.art.to_art(),
             ));
         }
     }
     picks
 }
-
 #[cfg(test)]
 impl Roster {
     /// 空阵容，供布阵逻辑的单测直接构造。生产路径只走 [`Roster::from_config`]。

@@ -925,7 +925,7 @@ mod tests {
     fn card(name: &str) -> Card {
         Card {
             name: name.to_string(),
-            pantheon_id: "Confucian".to_string(),
+            pantheon_id: "Metal".to_string(),
             pantheon: "儒".to_string(),
             pantheon_full: "礼乐·儒门".to_string(),
             role: "核心".to_string(),

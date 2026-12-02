@@ -45,8 +45,8 @@ pub mod shop;
 
 pub use arts::Art;
 pub use combat::{
-    Battle, BattleEvent, BattleResult, BattleRules, BoardPos, Crushing, DamageKind, Mitigation,
-    Side, Stats, Unit,
+    Battle, BattleEvent, BattleResult, BattleRules, BoardPos, Crushing, DamageKind, Element,
+    Elements, Mitigation, Side, Stats, Unit, element_mult,
 };
 pub use gear::{Burst, GearStat, GearState, GearTrigger, Proc, Standing, Trigger};
 pub use level::{

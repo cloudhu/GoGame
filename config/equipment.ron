@@ -79,103 +79,103 @@
 (id: "blade_pojun", name: "破军", material: "meteor", target_proto: Warrior,
          standing: [(stat: Atk, pct: 0.352), (stat: Hp, pct: 0.352)],
          cond: [(when: EveryNthHit(4), burst: HitMult(2.25))],
-         pantheon: "Aesir", pv_t1: 50),
+         pantheon: "Fire", pv_t1: 50),
 
         (id: "blade_shishen", name: "弑神", material: "meteor", target_proto: Warrior,
          standing: [(stat: Atk, pct: 0.356), (stat: Hp, pct: 0.356)],
          drawback: [(stat: Def, pct: -0.1)],
          cond: [(when: EveryNthHit(5), burst: HitMult(2.60))],
-         pantheon: "Vedic", pv_t1: 50),
+         pantheon: "Water", pv_t1: 50),
 
         (id: "blade_zhanye", name: "斩业", material: "meteor", target_proto: Assassin,
          standing: [(stat: Atk, pct: 0.547), (stat: Hp, pct: 0.391)],
          drawback: [(stat: Hp, pct: -0.15)],
          cond: [(when: EveryNthHit(3), burst: HitMult(1.80))],
-         pantheon: "Buddhist", pv_t1: 50),
+         pantheon: "Earth", pv_t1: 50),
 
         (id: "blade_zhuri", name: "逐日", material: "meteor", target_proto: Ranger,
          standing: [(stat: Atk, pct: 0.327), (stat: Hp, pct: 0.204)],
          cond: [(when: EveryNthHit(4), burst: HitMult(2.10)), (when: EveryNthHurt(6), burst: Dodge)],
-         pantheon: "NewWorld", pv_t1: 50),
+         pantheon: "Fire", pv_t1: 50),
 
         // ── 星砂系（法术输出，4 件） ─────────────────────────────
 
         (id: "tome_tianshu", name: "天书", material: "starsand", target_proto: Mage,
          standing: [(stat: Mag, pct: 0.352), (stat: Hp, pct: 0.352)],
          cond: [(when: EveryNthHit(4), burst: HitMult(2.25))],
-         pantheon: "Confucian", pv_t1: 50),
+         pantheon: "Metal", pv_t1: 50),
 
         (id: "tome_fentian", name: "焚天", material: "starsand", target_proto: Mage,
          standing: [(stat: Mag, pct: 0.374), (stat: Hp, pct: 0.34)],
          drawback: [(stat: Res, pct: -0.25)],
          cond: [(when: EveryNthHit(4), burst: HitMult(2.40))],
-         pantheon: "Aesir", pv_t1: 50),
+         pantheon: "Fire", pv_t1: 50),
 
         (id: "tome_guanxing", name: "观星", material: "starsand", target_proto: Mage,
          standing: [(stat: Mag, pct: 0.435), (stat: Hp, pct: 0.335)],
          cond: [(when: EveryNthHit(3), burst: HitMult(1.75))],
-         pantheon: "Daoist", pv_t1: 50),
+         pantheon: "Wood", pv_t1: 50),
 
         (id: "tome_shehun", name: "摄魂", material: "starsand", target_proto: Support,
          standing: [(stat: Mag, pct: 0.276), (stat: Hp, pct: 0.307)],
          cond: [(when: EveryNthHit(5), burst: HitMult(2.50)), (when: OnHpBelow(40), burst: HealSelf(0.12))],
-         pantheon: "Buddhist", pv_t1: 50),
+         pantheon: "Earth", pv_t1: 50),
 
         // ── 神木系（生存，3 件） ───────────────────────────────
 
         (id: "armor_busimu", name: "不死木", material: "divinewood", target_proto: Tank,
          standing: [(stat: Atk, pct: 0.154), (stat: Hp, pct: 0.616)],
          cond: [(when: EveryNthHurt(4), burst: Dodge)],
-         pantheon: "Daoist", pv_t1: 50),
+         pantheon: "Wood", pv_t1: 50),
 
         (id: "armor_fanshang", name: "反伤甲", material: "divinewood", target_proto: Tank,
          standing: [(stat: Atk, pct: 0.243), (stat: Hp, pct: 0.809)],
          drawback: [(stat: Atk, pct: -0.15)],
          cond: [(when: EveryNthHurt(5), burst: Dodge)],
-         pantheon: "Aesir", pv_t1: 50),
+         pantheon: "Fire", pv_t1: 50),
 
         (id: "armor_shengmingshu", name: "生命树", material: "divinewood", target_proto: Support,
          standing: [(stat: Mag, pct: 0.128), (stat: Hp, pct: 0.512)],
          cond: [(when: EveryNthHurt(4), burst: Dodge), (when: OnHpBelow(35), burst: HealSelf(0.15))],
-         pantheon: "Vedic", pv_t1: 50),
+         pantheon: "Water", pv_t1: 50),
 
         // ── 玄冰系（减伤，3 件） ───────────────────────────────
 
         (id: "guard_bingxin", name: "冰心", material: "frostiron", target_proto: Tank,
          standing: [(stat: Atk, pct: 0.144), (stat: Hp, pct: 0.718)],
          cond: [(when: OnHpBelow(40), burst: HealSelf(0.25))],
-         pantheon: "Confucian", pv_t1: 50),
+         pantheon: "Metal", pv_t1: 50),
 
         (id: "guard_xuanbing", name: "玄冰甲", material: "frostiron", target_proto: Tank,
          standing: [(stat: Atk, pct: 0.219), (stat: Hp, pct: 0.875)],
          drawback: [(stat: Atk, pct: -0.2)],
          cond: [(when: EveryNthHurt(4), burst: Dodge)],
-         pantheon: "Aesir", pv_t1: 50),
+         pantheon: "Fire", pv_t1: 50),
 
         (id: "guard_jingbi", name: "镜壁", material: "frostiron", target_proto: Support,
          standing: [(stat: Mag, pct: 0.157), (stat: Hp, pct: 0.628)],
          drawback: [(stat: Mag, pct: -0.1)],
          cond: [(when: EveryNthHurt(3), burst: Dodge)],
-         pantheon: "Daoist", pv_t1: 50),
+         pantheon: "Wood", pv_t1: 50),
 
         // ── 雷髓系（进攻节奏，3 件） ─────────────────────────────
 
         (id: "ring_leifa", name: "雷罚", material: "thunder", target_proto: Assassin,
          standing: [(stat: Atk, pct: 0.475), (stat: Hp, pct: 0.317)],
          cond: [(when: EveryNthHit(3), burst: HitMult(1.70))],
-         pantheon: "Vedic", pv_t1: 50),
+         pantheon: "Water", pv_t1: 50),
 
         (id: "ring_jifeng", name: "疾风", material: "thunder", target_proto: Ranger,
          standing: [(stat: Atk, pct: 0.478), (stat: Hp, pct: 0.319)],
          drawback: [(stat: Def, pct: -0.2)],
          cond: [(when: EveryNthHit(4), burst: HitMult(2.00))],
-         pantheon: "NewWorld", pv_t1: 50),
+         pantheon: "Metal", pv_t1: 50),
 
         (id: "ring_pokong", name: "破空", material: "thunder", target_proto: Warrior,
          standing: [(stat: Atk, pct: 0.381), (stat: Hp, pct: 0.317)],
          drawback: [(stat: Res, pct: -0.3)],
          cond: [(when: EveryNthHit(4), burst: HitMult(2.40))],
-         pantheon: "Buddhist", pv_t1: 50),
+         pantheon: "Earth", pv_t1: 50),
 
         // ── 月华系（循环，3 件） ───────────────────────────────
 
@@ -183,19 +183,19 @@
          standing: [(stat: Mag, pct: 0.489), (stat: Hp, pct: 0.376)],
          drawback: [(stat: Hp, pct: -0.1)],
          cond: [(when: EveryNthHit(4), burst: HitMult(2.10))],
-         pantheon: "Daoist", pv_t1: 50),
+         pantheon: "Wood", pv_t1: 50),
 
         (id: "orb_jingshi", name: "净世", material: "moonlight", target_proto: Support,
          standing: [(stat: Mag, pct: 0.219), (stat: Hp, pct: 0.875)],
          drawback: [(stat: Mag, pct: -0.2)],
          cond: [(when: EveryNthHurt(4), burst: Dodge)],
-         pantheon: "Confucian", pv_t1: 50),
+         pantheon: "Metal", pv_t1: 50),
 
         (id: "orb_lunhuijing", name: "轮回镜", material: "moonlight", target_proto: Tank,
          standing: [(stat: Atk, pct: 0.19), (stat: Hp, pct: 0.864)],
          drawback: [(stat: Atk, pct: -0.15)],
          cond: [(when: OnHpBelow(35), burst: HealSelf(0.30))],
-         pantheon: "Buddhist", pv_t1: 50),
+         pantheon: "Earth", pv_t1: 50),
 
 
     ],
@@ -241,15 +241,14 @@
     // 八阵营之一（北欧叫 Aesir），于是这条共鸣和 20 件装备的 `pantheon`
     // 一起成了坏引用，"神系适配 +25%" 从来没生效过（2026-12-01 修）。
     // 现在 `check_equipment` 会验这两处引用，漏一个就加载期炸。
+    // 【S1】8 神系 → 五行。键必须**正好**是 5 个行 id（`check_equipment` 断言），
+    // 少一个 = 该行凑满三件同系装备也没有回报；多一个 = 那条永远不会触发。
     resonance: {
-        "Confucian": "全队抗性 +10%",
-        "Buddhist":  "该神祇阵亡时，友方回复 20% 生命",
-        "Daoist":    "每回合回蓝 +20%",
-        "Aesir":     "全队攻击 +15%",
-        "Vanir":     "全队最大生命 +10%",
-        "Jotunn":    "战斗开始时敌方全体攻速 -10%",
-        "Vedic":     "技能伤害 +20%",
-        "NewWorld":  "香火获取 +20%",
+        "Metal": "全队攻击 +15%",
+        "Wood":  "全队最大生命 +10%",
+        "Water": "每回合回蓝 +20%",
+        "Fire":  "技能伤害 +20%",
+        "Earth": "全队抗性 +10%",
     },
 
     // ── 神系适配加成 ───────────────────────────────────────

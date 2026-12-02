@@ -423,33 +423,54 @@ fn level_for(xp: &XpCurve, faith: u64, min: u16, max: u16) -> u16 {
     lo
 }
 
-/// 阵营共鸣：同阵营凑够 `threshold` 尊时，该阵营每尊神的战力乘多少。
+/// 五行羁绊：同阵营的人数落在哪一档，该阵营每尊战力就乘多少。
 ///
 /// # 为什么共鸣是"战力倍率"，不是"某项属性 +10%"
 ///
-/// 属性是**分腿**的，而每尊神只踩两条腿中的一条：
+/// 属性是**分腿**的，而每尊将只踩两条腿中的一条：
 /// 法师的 `atk` 是 0（`combat.ron` 的 `Mage` 一行），加攻击等于什么都没干；
 /// 战士的 `crit_rate` 是 0，按百分比加暴击率也等于零。
-/// 八个阵营各挑一条属性写进配置，必然有几尊神落在"乘 1.1 还是 0"的那一项上——
-/// 而这种失效**不会报错**，只会让玩家觉得"这个共鸣好像没用"。
+/// 五行各挑一条属性写进配置，必然有几尊将落在"乘 1.1 还是 0"的那一项上——
+/// 而这种失效**不会报错**，只会让玩家觉得"这个羁绊好像没用"。
 ///
 /// 战力倍率没有这个洞：它在 `PowerModel` 之前生效，再由六种原型各自换算成形状，
-/// 所以同一句"儒系 +10%"落在法师身上是法强，落在坦克身上是血与防。
+/// 所以同一句"金系 +6%"落在法师身上是法强，落在坦克身上是血与防。
 ///
-/// 代价是共鸣不再自带性格（"儒 = 阵型"那种）。性格留给词条与阵营机制，
-/// 共鸣只负责回答一个问题：**凑同阵营，到底值不值**。
+/// 代价是共鸣不自带性格（"金 = 械印"那种）。性格留给行机制，
+/// 共鸣只负责回答一个问题：**凑同属一行，到底值不值**。
 ///
-/// # 为什么超过阈值不再叠加
+/// `tiers` 是 `(人数门槛, 加成比例)`，**不要求有序**——但要求有序的话，
+/// 调用方就得替配置排序，而配错顺序的症状是"凑了 5 个反而比 3 个弱"，
+/// 不会报错。所以这里自己取最大值，不依赖入参顺序。
 ///
-/// 上阵位只有 6 个，做成阶梯（2 尊 +10%、3 尊 +16%……）会让"能凑就凑满"
-/// 成为唯一解，而凑不满的那一局等于白玩。平给一次，把剩下的决策留给
-/// 同名卡与词条——它们本来就更难凑。
+/// 返回已达成档位里**最高**的那一档，档位之间不叠加：
+/// 阶梯的意义是"要不要为了下一档多上一个同类"的决策点，
+/// 叠加会让"能凑就凑满"变成唯一解，等于取消决策。
+///
+/// # 为什么不是 `count × pct`
+///
+/// 线性增长没有决策点。8 个上阵位里堆满同系永远是唯一解，
+/// 而设计案 §2.6 的三档（3/5/7）本身就是按"取舍"设计的。
 #[must_use]
-pub fn resonance_mult(count: usize, threshold: u8, pct: f32) -> f32 {
-    if threshold == 0 || count < usize::from(threshold) {
-        return 1.0;
+pub fn resonance_mult(count: usize, tiers: &[(u8, f32)]) -> f32 {
+    let mut best: Option<f32> = None;
+    for (need, pct) in tiers {
+        // 门槛写 0 是配置错误，但不能变成"人人都加成"——那等于全局加战力。
+        if *need == 0 || count < usize::from(*need) {
+            continue;
+        }
+        best = Some(best.map_or(*pct, |b: f32| b.max(*pct)));
     }
-    1.0 + pct
+    best.map_or(1.0, |p| 1.0 + p)
+}
+
+/// 已达成的是第几档（1 起，0 表示未达成）。战报与 HUD 用它显示"金 ×3 → 一档"。
+#[must_use]
+pub fn resonance_tier(count: usize, tiers: &[(u8, f32)]) -> usize {
+    tiers
+        .iter()
+        .filter(|(need, _)| *need != 0 && count >= usize::from(*need))
+        .count()
 }
 
 #[cfg(test)]
@@ -697,14 +718,34 @@ mod tests {
     /// 共鸣：凑够阈值才有，且超过阈值不再叠加。
     #[test]
     fn 共鸣只在凑够阈值时生效() {
-        assert_eq!(resonance_mult(0, 2, 0.10), 1.0);
-        assert_eq!(resonance_mult(1, 2, 0.10), 1.0, "一尊不成共鸣");
-        assert!((resonance_mult(2, 2, 0.10) - 1.10).abs() < 1e-6);
+        // 三档：3/5/7。档位之间不叠加，取已达成的最高一档。
+        let tiers = [(3u8, 0.06f32), (5, 0.12), (7, 0.20)];
+        assert_eq!(resonance_mult(0, &tiers), 1.0);
+        assert_eq!(resonance_mult(2, &tiers), 1.0, "两尊不成羁绊");
+        assert!((resonance_mult(3, &tiers) - 1.06).abs() < 1e-6);
         assert!(
-            (resonance_mult(4, 2, 0.10) - 1.10).abs() < 1e-6,
-            "多凑不再加：6 个上阵位里堆满同阵营不该是唯一解"
+            (resonance_mult(4, &tiers) - 1.06).abs() < 1e-6,
+            "四尊仍是一档"
         );
-        // 阈值写 0 是配置错误，但不能变成"人人都 +10%"——那等于全局加战力。
-        assert_eq!(resonance_mult(3, 0, 0.10), 1.0);
+        assert!((resonance_mult(5, &tiers) - 1.12).abs() < 1e-6);
+        assert!(
+            (resonance_mult(6, &tiers) - 1.12).abs() < 1e-6,
+            "六尊没到七人档，不该跳到 20%"
+        );
+        assert!((resonance_mult(7, &tiers) - 1.20).abs() < 1e-6);
+        assert!(
+            (resonance_mult(9, &tiers) - 1.20).abs() < 1e-6,
+            "超过最高档不再叠加：堆满一系不该是唯一解"
+        );
+        // 门槛写 0 是配置错误，但不能变成"人人都加成"——那等于全局加战力。
+        assert_eq!(resonance_mult(3, &[(0, 0.10)]), 1.0);
+        // 乱序入参必须给同一个答案：配错顺序的症状是"凑 5 个反而比 3 个弱"，不会报错。
+        let shuffled = [(7u8, 0.20f32), (3, 0.06), (5, 0.12)];
+        assert!((resonance_mult(5, &shuffled) - 1.12).abs() < 1e-6);
+        // 档位序号：HUD 与战报要显示"金 ×3 → 一档"。
+        assert_eq!(resonance_tier(2, &tiers), 0);
+        assert_eq!(resonance_tier(3, &tiers), 1);
+        assert_eq!(resonance_tier(6, &tiers), 2);
+        assert_eq!(resonance_tier(7, &tiers), 3);
     }
 }

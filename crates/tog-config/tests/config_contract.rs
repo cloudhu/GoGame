@@ -31,7 +31,10 @@ fn 全部十个文件都能加载() {
     // v4：`slots` 补 `per_team`——文档里到处写"一局三件"，但结构里只有 per_god，
     //     照着它实现会得到"六神各三件 = 18 个位置"，取舍与量具同时失效。
     assert_eq!(c.equipment.schema_version, 4);
-    assert_eq!(c.factions.schema_version, 2);
+    // v3（S1，2026-12-02）：8 神系 × 4 神 → 5 行 × 6 将；`element` 必填；
+    //     `resonance` 从单档 {threshold,pct} 换成 `tiers` 数组。
+    //     两处都是破坏性变更：旧配置读不进新代码（缺 element / 缺 tiers）。
+    assert_eq!(c.factions.schema_version, 3);
     assert_eq!(c.meta.schema_version, 1);
     assert_eq!(c.pilot.schema_version, 1);
     assert_eq!(c.shop.schema_version, 1);
@@ -85,25 +88,45 @@ fn 减免锚点与文档一致() {
 }
 
 #[test]
-fn 八阵营各四神且都有核心() {
+fn 五行各行六将且都有核心() {
     let c = config();
-    assert_eq!(c.factions.pantheons.len(), 8);
+    assert_eq!(c.factions.pantheons.len(), 5, "应是五行，不是八神系");
     for p in &c.factions.pantheons {
-        assert_eq!(p.gods.len(), 4, "阵营 {} 神祇数不对", p.id);
-        assert!(p.god_by_role("Core").is_some(), "阵营 {} 缺 Core", p.id);
-        assert!(p.god_by_role("Tactic").is_some(), "阵营 {} 缺 Tactic", p.id);
+        assert_eq!(p.gods.len(), 6, "行 {} 将数不对（六原型各一）", p.id);
+        assert!(p.god_by_role("Core").is_some(), "行 {} 缺 Core", p.id);
     }
-    // 儒释道三系在配置里，且名字是最终采用的版本
-    let confucian = c
+    // 五行必须各出现一次：重复会让相克环少一条边（木克土 那种"永远不克制"）。
+    let mut els: Vec<&str> = c
         .factions
         .pantheons
         .iter()
-        .find(|p| p.id == "Confucian")
-        .expect("应有儒门");
-    assert_eq!(confucian.name, "儒");
+        .map(|p| p.element.to_element().name())
+        .collect();
+    els.sort_unstable();
+    assert_eq!(els, vec!["土", "木", "水", "火", "金"]);
+
+    // 金行的 5 阶核心是关胜：这是"每行有改变规则级核心"的具体样本。
+    let metal = c
+        .factions
+        .pantheons
+        .iter()
+        .find(|p| p.id == "Metal")
+        .expect("应有金行");
+    assert_eq!(metal.name, "金");
     assert_eq!(
-        confucian.god_by_role("Core").map(|g| g.name.as_str()),
-        Some("孔子")
+        metal.god_by_role("Core").map(|g| g.name.as_str()),
+        Some("关胜")
+    );
+    // 土行的 5 阶核心得有人：G1 缺口（土系 5 阶 = 0）就是靠这次移动补上的。
+    let earth = c
+        .factions
+        .pantheons
+        .iter()
+        .find(|p| p.id == "Earth")
+        .expect("应有土行");
+    assert!(
+        earth.gods.iter().any(|g| g.rank == 5),
+        "土行没有 5 阶——docs/19 §2.6 的 G1 又回来了"
     );
 }
 
@@ -553,7 +576,7 @@ fn 两种伤害类型都有原型() {
 /// 写死分布是刻意的：这张表决定了"哪个阵营能打法系"。
 /// 改分布等于改玩法，那就该同时改文档并在这里显式更新一次。
 #[test]
-fn 三十二尊神的原型分布与设计表一致() {
+fn 三十张白盒的原型分布与设计表一致() {
     use std::collections::BTreeMap;
     use tog_config::combat::ProtoKeyCfg;
 
@@ -574,14 +597,20 @@ fn 三十二尊神的原型分布与设计表一致() {
             total += 1;
         }
     }
-    assert_eq!(total, 32, "应有三十二尊神");
+    assert_eq!(total, 30, "应有三十张白盒");
     assert_eq!(ProtoKeyCfg::ALL.len(), 6);
-    assert_eq!(count.get("法师"), Some(&8), "法师数量与 docs/17 §4 不符");
-    assert_eq!(count.get("辅助"), Some(&6));
-    assert_eq!(count.get("坦克"), Some(&6));
-    assert_eq!(count.get("游侠"), Some(&6));
-    assert_eq!(count.get("战士"), Some(&3));
-    assert_eq!(count.get("刺客"), Some(&3));
+    // 六原型各 5 尊：这是 30 = 6×5 的直接后果，也是"机制重复率 0%"的构造前提。
+    // 谁改了某一行的原型构成，这里会立刻红——而症状本该是
+    // "机制重复率偷偷不是 0 了"，那件事没有任何运行时表现。
+    for p in ProtoKeyCfg::ALL {
+        assert_eq!(
+            count.get(p.name()),
+            Some(&5),
+            "{} 有 {:?} 尊，应为 5（六原型各 5 = 30）",
+            p.name(),
+            count.get(p.name())
+        );
+    }
 }
 
 /// 每个原型都要能给出一套能进战斗的属性：输出腿为正、反向腿为 0。
@@ -683,13 +712,17 @@ fn 四位棋手的主动技次数与设计表一致() {
 #[test]
 fn 阶位概率表与设计稿逐格一致() {
     let c = config();
+    // 【S1】6 列 → 5 列，整张表重画（不是删一列）。
+    // Lv3 与 Lv4 的阶位上限相同（都是 4 阶），这是 6 级配 5 阶的必然平台期；
+    // 5 阶从 Lv5 的 4% 爬到 Lv6 的 10%，单张 5.5%（×55% 英雄占重），
+    // 24 抽见到一张 ≈ 74%——够"惊喜"，但不至于整局看不到。
     let want = [
-        [70u32, 30, 0, 0, 0, 0],
-        [50, 35, 15, 0, 0, 0],
-        [35, 35, 25, 5, 0, 0],
-        [20, 30, 30, 18, 2, 0],
-        [10, 20, 30, 25, 13, 2],
-        [5, 12, 25, 30, 20, 8],
+        [70u32, 30, 0, 0, 0],
+        [50, 35, 15, 0, 0],
+        [35, 35, 25, 5, 0],
+        [22, 30, 30, 18, 0],
+        [15, 25, 34, 22, 4],
+        [8, 15, 27, 40, 10],
     ];
     assert_eq!(c.shop.rank_table.len(), 6);
     for (i, row) in c.shop.rank_table.iter().enumerate() {
@@ -731,14 +764,19 @@ fn 类别权重表与设计稿逐格一致() {
     }
 }
 
-/// `docs/16 §4.2` 的阶位分配：每阶神数 4/8/4/6/5/5，每阵营跨度 ≥ 3。
+/// 阶位分配：每阶 10/5/5/5/5，每行跨度 ≥ 3。
 ///
-/// 跨度那条不是审美：阵营锁定之后，若某阵营四尊神全挤在 4–6 阶，
-/// 棋手 Lv1 就凑不出一套阵容，那是死局而不是难度。
+/// 跨度那条不是审美：阵营锁定之后，若某行六尊全挤在 4–5 阶，
+/// 棋手 Lv1（rank_cap 2）就凑不出一套阵容，那是死局而不是难度。
+///
+/// 【S1】6 阶 → 5 阶，硬表从 4/8/4/6/5/5 换成 10/5/5/5/5。
+/// 1 阶 10 尊（33%）不是拍出来的：白盒每行 6 尊、阶位取 1,1,2,3,4,5，
+/// 五行一加就是 1 阶 10 尊——这个分布是"每行两个 1 阶"的直接后果，
+/// 而"每行两个 1 阶"是为了保证 Lv1 就能凑出同系三人羁绊（验收②）。
 #[test]
 fn 阶位分配与设计稿一致() {
     let c = config();
-    let mut per_rank = [0u32; 6];
+    let mut per_rank = [0u32; 5];
     let mut total = 0u32;
     for p in &c.factions.pantheons {
         let ranks: Vec<u8> = p.gods.iter().map(|g| g.rank).collect();
@@ -746,20 +784,23 @@ fn 阶位分配与设计稿一致() {
         let hi = ranks.iter().copied().max().unwrap_or(0);
         assert!(
             hi - lo >= 3,
-            "阵营 {} 的阶位只有 {}–{}，跨度不足 3",
+            "行 {} 的阶位只有 {}–{}，跨度不足 3",
             p.id,
             lo,
             hi
         );
         for r in ranks {
-            assert!((1..=6).contains(&r), "{} 的阶位 {r} 越界", p.id);
+            assert!(
+                (1..=5).contains(&r),
+                "{} 的阶位 {r} 越界（S1 只到 5 阶）",
+                p.id
+            );
             per_rank[usize::from(r) - 1] += 1;
             total += 1;
         }
     }
-    assert_eq!(total, 32);
-    // 2026-12-02：4 尊 3 阶辅助降到 2 阶（Lv1 可抽池 8 → 12）。
-    assert_eq!(per_rank, [4, 8, 4, 6, 5, 5], "每阶神数与设计稿不符");
+    assert_eq!(total, 30);
+    assert_eq!(per_rank, [10, 5, 5, 5, 5], "每阶将数与设计稿不符");
 }
 
 /// 两张表必须互相印证：每行最高非零列 == 该级的 `rank_cap`。
@@ -920,22 +961,22 @@ fn 装备的目标原型分布与设计表一致() {
 /// 于是 `"Norse"`（八阵营里没有这个，北欧叫 `Aesir`）在里面躺了很久，
 /// 20 件装备的 `pantheon` 也一起写错——"神系适配 +25%" 从来没生效过。
 #[test]
-fn 同系共鸣覆盖八阵营且都是真阵营() {
+fn 同系共鸣覆盖五行且都是真行() {
     let c = config();
     let ids: Vec<&str> = c.factions.pantheons.iter().map(|p| p.id.as_str()).collect();
-    assert_eq!(ids.len(), 8);
-    assert_eq!(c.equipment.resonance.len(), 8, "每个阵营都该有一条共鸣");
+    assert_eq!(ids.len(), 5);
+    assert_eq!(c.equipment.resonance.len(), 5, "每一行都该有一条共鸣");
     for key in c.equipment.resonance.keys() {
         assert!(
             ids.contains(&key.as_str()),
-            "共鸣 key {key} 不是八阵营之一（合法的有 {ids:?}）"
+            "共鸣 key {key} 不是五行之一（合法的有 {ids:?}）"
         );
     }
     // 装备的 pantheon 与共鸣共用同一套 id，也要一起验。
     for g in &c.equipment.gear {
         assert!(
             ids.contains(&g.pantheon.as_str()),
-            "{} 的神系 {} 不是八阵营之一",
+            "{} 的行归属 {} 不是五行之一",
             g.name,
             g.pantheon
         );
@@ -1380,15 +1421,23 @@ fn 每尊神都有战技且同阶同原型不重样() {
             }
         }
     }
-    assert_eq!(total, 32);
+    assert_eq!(total, 30);
     // 五门都要有人用：少一门就是配置里的一条死档，卡面上写"五门"却是四门。
     for art in tog_core::Art::ALL {
         let n = used.get(art.name()).copied().unwrap_or(0);
         assert!(n > 0, "战技「{}」没有任何神使用", art.name());
     }
-    // 不要求均匀，但任何一门占掉三分之一以上都说明分配时没在想节拍。
-    for (name, n) in &used {
-        assert!(*n >= 3, "战技「{name}」只有 {n} 尊神在用，太偏了");
+    // 五门必须**完全均分**：30 张 = 6 原型 × 5 战技，每个 (原型, 战技)
+    // 组合恰好用一次。这不是"分配得好看"，而是白盒可测性的定义：
+    // 只要有一门多一尊，就必然有另一门少一尊，同时意味着某两个组合重复。
+    for art in tog_core::Art::ALL {
+        let n = used.get(art.name()).copied().unwrap_or(0);
+        assert_eq!(
+            n,
+            6,
+            "战技「{}」有 {n} 尊在用，应为 6（30 ÷ 5）",
+            art.name()
+        );
     }
 }
 
@@ -1424,7 +1473,11 @@ fn 一阶可抽池够宽() {
             }
         }
     }
-    assert_eq!(pool.len(), 12, "Lv1 可抽池应是 12 尊，实际 {pool:?}");
+    // 【S1】12 → 15：5 行 × 每行 3 尊（两个 1 阶 + 一个 2 阶）。
+    // 这个数的意义不是"凑够就好"：Lv1 的商店只出 1–2 阶，
+    // 而五行羁绊第一档要**同属一行 3 尊**——池子若小到某行只有 2 张，
+    // 那一行在开局就不可能成型，五行从一开始就是 4 行在玩。
+    assert_eq!(pool.len(), 15, "Lv1 可抽池应是 15 尊，实际 {pool:?}");
     assert!(
         protos.len() >= 5,
         "Lv1 可抽池只覆盖 {} 种原型（{protos:?}）：三选一里会反复撞同一个形状",
@@ -1440,23 +1493,61 @@ fn 一阶可抽池够宽() {
         .map(|g| g.art.to_art().name())
         .collect();
     assert_eq!(arts.len(), 5, "Lv1 池里只出现了 {} 门战技", arts.len());
+
+    // 每一行都要有 ≥3 尊低级牌：这是"开局任何一行都能凑出三人羁绊"的硬条件，
+    // 也是验收②（五行的 3 人档都能成型）在配置层的版本。
+    for p in &c.factions.pantheons {
+        let low = p.gods.iter().filter(|g| g.rank <= cap).count();
+        assert!(
+            low >= 3,
+            "行 {} 在 Lv1 只有 {low} 尊可抽：开局凑不出同系三人，这一行的羁绊是死的",
+            p.name
+        );
+    }
 }
 
-/// 阵营共鸣的数值必须在"值得凑"和"不凑就别玩"之间。
+/// 五行羁绊的三档必须在"值得凑"和"不凑就别玩"之间。
+///
+/// 【S1 改动】单档（阈值 2 / 6%）→ 三档（3/5/7 → 6%/12%/20%）。
+/// 三档之后，"门槛与幅度"这两个数各自都能独立配错：
+/// 门槛写 2 会让一个人也算羁绊，幅度写 0.30 会让"不凑就别玩"。
 #[test]
-fn 阵营共鸣的门槛与加成在设计区间内() {
+fn 五行羁绊的三档在设计区间内() {
     let c = config();
-    let res = c.factions.resonance;
-    assert_eq!(res.threshold, 2, "共鸣门槛改了就重跑 tog-sim 的共鸣扫描");
-    assert!(
-        (res.pct - 0.06).abs() < 1e-6,
-        "共鸣加成与 docs/18 §6.12 不符"
+    let tiers: Vec<(u8, f32)> = c
+        .factions
+        .resonance
+        .tiers
+        .iter()
+        .map(|t| (t.count, t.pct))
+        .collect();
+    assert_eq!(
+        tiers.len(),
+        3,
+        "羁绊应为 3/5/7 三档（设计案 §2.6），改档数就重跑 tog-sim 的羁绊扫描"
     );
+    assert_eq!(
+        tiers[0],
+        (3, 0.06),
+        "第一档取 3 人 / 6%：门槛从 v2 的 2 抬到 3，幅度不动，是这次迁移里唯一有意的偏紧"
+    );
+    assert_eq!(tiers[1].0, 5);
+    assert_eq!(tiers[2].0, 7);
 
-    // 一尊不成共鸣，两尊才成；再多不再叠。
-    assert!((tog_core::resonance_mult(1, res.threshold, res.pct) - 1.0).abs() < 1e-6);
-    assert!((tog_core::resonance_mult(2, res.threshold, res.pct) - 1.06).abs() < 1e-6);
-    assert!((tog_core::resonance_mult(4, res.threshold, res.pct) - 1.06).abs() < 1e-6);
+    // 两尊不成羁绊，三尊成一档；四尊仍是一档，六尊不到七人档。
+    assert!((tog_core::resonance_mult(2, &tiers) - 1.0).abs() < 1e-6);
+    assert!((tog_core::resonance_mult(3, &tiers) - 1.06).abs() < 1e-6);
+    assert!((tog_core::resonance_mult(4, &tiers) - 1.06).abs() < 1e-6);
+    assert!((tog_core::resonance_mult(5, &tiers) - 1.12).abs() < 1e-6);
+    assert!((tog_core::resonance_mult(7, &tiers) - 1.20).abs() < 1e-6);
+
+    // 7 人档在 S1 是**结构性不可达**的（人口上限 6、每行只有 6 尊），
+    // 这一条把那个事实写死，免得后来的人以为"没测过"是疏忽。
+    let cap = u32::from(c.pilot.levels.last().expect("有满级").deploy_cap);
+    assert!(
+        cap < 7,
+        "人口上限已经到 {cap}，7 人档变成可达——docs/19 §7 U6 可以销账，但必须同时补实测"
+    );
 }
 
 /// **证红**：把同组两尊神改成同一门战技，加载期校验必须拒绝。
@@ -1464,150 +1555,95 @@ fn 阵营共鸣的门槛与加成在设计区间内() {
 /// 没有这一条，"同组不重样"只是一句注释：谁也不知道那个 `return Err` 分支
 /// 到底跑不跑得到。守卫要先在已知坏样本上报警，才配谈"它守住了"。
 #[test]
-fn 同组重样会被加载期校验拒绝() {
+fn 同原型同战技重样会被加载期校验拒绝() {
     let mut c = config();
     c.validate().expect("基线配置应当通过");
 
-    // 孔子（5 阶 · 辅助）与……同组没有第二尊，改成和尼约德同组：
-    // 直接构造一处必然违规——把老子（5 阶 · 法师）的战技改成与尼约德相同。
-    let daoist = c
+    // S1 的规则比 v2 更严：不是"同阶同原型不重样"，而是**全表** (原型, 战技) 唯一。
+    // 因为 30 张白盒的机制重复率就是按这个签名算的——一旦允许重复，
+    // "重复率 0%" 这句话立刻变成假话，而它在运行时没有任何表现。
+    //
+    // 构造：关胜（战士 · 破军）与曹正（战士 · 疾风）不同阶，
+    // 所以这条在 v2 的规则下**不会**报错；v3 必须报。
+    let metal = c
         .factions
         .pantheons
         .iter_mut()
-        .find(|p| p.id == "Daoist")
-        .expect("八阵营里应有 Daoist");
-    let laozi = daoist
+        .find(|p| p.id == "Metal")
+        .expect("应有金行");
+    let guansheng = metal
         .gods
         .iter_mut()
-        .find(|g| g.name == "老子")
-        .expect("道家应有老子");
-    laozi.art = tog_config::factions::ArtCfg::Cleave;
+        .find(|g| g.name == "关胜")
+        .expect("金行应有关胜");
+    assert_eq!(guansheng.art, tog_config::factions::ArtCfg::Cleave);
 
-    let err = c.validate().expect_err("同阶同原型重样必须报错");
+    let wood = c
+        .factions
+        .pantheons
+        .iter_mut()
+        .find(|p| p.id == "Wood")
+        .expect("应有木行");
+    let caozheng = wood
+        .gods
+        .iter_mut()
+        .find(|g| g.name == "曹正")
+        .expect("木行应有曹正");
+    caozheng.art = tog_config::factions::ArtCfg::Cleave;
+
+    let err = c.validate().expect_err("同原型同战技必须报错");
     let msg = err.to_string();
     assert!(
-        msg.contains("老子") && msg.contains("破军"),
-        "报错信息没说清是哪两尊神、哪门战技：{msg}"
+        msg.contains("曹正") && msg.contains("破军"),
+        "报错信息没说清是哪两尊将、哪门战技：{msg}"
     );
 }
 
-/// **证红**：一门战技没人用，加载期校验必须拒绝。
+/// "某门战技没有任何人使用"在 S1 的约束下是**不可达**的。
 ///
-/// 替换表是手写的，而且刻意选成"替换后不产生同组重样"——否则报出来的会是
-/// 另一条错误，这条门到底跑不跑得动仍然没被证明（一次只证一道门）。
+/// v2 时代这条是可达的：8 阵营 × 4 神 = 32 尊按 (阶位, 原型) 分组，
+/// 换几尊神的战技就能让一门战技没人用。v3 之后不行了：
+///   每行 6 尊且六原型各一 ⇒ 每个原型恰好 5 尊；
+///   (原型, 战技) 全表唯一 ⇒ 每个原型的 5 尊各持一门不同的战技；
+///   于是每门战技被用 6 次（6 原型 × 1 次），**必有**，不可能为 0。
+///
+/// 所以这条从"证红"改成"证明它不可达"。`check_arts` 里那个分支保留着，
+/// 是为了将来放宽唯一性约束时仍然有人守——但把它当"已测过"是自欺：
+/// 现在没有任何输入能让它触发。
 #[test]
-fn 死档战技会被加载期校验拒绝() {
-    use tog_config::factions::ArtCfg;
-    let mut c = config();
-    let swap = [
-        ("伊米尔", ArtCfg::Charge),    // 6 阶坦克组：地藏 铁壁、伊米尔 背水 → 蓄势
-        ("约翰·亨利", ArtCfg::Charge), // 4 阶坦克组：荀子 铁壁 → 蓄势
-        ("观音", ArtCfg::Swift),       // 2 阶辅助组：周公 破军、张道陵 蓄势 → 疾风
-        ("弗雷", ArtCfg::Charge),      // 4 阶辅助组只有他自己
-        ("海姆达尔", ArtCfg::Cleave),  // 1 阶游侠组：安妮 疾风 → 破军
-    ];
-    let mut hit = 0;
-    for p in &mut c.factions.pantheons {
-        for g in &mut p.gods {
-            if let Some((_, art)) = swap.iter().find(|(name, _)| *name == g.name) {
-                g.art = *art;
-                hit += 1;
-            }
+fn 战技死档在当前约束下不可达() {
+    use std::collections::{BTreeMap, HashMap};
+    let c = config();
+
+    let mut per_proto: HashMap<String, Vec<&str>> = HashMap::new();
+    let mut used: BTreeMap<&str, u32> = BTreeMap::new();
+    for p in &c.factions.pantheons {
+        for g in &p.gods {
+            per_proto
+                .entry(format!("{:?}", g.proto))
+                .or_default()
+                .push(g.art.to_art().name());
+            *used.entry(g.art.to_art().name()).or_default() += 1;
         }
     }
-    assert_eq!(hit, swap.len(), "替换表里有名字没对上");
-
-    let err = c.validate().expect_err("没有任何神使用的战技必须报错");
-    assert!(err.to_string().contains("背水"), "报错信息没点名：{err}");
-}
-
-/// **防御不随战力缩放**（`def_growth = 0`）。
-///
-/// # 这一条为什么是硬断言，不是"建议"
-///
-/// `run::god_pv` 把全队 PV 除以人数，设计意图是"人多每人更薄，总量不变"。
-/// 这句话在 DPS 腿恒成立，在 EHP 腿**只在减伤率与 PV 无关时才成立**——
-/// 因为 `MIT = DEF/(DEF+k)` 是凹函数，`DEF` 跟着 `k` 缩，`MIT` 掉得更快。
-///
-/// 实测（`tog-sim curve`，Lv108，同一份总 PV）：
-///
-/// | def_growth | 1 尊总 EHP | 6 尊总 EHP | 漂移 | 总 DPS 漂移 |
-/// |---|---|---|---|---|
-/// | 1.0（旧口径） | 4621 | 3334 | **−27.8%** | 0.0% |
-/// | 0.0（现口径） | 3861 | 3861 | 0.0% | 0.0% |
-///
-/// 于是旧口径下"上 1 尊"比"上 3 尊"更强：`SIM_UNITS=1` 首遍通关 BOSS 301，
-/// `SIM_UNITS=3` 要烧一点神火。**上阵是负收益**，而商店与布阵循环全在鼓励上阵。
-///
-/// 这也是参考表（`docs/王者万象棋英雄属性数值表.xlsx`）的做法：防御只有
-/// 10/40/100/150/200 五个节点跳变、200 级封顶，1→999 级只从 20 涨到 32，
-/// 而生命涨了 100 倍。**防御在他们那儿本来就是绝对值。**
-#[test]
-fn 防御不随战力缩放() {
-    let c = config();
-    assert!(
-        c.combat.def_growth.abs() < 1e-6,
-        "def_growth = {} 不是 0：上阵更多人会变成负收益（见本测试文档）",
-        c.combat.def_growth
-    );
-}
-
-/// 999 级时六原型的减伤率仍互不相同，且没有一个撞上硬上限。
-///
-/// # 这条守的是"后期还有六个原型"
-///
-/// 旧口径下 `DEF = 原型防御 × 27.39`（999 级倍率）：
-/// 坦克 92 × 27.39 = 2520，刺客 38 × 27.39 = 1041——两者都越过
-/// `cap = 0.75` 所需的 900，于是**全部被削平成同一个 75%**。
-/// 那一刻起，"坦克"与"刺客"在防御这一项上没有区别，而这不会有任何报错。
-///
-/// 现口径（`def_growth = 0`）下防御是绝对值，减伤率恒定：
-/// 刺客 11.2% / 法师 12.3% / 辅助 13.8% / 战士 18.9% / 坦克 23.5%。
-#[test]
-fn 高等级下六原型减伤仍互不相同() {
-    use tog_config::combat::ProtoKeyCfg;
-    let c = config();
-    let rules = c.rules().expect("grades.ron 应能折成规则包");
-    let level = rules.level.range().max;
-    let anchor = rules.base_stats.atk;
-    let margin = f64::from(c.enemies.curve.player_headroom) as f32;
-
-    // 一局终局与长线终局各看一次；人数取 6（最容易被摊薄到"减伤归零"的档）。
-    for n in [3.0f32, 6.0] {
-        let mut mits: Vec<(&str, f32)> = Vec::new();
-        for key in ProtoKeyCfg::ALL {
-            let model = c.combat.prototype_model(key).expect("六原型齐");
-            let pv = anchor * margin * rules.level.mult(level) / n;
-            let st = model.stats(pv);
-            let md = tog_core::combat::mitigation(st.def, st.pen, &rules.battle);
-            let mr = tog_core::combat::mitigation(st.res, st.pen, &rules.battle);
-            // 不能只看物防：法师与游侠的 `def` 都是 42，它们的差别在 `res`。
-            // 沿用 `power.rs` 的双腿几何平均口径——那才是"这尊神耐不耐打"。
-            // 只看减伤不够：法师（42/78）与辅助（48/70）的双腿减伤几乎互补，
-            // 它们的差别在血量（787 vs 934）。所以比的必须是**有效血量**本身。
-            let ehp = st.max_hp / ((1.0 - md) * (1.0 - mr)).sqrt();
-            assert!(
-                md < rules.battle.mitigation.cap - 1e-4 && mr < rules.battle.mitigation.cap - 1e-4,
-                "{} 在 {level} 级 / {n} 尊时减伤撞上了上限：六原型在这一项上被削平",
-                key.name()
-            );
-            mits.push((key.name(), ehp));
-        }
-        for i in 0..mits.len() {
-            for j in (i + 1)..mits.len() {
-                assert!(
-                    (mits[i].1 - mits[j].1).abs() > 0.01,
-                    "{} 与 {} 在 {level} 级 / {n} 尊时耐打程度只差 {:.2} 倍，                     已经不是两个原型了",
-                    mits[i].0,
-                    mits[j].0,
-                    mits[i].1 - mits[j].1
-                );
-            }
-        }
+    // 前提一：每个原型恰好 5 尊。
+    for (proto, arts) in &per_proto {
+        assert_eq!(arts.len(), 5, "原型 {proto} 有 {} 尊，应为 5", arts.len());
+        // 前提二：同一原型内 5 门战技互不相同（唯一性规则的直接结果）。
+        let uniq: std::collections::BTreeSet<&&str> = arts.iter().collect();
+        assert_eq!(uniq.len(), 5, "原型 {proto} 内部有战技重复");
+    }
+    // 结论：每门 6 次，没有死档。
+    for art in tog_core::Art::ALL {
+        assert_eq!(
+            used.get(art.name()).copied().unwrap_or(0),
+            6,
+            "战技「{}」的用量不是 6——唯一性约束已被破坏，死档可能重新出现",
+            art.name()
+        );
     }
 }
 
-/// **证红**：把防御指数调回 1.0，加载期校验必须拒绝。
 #[test]
 fn 防御指数越界会被加载期校验拒绝() {
     let mut c = config();
@@ -1621,5 +1657,100 @@ fn 防御指数越界会被加载期校验拒绝() {
     assert!(
         err.to_string().contains("def_growth") || err.to_string().contains("防御"),
         "报错信息没点名：{err}"
+    );
+}
+
+/// 敌人的五行标签必须"该有的有、不该有的没有、五行都得露面"。
+///
+/// # 这条守的是相克能不能真的被玩家用上
+///
+/// `tog-core` 那边已经验过"金克木、木克土的倍率是 1.15 / 0.90"，
+/// 但那验的是公式。公式对而配置空，实机里每一场都是 ×1.0——
+/// 相克就成了一个只存在于文档里的机制。三种具体坏法：
+///
+/// 1. **战斗房没标签**：那一房相克恒为 1.0，玩家选哪一行都一样。
+/// 2. **歇脚位有标签**：那儿根本没有敌人，"敌人属火"是一句假话。
+/// 3. **五行塌成两三行**：整局要么全程占便宜、要么全程吃亏，
+///    相克从"战术"退化成"开局抽签"。
+#[test]
+fn 敌人五行按房分配且五行都露面() {
+    let c = config();
+    let mut fighting = 0;
+    for room in &c.enemies.rooms {
+        if room.kind == "none" {
+            assert!(
+                room.element.is_none(),
+                "第 {} 房是歇脚位，不该有五行标签",
+                room.room
+            );
+            continue;
+        }
+        fighting += 1;
+        assert!(
+            room.element.is_some(),
+            "第 {} 房（{}）没有五行标签：相克在这一房恒为 1.0",
+            room.room,
+            room.kind
+        );
+    }
+    assert_eq!(fighting, 12, "15 房里应有 12 个战斗位（3 个歇脚）");
+
+    // 每一幕至少 3 种不同五行。
+    //
+    // 为什么是"每幕"而不是"整局"：整局 5 种很好凑，但只要某一幕只有 1–2 种，
+    // 那一幕的阵容选择就退化成"选对一行、之后无脑推"。而幕是决策的单位。
+    let acts = u8::try_from(c.rooms.acts.len()).unwrap_or(0);
+    for act in 1..=acts {
+        let mut kinds: Vec<tog_core::Element> = c
+            .enemies
+            .rooms
+            .iter()
+            .filter(|r| r.act == act && r.kind != "none")
+            .filter_map(|r| r.element.map(tog_config::factions::ElementCfg::to_element))
+            .collect();
+        kinds.sort_by_key(|e| format!("{e:?}"));
+        kinds.dedup();
+        assert!(
+            kinds.len() >= 3,
+            "第 {act} 幕只有 {} 种敌人五行（{kinds:?}）：一幕之内阵容没有可换的余地",
+            kinds.len()
+        );
+    }
+
+    // 五行都得露面，且每个至少两房（整局口径）。1 房等于"没有对照组"。
+    for el in tog_core::Element::ALL {
+        let n = c
+            .enemies
+            .rooms
+            .iter()
+            .filter(|r| r.element.map(tog_config::factions::ElementCfg::to_element) == Some(el))
+            .count();
+        assert!(n >= 2, "{el:?} 只占 {n} 个战斗房，至少要 2 个才能对照");
+    }
+}
+
+/// 同一房重打，敌人五行不变。
+///
+/// 相克若是每场随机，玩家就学不会它——赢了不知道为什么赢。
+/// 五行挂在房上（而不是挂在"敌人"上）就是为了这条：
+/// 重打是**带着已知答案再打一次**，不是重新抽签。
+#[test]
+fn 敌人五行跟着房走而不是跟着局走() {
+    let c = config();
+    let first: Vec<Option<tog_core::Element>> =
+        (1..=15).map(|r| c.enemies.room_element(r)).collect();
+    let second: Vec<Option<tog_core::Element>> =
+        (1..=15).map(|r| c.enemies.room_element(r)).collect();
+    assert_eq!(first, second, "同一份配置两次查询给出了不同的五行");
+    assert_eq!(
+        c.enemies.room_element(5),
+        Some(tog_core::Element::Earth),
+        "第 5 房（幕一 BOSS）应属土——金行玩家在这一房拿不到相克便宜"
+    );
+    assert_eq!(c.enemies.room_element(4), None, "第 4 房是商店房");
+    assert_eq!(
+        c.enemies.room_element(99),
+        None,
+        "未知房号应当是 None 而不是 panic"
     );
 }

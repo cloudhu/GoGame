@@ -493,7 +493,7 @@ mod tests {
             id,
             name: format!("神{id}"),
             pantheon: crate::board::PantheonView {
-                id: "Confucian".to_string(),
+                id: "Metal".to_string(),
                 name: "儒".to_string(),
                 color: Color::WHITE,
             },

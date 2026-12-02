@@ -387,6 +387,10 @@ mod tests {
                 level_ratio: 0.5,
                 damage_mult: 3.0,
             },
+            elements: crate::combat::Elements {
+                advantage: 1.15,
+                disadvantage: 0.90,
+            },
             capture_log: false,
         }
     }

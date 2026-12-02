@@ -3,6 +3,8 @@
 use serde::Deserialize;
 use std::collections::HashMap;
 
+use crate::factions::ElementCfg;
+
 /// 文件根。
 #[derive(Debug, Clone, Deserialize)]
 pub struct EnemiesFile {
@@ -20,6 +22,26 @@ pub struct EnemiesFile {
     pub bosses: Vec<BossCfg>,
     /// 超时判定。
     pub timeout: TimeoutCfg,
+}
+
+impl EnemiesFile {
+    /// 某房敌人的五行。未知房号或非战斗位返回 `None`。
+    ///
+    /// **为什么五行挂在房上而不是挂在"敌人"上**：敌人不是个体，是
+    /// `composition` 按 `layout` 摊出来的一坨数值（`enemies.ron` 里没有"这只敌人"这个东西）。
+    /// 给一坨数值编造性格是虚构；给一个**房间**打标签则是策划本来就在做的事——
+    /// "这一关的敌人属木"读起来是在说关卡设计，不是在说某个不存在的敌兵。
+    ///
+    /// 副作用是顺带的收益：重打同一房，敌人五行不变，玩家的相克优势也不会因为
+    /// 重开一局而随机翻转——相克是**可规划的**，不是抽奖。
+    #[must_use]
+    pub fn room_element(&self, room: u8) -> Option<tog_core::Element> {
+        self.rooms
+            .iter()
+            .find(|r| r.room == room)
+            .and_then(|r| r.element)
+            .map(ElementCfg::to_element)
+    }
 }
 
 /// 曲线参数。
@@ -53,6 +75,12 @@ pub struct RoomEnemyCfg {
     pub pv: u32,
     /// 玩家过关所需战力。
     pub need: u32,
+    /// 该房敌人的五行。
+    ///
+    /// 非战斗位（`type: "none"`，歇脚/商店）没有敌人，因此必须是 `None`。
+    /// 这不是可选美化：`element_mult` 对 `None` 恒返回 1.0，
+    /// 若给歇脚位也随手填一行，就等于宣称"这儿有一场相克战斗"，而那儿什么都没有。
+    pub element: Option<ElementCfg>,
 }
 
 /// 波内单位构成。

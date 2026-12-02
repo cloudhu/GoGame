@@ -92,6 +92,102 @@ impl DamageKind {
     }
 }
 
+/// 五行。相克关系（金克木 / 木克土 / 土克水 / 水克火 / 火克金）写在这里，
+/// 不写进配置：它是五行定义的一部分，不是可调参数。
+///
+/// 为什么要一个独立枚举而不是复用阵营 id 字符串：相克要参与**每一次伤害结算**，
+/// 每帧比较 `&str` 是纯浪费，而且拼错一个字就是静默的"永不克制"。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Element {
+    /// 金。
+    Metal,
+    /// 木。
+    Wood,
+    /// 水。
+    Water,
+    /// 火。
+    Fire,
+    /// 土。
+    Earth,
+}
+
+impl Element {
+    /// 全部五行，顺序固定（相生链顺序）。
+    pub const ALL: [Self; 5] = [
+        Self::Metal,
+        Self::Wood,
+        Self::Water,
+        Self::Fire,
+        Self::Earth,
+    ];
+
+    /// 中文名。
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Metal => "金",
+            Self::Wood => "木",
+            Self::Water => "水",
+            Self::Fire => "火",
+            Self::Earth => "土",
+        }
+    }
+
+    /// 克谁。金克木、木克土、土克水、水克火、火克金。
+    #[must_use]
+    pub fn beats(self) -> Self {
+        match self {
+            Self::Metal => Self::Wood,
+            Self::Wood => Self::Earth,
+            Self::Earth => Self::Water,
+            Self::Water => Self::Fire,
+            Self::Fire => Self::Metal,
+        }
+    }
+
+    /// 被谁克。是 [`Element::beats`] 的反函数——
+    /// 单测钉住这条互逆性，否则改一行的克关系会悄悄变成两行。
+    #[must_use]
+    pub fn beaten_by(self) -> Self {
+        match self {
+            Self::Metal => Self::Fire,
+            Self::Wood => Self::Metal,
+            Self::Water => Self::Earth,
+            Self::Fire => Self::Water,
+            Self::Earth => Self::Wood,
+        }
+    }
+}
+
+/// 相克参数。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Elements {
+    /// 克制方打被克方：`1.15` = +15%。
+    pub advantage: f32,
+    /// 被克方打克制方：`0.90` = −10%。
+    pub disadvantage: f32,
+}
+
+/// 五行相克的伤害倍率。
+///
+/// 任一方没有五行（`None`，例如不带属性的敌人或旧夹具）→ 恒为 1.0。
+/// 这条默认值是刻意的：它让"没接五行的局"与迁移前**逐位相同**，
+/// 否则每一份历史基线与单测都会因为一个新乘区而漂移，
+/// 而漂移的原因会看起来像"数值改了"。
+#[must_use]
+pub fn element_mult(attacker: Option<Element>, target: Option<Element>, rules: &Elements) -> f32 {
+    let (Some(a), Some(t)) = (attacker, target) else {
+        return 1.0;
+    };
+    if a.beats() == t {
+        rules.advantage
+    } else if t.beats() == a {
+        rules.disadvantage
+    } else {
+        1.0
+    }
+}
+
 /// 战斗属性。绝对值（已含等级与装备加成），不是基准值。
 ///
 /// 基准值（1 级裸装）在 `config/combat.ron` 的 `base_stats` 里，由数据层读出。
@@ -157,6 +253,8 @@ pub struct BattleRules {
     /// "减伤率看起来变了、其实是因为分母换了"这种查不动的现象。
     /// 取值理由见 [`crate::PowerModel::stats`]。
     pub def_growth: f32,
+    /// 五行相克倍率。
+    pub elements: Elements,
     /// 碾压参数。
     pub crushing: Crushing,
     /// 是否记录战报。
@@ -179,6 +277,8 @@ pub enum RulesError {
     InvalidCrushing,
     /// 防御缩放指数必须在 `[0, 1]` 内。
     InvalidDefGrowth,
+    /// 相克倍率必须为正；克制方 > 1、被克方 < 1。
+    InvalidElements,
 }
 
 impl core::fmt::Display for RulesError {
@@ -194,6 +294,11 @@ impl core::fmt::Display for RulesError {
             Self::InvalidCrushing => write!(
                 f,
                 "碾压参数非法：要求 damage_mult > 1 且 0 < level_ratio < 1"
+            ),
+            Self::InvalidElements => write!(
+                f,
+                "相克参数非法：要求 advantage > 1 且 0 < disadvantage < 1\
+                 （写反了会得到「克制对方反而伤害更低」）"
             ),
         }
     }
@@ -228,6 +333,14 @@ impl BattleRules {
             || !(c.level_ratio > 0.0 && c.level_ratio < 1.0)
         {
             return Err(RulesError::InvalidCrushing);
+        }
+        let e = self.elements;
+        if !e.advantage.is_finite()
+            || !e.disadvantage.is_finite()
+            || e.advantage <= 1.0
+            || !(e.disadvantage > 0.0 && e.disadvantage < 1.0)
+        {
+            return Err(RulesError::InvalidElements);
         }
         Ok(())
     }
@@ -298,6 +411,11 @@ pub struct Unit {
     /// 法师的法术弹与战士的劈砍是**单位属性**，不是"这一下想怎么打"。
     /// 默认物理，所以老代码（未设置它）的行为与分流前逐位相同。
     pub dmg_kind: DamageKind,
+    /// 五行。`None` = 不带属性（旧夹具、基础向量敌人）。
+    ///
+    /// 默认 `None` 而不是某一行的原因：相克是一个新乘区，默认必须让它恒为 1.0，
+    /// 否则迁移前的每一份基线与单测都会因为"多了一个 ×1.15"而漂移。
+    pub element: Option<Element>,
     /// 是否存活。
     pub alive: bool,
     /// 装备运行时状态。默认空，此时所有钩子都是空操作。
@@ -326,6 +444,7 @@ impl Unit {
             atb: 0.0,
             crit: CritCounter::from_rate(stats.crit_rate),
             dmg_kind: DamageKind::Physical,
+            element: None,
             alive: true,
             gear: crate::gear::GearState::default(),
         }
@@ -372,6 +491,18 @@ impl Unit {
     #[must_use]
     pub fn with_damage_kind(mut self, kind: DamageKind) -> Self {
         self.dmg_kind = kind;
+        self
+    }
+
+    /// 指定五行。链式调用，理由与 [`Unit::with_damage_kind`] 相同。
+    ///
+    /// 参数是 `Option<Element>` 而非 `Element`：**"没有五行"是一个合法值**，
+    /// 不是缺失。若签名要求 `Element`，调用方就得在拿不到时编一个
+    /// （通常是"回落到第一行"），而那会让相克在数据没配好的地方
+    /// 悄悄生效——错的方向还是随机的。
+    #[must_use]
+    pub fn with_element(mut self, element: Option<Element>) -> Self {
+        self.element = element;
         self
     }
 
@@ -639,11 +770,16 @@ impl Battle {
                 let target = &self.units[target_idx];
                 let crushed = attacker.crushes(target, &self.rules.crushing);
                 let crit_mult = if crit { attacker.stats.crit_dmg } else { 1.0 };
+                // 相克与碾压同属"外部增伤"，共用 `supp` 这一个乘区。
+                // 不为它单开一个参数：`damage()` 的入参一旦多一个，
+                // 所有夹具与调用点都要跟着改，而其中大多数根本不关心五行。
+                let counter = element_mult(attacker.element, target.element, &self.rules.elements);
                 let supp = if crushed {
                     self.rules.crushing.damage_mult
                 } else {
                     1.0
-                } * gear_mult;
+                } * gear_mult
+                    * counter;
                 // 分流点：攻击方走哪条腿，防御方就取对应那一项。
                 // 物理 → atk/def，法术 → mag/res；两者都只是"取哪两个数"，
                 // 公式本身不变，所以 cap 与穿透对两条腿一视同仁。
@@ -799,6 +935,13 @@ mod tests {
                 min_level: 999,
                 level_ratio: 0.5,
                 damage_mult: 3.0,
+            },
+            // 与 `combat.ron` 同值。夹具里写实数而不是 `Default`：
+            // 这个夹具的契约是"与配置文件一致"，用 `Default` 就等于
+            // 允许两者悄悄分叉——分叉之后单测绿而实机红，最难查的一类。
+            elements: Elements {
+                advantage: 1.15,
+                disadvantage: 0.90,
             },
             capture_log: true,
         }

@@ -235,7 +235,10 @@ fn prime_full(
     pool: Res<CardPool>,
     session: Res<Session>,
 ) {
-    let lineup = [("孔子", (0, 2)), ("地藏", (0, 4)), ("老子", (1, 3))];
+    // S1 名册：同属金行的三尊（关胜 / 朱仝 / 鲁智深）。
+    // 用同一行是顺带的：这个夹具只关心"人口满了没有"，
+    // 但夹具与真实名册同心的话，将来排查画面问题不用先怀疑"是不是名字错了"。
+    let lineup = [("关胜", (0, 2)), ("朱仝", (0, 4)), ("鲁智深", (1, 3))];
     for (name, (row, col)) in lineup {
         let Some(card) = pool.by_name(name) else {
             println!("[sim] 卡池里没有 {name}，满员预置不完整");
@@ -244,7 +247,7 @@ fn prime_full(
         roster.deploy(entry_of(card, row, col, session.run.level()));
     }
     // 手里换成一张不在场上的牌：双击它 = 请求上阵 = 被人口上限拒绝。
-    if let Some(card) = pool.by_name("孟子") {
+    if let Some(card) = pool.by_name("秦明") {
         hand.slots[0] = Some(card.clone());
     }
     println!(
@@ -333,17 +336,17 @@ fn script(mode: &str) -> Vec<Step> {
         // 这是唯一一条从头到尾走完"玩家在第一分钟会做的事"的脚本。
         // 前三条各自只验一个手势，这一条验的是它们**串起来**能进战斗。
         "battle" => {
-            // 孔子上阵
+            // 关胜上阵
             acts.extend([Step::ToCard]);
             acts.extend(click());
             acts.extend([Step::ToCell(0, 2)]);
             acts.extend(click());
-            // 第二张孔子：双击合成到场上那尊
+            // 第二张关胜：双击合成到场上那尊
             acts.extend([Step::ToCard]);
             acts.extend(click());
             acts.extend([Step::ToCell(0, 4)]);
             acts.extend(click());
-            // 地藏上阵
+            // 朱仝上阵
             acts.extend([Step::ToCard]);
             acts.extend(click());
             acts.extend([Step::ToCell(1, 3)]);
@@ -454,7 +457,7 @@ fn drive(
             "select" => rules.deploy.selected.is_some() && after == before,
             // 觉醒：金身点亮，且**没有多出一尊**（觉醒不改阵位）。
             "awake" => rules.roster.gods.first().is_some_and(|g| g.awake) && after == before,
-            // 一回合闭环：两张场上（孔子已合成）+ 已经进战斗态。
+            // 一回合闭环：两张场上（关胜已合成）+ 已经进战斗态。
             // 只看人数会漏掉"点了没反应"——而按钮点不动正是最可能的坏法。
             "battle" => {
                 after == 2

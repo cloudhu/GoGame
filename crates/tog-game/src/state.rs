@@ -439,6 +439,10 @@ fn begin_battle(
                 BoardPos::new(god.row.min(last_local_row), god.col.min(last_col)),
             )
             .with_damage_kind(proto.kind())
+            // 五行取自这尊神所属的那一行。**查不到就是 `None`**，不是"随便给一行"：
+            // 相克是一个新乘区，默认必须是 1.0，否则一份没配五行的旧数据
+            // 会凭空多出一个 ×1.15 或 ×0.90 而没人知道它是哪来的。
+            .with_element(data.config.factions.element_of(&god.pantheon.id))
             // 触发器交给单位自己推进：触发判定读的是"这个单位第几次出手"，
             // 天生属于单位，放在 `Battle` 里就得维护一张迟早会不同步的旁表。
             //
@@ -459,15 +463,19 @@ fn begin_battle(
     // 神火就白烧了——同一个数在三个地方（面板/装配/量具）必须同源。
     let enemy_pv = session.run.enemy_pv().unwrap_or(wave.enemy_pv) as f32;
     let per = enemy_pv / ENEMY_SEATS.len() as f32;
+    // 整波共用一个五行：五行挂在**房**上（`enemies.ron`），不是挂在每只敌兵上。
+    // 理由与 `EnemiesFile::room_element` 的注释同源——`enemies.ron` 里没有"这只敌兵"，
+    // 它是按 `composition` 摊出来的一坨数值；编造个体性格比按房打标签更容易骗自己。
+    let enemy_element = data.config.enemies.room_element(wave.room);
     let body = meshes.add(Cylinder::new(0.36, 1.3));
     let head = meshes.add(Sphere::new(0.28));
     // 敌方配色：低饱和的灰紫 + 暗红自发光。
-    // 第一版用了亮酒红，结果和儒系（0.78, 0.26, 0.22）在俯视下一眼分不出敌我——
+    // 第一版用了亮酒红，结果和火行（0.82, 0.30, 0.24）在俯视下一眼分不出敌我——
     // 敌我识别的第一信号是**饱和度**，不是色相：己方全是饱和色，敌方一律去色。
     let body_mat = materials.add(StandardMaterial {
         base_color: Color::srgb(0.17, 0.15, 0.18),
         // 自发光只做"暗红余烬"，不要真的发红：第一版给了 0.42，
-        // 在 Bloom 下比儒系的饱和红还亮，敌我识别彻底反了。
+        // 在 Bloom 下比火行的饱和红还亮，敌我识别彻底反了。
         emissive: LinearRgba::rgb(0.07, 0.008, 0.015),
         perceptual_roughness: 0.85,
         ..default()
@@ -482,13 +490,16 @@ fn begin_battle(
         let level = rules
             .level
             .level_for_mult(per / rules.base_stats.atk.max(1.0));
-        units.push(Unit::new(
-            u32::try_from(j).unwrap_or(0) + 100,
-            Side::Enemy,
-            level,
-            model.stats(per),
-            BoardPos::new(row.min(last_local_row), col.min(last_col)),
-        ));
+        units.push(
+            Unit::new(
+                u32::try_from(j).unwrap_or(0) + 100,
+                Side::Enemy,
+                level,
+                model.stats(per),
+                BoardPos::new(row.min(last_local_row), col.min(last_col)),
+            )
+            .with_element(enemy_element),
+        );
 
         // 敌方阵列。为什么必须在画面上：顶栏写着"敌 722"而棋盘上一片空旷，
         // 玩家没有办法确认战斗真的发生了——数值可信度是 UI 的责任，不是日志的。

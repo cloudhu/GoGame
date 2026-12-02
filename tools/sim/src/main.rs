@@ -2634,7 +2634,7 @@ fn snap_of(
     n: f32,
 ) -> Snap {
     let anchor = rules.base_stats.atk;
-    let margin = f64::from(cfg.enemies.curve.player_headroom) as f32;
+    let margin = cfg.enemies.curve.player_headroom as f32;
     let model = cfg
         .combat
         .prototype_model(key)
@@ -2689,7 +2689,7 @@ fn run_curve() {
         bag.battle.def_growth = v.clamp(0.0, 1.0);
     }
     let rules = &bag;
-    let margin = f64::from(cfg.enemies.curve.player_headroom) as f32;
+    let margin = cfg.enemies.curve.player_headroom as f32;
     use tog_config::combat::ProtoKeyCfg;
 
     println!();
@@ -4033,15 +4033,15 @@ fn run_gear_pick() {
 /// 那个拐点才是应该瞄准的难度。
 ///
 /// # 已知近似
-/// 阵容取三系 Core（与 `Roster::from_config` 同源），但不含同名卡、
+/// 阵容取 `shop.ron` 的起手牌（同名折叠），但不含局内抽卡、
 /// 不含人口扩张、不含装备。所以它量出来的是**下界**：真实玩家只会更强。
 /// 结论只能用来判断"会不会太简单"，不能用来判断"会不会打不过"。
 /// 量具里的一尊上场单位：参战所需的最小身份。
 ///
 /// 比 `GodEntry` 少得多（没有 id / 阵位 / 合成进度），但**该有的一样不少**：
-/// 阵营决定共鸣，战技决定节奏。少一样，量具就答不了"那条补丁动了多少"。
+/// 行决定羁绊，战技决定节奏。少一样，量具就答不了"那条补丁动了多少"。
 struct Starter {
-    /// 阵营 id（共鸣判定的输入）。
+    /// 行 id（羁绊判定的输入）。
     pantheon: String,
     /// 神名（只用于打印与断言）。
     name: String,
@@ -4079,39 +4079,59 @@ fn run_run() {
         format!("幕一（{} 房 {} 波）", plan.rooms().len(), plan.len())
     };
 
-    // 起手阵容：与游戏层 `Roster::from_config` 同一个来源（三系 Core）。
-    // 量具另编一套阵容，量出来的就不是那个游戏了。
+    // 起手阵容：直接照 `config/shop.ron` 的 `start_deck` 摊开。
+    //
+    // 量具另编一套阵容，量出来的就不是那个游戏了——所以这里不写死名字，
+    // 而是**从配置反查**：`start_deck` 说什么就上什么。
     //
     // 2026-12-02：阵容从 `(名字, 原型)` 扩成 [`Starter`]，多带**阵营**与**战技**。
-    // 阵营是共鸣判定的输入，战技是"32 尊神只有 6 种打法"那个补丁的输入——
+    // 行是羁绊判定的输入，战技是"30 尊神只有 6 种打法"那个补丁的输入——
     // 量具不认识这两样，就没法回答"这两条补丁到底动了多少"。
-    let mut starters: Vec<Starter> = ["Confucian", "Buddhist", "Daoist"]
-        .iter()
-        .map(|id| {
+    //
+    // # S1（水浒108 骨架）之后这里换过口径
+    //
+    // 旧起手是"三系 Core 各一尊"（儒/释/道），新起手是**同一行三张**
+    // （金 Core ×2 + 金 Support ×1）。同名的两张在游戏里会合成一尊，
+    // 所以真正站在场上的只有 **2 尊**：`关胜`（合成后等级 +1）与 `朱仝`。
+    //
+    // 量具**不模拟合成**（合成是玩家在手里的操作，属于界面行为），
+    // 于是这里按"同名只取一次"折叠，得到的就是玩家第一场真实会看到的 2 尊。
+    // 因此下面的 2 尊基线**不能和 S1 之前的 3 尊基线直接比血线**：
+    // 人数从 3 掉到 2，同样的战力摊得更薄，血线会自己动一截。
+    // 想和旧数对照，用 `SIM_SHAPE=Metal:Core,Metal:Tactic,Metal:Support` 凑回 3 尊。
+    let mut starters: Vec<Starter> = {
+        let mut out: Vec<Starter> = Vec::new();
+        for item in &cfg.shop.start_deck {
             let p = cfg
                 .factions
                 .pantheons
                 .iter()
-                .find(|p| p.id == *id)
-                .unwrap_or_else(|| panic!("配置缺少阵营 {id}"));
+                .find(|p| p.id == item.pantheon)
+                .unwrap_or_else(|| panic!("start_deck 指向了不存在的行 {}", item.pantheon));
             let g = p
-                .god_by_role("Core")
-                .expect("每阵营都有 Core（check_factions 已验）");
-            Starter {
+                .god_by_role(&item.role)
+                .unwrap_or_else(|| panic!("{} 行没有 {} 位", item.pantheon, item.role));
+            // 同名折叠：同一个神上两次阵就是同一尊（游戏里走合成）。
+            if out.iter().any(|s| s.name == g.name) {
+                continue;
+            }
+            out.push(Starter {
                 pantheon: p.id.clone(),
                 name: g.name.clone(),
                 proto: g.proto,
                 art: g.art.to_art(),
-            }
-        })
-        .collect();
-    assert_eq!(starters.len(), 3, "三系各要一个 Core 神祇");
+            });
+        }
+        out
+    };
+    assert_eq!(starters.len(), 2, "起手三张应折成两尊（同名合成）");
     // `SIM_UNITS=n`：量「只带 n 尊上场」的后果。
     // 起手空盘时玩家可能只布了 2 尊就开战，而团队 PV 是固定的——
     // 少一个人不是"少一份战力"，是"同样的战力摊得更薄"，必须量出来。
     //
     // 【2026-12-02 更正：这个开关量的是"换阵容"，不是"换人数"】
-    // 它是**截断**起手阵容，而三系 Core 分别是辅助（孔子）、坦克（地藏）、法师（老子）。
+    // 它是**截断**起手阵容。S1 之前的起手是三系 Core，分别是辅助 / 坦克 / 法师
+    // （儒·孔子 / 释·地藏 / 道·老子——这三个名字在 S1 名册里已不存在）。
     // 截到 2 尊时同时发生了两件事：人数 3→2，以及构成（辅+坦+法）→（辅+坦）。
     // 三个原型的"每 100 PV 换多少血"不同（辅助 934 / 坦克 1560 / 法师 787），
     // 所以第二件事会让总血量从 2156 涨到 2458（+14%）、总 DPS 从 152 掉到 129。
@@ -4121,17 +4141,17 @@ fn run_run() {
     if let Ok(n) = std::env::var("SIM_UNITS")
         && let Ok(n) = n.trim().parse::<usize>()
     {
-        starters.truncate(n.clamp(1, 3));
+        starters.truncate(n.clamp(1, starters.len()));
         units_note = format!(
             " · 只带 {} 尊（截断，含构成变化：见 tog-sim units）",
             starters.len()
         );
     }
-    // `SIM_SHAPE=Confucian:Core,Confucian:Support,Buddhist:Core`：换一套阵容形状。
+    // `SIM_SHAPE=Metal:Core,Metal:Support,Metal:Tactic`：换一套阵容形状。
     //
-    // 用来量**阵营共鸣**：默认的三系 Core 是"1+1+1"，永远凑不出共鸣，
-    // 于是"同阵营 +10% 到底值不值"在默认量具里量不出来。
-    // 写成 `阵营:角色位` 而不是写神名：改名、换阵容时它不会静默失效。
+    // 用来量**五行羁绊**：默认的金行两张是"2"，够不到第一档（3），
+    // 于是"+6% 到底值不值"在默认量具里量不出来。
+    // 写成 `行:角色位` 而不是写神名：改名、换阵容时它不会静默失效。
     let shape_note = if let Ok(shape) = std::env::var("SIM_SHAPE") {
         let mut out = Vec::new();
         for part in shape.split(',') {
@@ -4157,7 +4177,7 @@ fn run_run() {
         starters = out;
         format!("阵容形状来自 SIM_SHAPE（{} 尊）", starters.len())
     } else {
-        format!("阵容 = 三系 Core{units_note}")
+        format!("阵容 = 起手牌摊开（shop.ron 的 start_deck，同名折叠）{units_note}")
     };
 
     // 每尊神一件装备——**这一步是在复现游戏，不是在给量具加特权**。
@@ -4253,13 +4273,29 @@ fn run_run() {
     // 而混合值无法归因（`docs/18 §6.11` 的教训：先分开量，再合并说）。
     let no_arts = std::env::var("SIM_NO_ARTS").is_ok();
 
-    // `SIM_RESONANCE=pct`：覆盖阵营共鸣的加成（0 = 关掉）。
+    // `SIM_RESONANCE=pct`：覆盖五行羁绊的档位加成（0 = 关掉）。名字沿用旧词，
+    // 是为了不打断已有的跑法脚本——它对应 `factions.ron` 的 `resonance` 字段。
     // 与 `SIM_NO_ARTS` 同一个用途：把一条补丁单独拎出来量。
-    let res_pct = std::env::var("SIM_RESONANCE")
-        .ok()
-        .and_then(|v| v.trim().parse::<f32>().ok())
-        .unwrap_or_else(|| f64::from(cfg.factions.resonance.pct) as f32);
-    let res_threshold = cfg.factions.resonance.threshold;
+    // 【S1】羁绊从"单档 2 人"换成"3/5/7 三档"。量具跟着改，
+    // 否则它会继续按一条已经不存在的规则算数——而结果看起来完全正常。
+    //
+    // `SIM_RESONANCE=pct` 的语义保持"把加成改成 pct"：三档的人数门槛不变，
+    // 三个幅度一起被覆盖。`SIM_RESONANCE=0` 仍然是"关掉羁绊"这个开关。
+    let res_tiers: Vec<(u8, f32)> = {
+        let over = std::env::var("SIM_RESONANCE")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok());
+        cfg.factions
+            .resonance
+            .tiers
+            .iter()
+            .map(|t| (t.count, over.unwrap_or(t.pct)))
+            .collect()
+    };
+    // "这套阵容凑不凑得出羁绊"用的是第一档门槛：凑不出第一档 = 完全没效果。
+    let res_threshold = res_tiers.first().map_or(0, |(c, _)| *c);
+    // 打印用：第一档的幅度（"凑够 3 人给多少"）。
+    let res_pct = res_tiers.first().map_or(0.0, |(_, p)| *p);
     // `SIM_ART_CARVE=f`：覆盖战技的兑现率补偿，用来反解这个数本身。
     // 反解口径：扫 f，取"加战技那一行的最低血线回到基线 ±5pp"的那一档。
     let carve_ratio = std::env::var("SIM_ART_CARVE")
@@ -4277,7 +4313,7 @@ fn run_run() {
         .unwrap_or(plan.flame);
 
     // 跑一整局，返回逐波记录。`k` 是敌人 PV 的整体乘数。
-    let sim = |k: f32, start: u64, arts: bool, res: f32| -> (Vec<Row>, Outcome, u32) {
+    let sim = |k: f32, start: u64, arts: bool, res: bool| -> (Vec<Row>, Outcome, u32) {
         let mut run = Run::new(plan.waves.clone(), rules.xp, &rules.level, start)
             .expect("波次非空")
             // 神火也进量具：不然"输了会重打"这条规则在量具里等于不存在，
@@ -4291,9 +4327,9 @@ fn run_run() {
             let mult = rules.level.mult(lv);
             let n = starters.len();
             // 与 `state.rs::begin_battle` 同一条口径（`run::god_pv`）：
-            // 逐人 PV = `基准 × 余量 × 倍率 × 共鸣 / 人数`，团队 PV 是逐人之和。
+            // 逐人 PV = `基准 × 余量 × 倍率 × 羁绊 / 人数`，团队 PV 是逐人之和。
             //
-            // 共鸣在这里**必须**与游戏层同一个函数（`tog_core::resonance_mult`），
+            // 羁绊在这里**必须**与游戏层同一个函数（`tog_core::resonance_mult`），
             // 否则"面板 +10%、实战 +7%"这种漂移会永远只出现在一处。
             let counts: Vec<(&str, usize)> = {
                 let mut v: Vec<(&str, usize)> = Vec::new();
@@ -4315,7 +4351,7 @@ fn run_run() {
                     rules.base_stats.atk
                         * margin
                         * mult
-                        * tog_core::resonance_mult(c, res_threshold, res)
+                        * tog_core::resonance_mult(c, if res { &res_tiers } else { &[] })
                         / n as f32
                 })
                 .collect();
@@ -4451,7 +4487,7 @@ fn run_run() {
         .and_then(|s| s.trim().parse::<u64>().ok())
         .unwrap_or(plan.start_faith);
     println!(
-        "  量具开关：起手香火 {} · 神火 {flame} · 装备 {} · 战技 {} · 共鸣 +{:.0}%",
+        "  量具开关：起手香火 {} · 神火 {flame} · 装备 {} · 战技 {} · 羁绊 +{:.0}%",
         start_faith,
         if no_gear {
             "全卸（裸装）"
@@ -4463,7 +4499,7 @@ fn run_run() {
     );
 
     // ── ① 逐波明细（k = 1.0，配置原值）──
-    let (base, outcome, retries) = sim(1.0, start_faith, !no_arts, res_pct);
+    let (base, outcome, retries) = sim(1.0, start_faith, !no_arts, true);
     println!();
     println!("【k = 1.00 · 配置原值】");
     println!(
@@ -4520,7 +4556,7 @@ fn run_run() {
     let mut sweet: Vec<f32> = Vec::new();
     let mut k = 0.8f32;
     while k <= 2.001 {
-        let (rows, out, retried) = sim(k, plan.start_faith, !no_arts, res_pct);
+        let (rows, out, retried) = sim(k, plan.start_faith, !no_arts, true);
         // 只统计胜场：败仗的血线恒为 -0%，混进来会让"通关"那一格长出 -0%。
         let (low, at) = lowest_win(&rows.iter().collect::<Vec<_>>());
         let won = out == Outcome::Cleared;
@@ -4556,7 +4592,7 @@ fn run_run() {
     match (outcome, retries) {
         (Outcome::Cleared, 0) => {
             println!("  · k=1.0 一次没输就通关（最低血线 {lowest:.0}%）⇒ **配置原值偏松**：");
-            println!("    三系 Core 裸装都能过 BOSS，幕一这一段没有咬合力。");
+            println!("    起手两尊裸装也能过 BOSS，幕一这一段没有咬合力。");
         }
         (Outcome::Cleared, n) => {
             println!(
@@ -4587,10 +4623,10 @@ fn run_run() {
     // 扫一遍就能知道降到多少才让第 3–6 波也有咬合。
     // ── ③ P0 三件套的实测量 ──
     //
-    // 一次只放一个变量：基线 → 加战技 → 再加共鸣。三条补丁里
+    // 一次只放一个变量：基线 → 加战技 → 再加羁绊。三条补丁里
     // "2 阶补厚"不动战力（只改可达性），所以这里不出现它。
     //
-    // 账面 PV 上战技是零收益（`Art::carve` 反算切出量），共鸣是 +10%。
+    // 账面 PV 上战技是零收益（`Art::carve` 反算切出量），羁绊在第一档是 +6%。
     // 但**账面不是实战**：战技的收益靠"打够节拍"兑现，一场只打 5 下的战斗里
     // "每 4 击 ×1.8"只兑现一次、而切出是按无限场算的。
     // 那个差额就是这张表要量的东西。
@@ -4600,10 +4636,10 @@ fn run_run() {
         "  {:<20}{:<8}{:>5}{:>18}{:>10}",
         "组别", "结局", "波数", "最低血线", "战技触发"
     );
-    let groups: [(&str, bool, f32); 3] = [
-        ("基线（无战技/无共鸣）", false, 0.0),
-        ("+ 战技", true, 0.0),
-        ("+ 战技 + 共鸣", true, res_pct),
+    let groups: [(&str, bool, bool); 3] = [
+        ("基线（无战技/无羁绊）", false, false),
+        ("+ 战技", true, false),
+        ("+ 战技 + 羁绊", true, true),
     ];
     let mut arts_rows: Option<Vec<Row>> = None;
     for (label, arts, res) in groups {
@@ -4664,12 +4700,14 @@ fn run_run() {
             .collect()
     };
     println!(
-        "  · 共鸣：{}",
+        "  · 羁绊：{}",
         if stacked.is_empty() {
-            format!("这套阵容凑不出（需要同阵营 ≥{res_threshold} 尊），第三行与第二行只差一个开关")
+            format!(
+                "这套阵容凑不出（需要同属一行 ≥{res_threshold} 尊），第三行与第二行只差一个开关"
+            )
         } else {
             format!(
-                "{} +{:.0}%（该阵营每尊神战力）· 超过 {} 尊不再叠",
+                "{} +{:.0}%（该行每尊将战力）· 门槛 {} 尊起",
                 stacked.join(" "),
                 f64::from(res_pct) * 100.0,
                 res_threshold
@@ -4677,7 +4715,7 @@ fn run_run() {
         }
     );
     println!("  · 读法：战技那两行的差额是**兑现率**（账面零收益，实战有正有负）；");
-    println!("    第二行与第三行的差额才是共鸣本身。两个数不要混着说。");
+    println!("    第二行与第三行的差额才是羁绊本身。两个数不要混着说。");
 
     println!();
     println!("【起手香火扫描】k = 1.0 固定");
@@ -4686,7 +4724,7 @@ fn run_run() {
         "起手香火", "起点", "波数", "最低血线（除 BOSS）", "终局Lv"
     );
     for start in [0u64, 500, 1000, 1500, 2000, 3000] {
-        let (rows, out, retried) = sim(1.0, start, !no_arts, res_pct);
+        let (rows, out, retried) = sim(1.0, start, !no_arts, true);
         // 单独看 BOSS 以外的最低血线：整局最低永远是 BOSS，
         // 混在一起就看不见"前半段到底有没有压力"。
         let picked: Vec<&Row> = rows.iter().filter(|r| r.room % 5 != 0).collect();
@@ -4923,7 +4961,8 @@ fn probe_battle(
 /// # 它回答的问题
 /// `docs/18 §6.13` 修完 `def_growth` 之后留了一句：**"2 尊仍比 3 尊稳一点"**，
 /// 那是全轮唯一没收干净的东西。但 `SIM_UNITS=n` 那个开关**截断的是起手阵容**，
-/// 而三系 Core 分别是辅助（孔子）、坦克（地藏）、法师（老子）——
+/// 而当时的三系 Core 分别是辅助 / 坦克 / 法师（儒·孔子 / 释·地藏 / 道·老子，
+/// 这三个名字在 S1 名册里已不存在，此处保留是为了让这段对照读数仍然成立）——
 /// 截到 2 尊，同时发生了两件事：
 ///
 /// 1. 人数 3 → 2（同一份总 PV 摊给更少的人）
@@ -4942,7 +4981,7 @@ fn run_units() {
     use tog_config::combat::ProtoKeyCfg;
     let cfg = config();
     let rules = rules();
-    let margin = f64::from(cfg.enemies.curve.player_headroom) as f32;
+    let margin = cfg.enemies.curve.player_headroom as f32;
     let level = 108u16;
     let team_pv = rules.base_stats.atk * margin * rules.level.mult(level);
     // 敌人总 PV 相对我方的倍数。1.0 = 势均力敌；1.53 是幕一 BOSS 的实际比值
@@ -5007,12 +5046,12 @@ fn run_units() {
 
     // ── B 表：固定人数、换构成 ──
     //
-    // 这一张是给 `SIM_UNITS` 那个混淆做对照的。三系 Core 是"辅助+坦克+法师"，
+    // 这一张是给 `SIM_UNITS` 那个混淆做对照的。当时的起手是"辅助+坦克+法师"，
     // 如果把法师位换成第二个坦克，人数仍然是 3，但血量结构变了——
     // 两者一对照就能分清"2 尊更稳"到底是人数还是构成。
     let shapes: [(&str, Vec<ProtoKeyCfg>); 6] = [
         (
-            "三系Core",
+            "旧三系Core",
             vec![ProtoKeyCfg::Support, ProtoKeyCfg::Tank, ProtoKeyCfg::Mage],
         ),
         ("辅+坦", vec![ProtoKeyCfg::Support, ProtoKeyCfg::Tank]),

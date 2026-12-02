@@ -2,7 +2,7 @@
 
 use serde::Deserialize;
 use tog_core::PowerModel;
-use tog_core::combat::{DamageKind, Mitigation, Stats};
+use tog_core::combat::{DamageKind, Elements, Mitigation, Stats};
 
 /// 文件根。
 #[derive(Debug, Clone, Deserialize)]
@@ -19,6 +19,8 @@ pub struct CombatFile {
     /// `0.0` = 绝对值（参考表口径，也是"总战力守恒"的唯一精确解）。
     /// 取值理由见 `tog_core::PowerModel::stats`。
     pub def_growth: f32,
+    /// 五行相克的伤害倍率（S1 新增）。
+    pub elements: ElementsCfg,
     /// 1 级裸装基准属性。
     pub base_stats: BaseStatsCfg,
     /// 六个原型向量。
@@ -47,6 +49,29 @@ impl CombatFile {
                 .with_kind(p.damage.to_kind())
                 .with_def_growth(self.def_growth)
         })
+    }
+}
+
+/// 五行相克倍率。
+///
+/// **关系**（谁克谁）不在这里，在 `tog_core::Element::beats`：那是五行的定义，
+/// 不是可调参数。这里只有两个数，因为只有它们是"配平"而非"定义"。
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct ElementsCfg {
+    /// 克制方打被克方的伤害倍率（设计案：`1.15`，即 +15%）。
+    pub advantage: f32,
+    /// 被克方打克制方的伤害倍率（设计案：`0.90`，即 −10%）。
+    pub disadvantage: f32,
+}
+
+impl ElementsCfg {
+    /// 转成规则层类型。
+    #[must_use]
+    pub fn to_elements(&self) -> Elements {
+        Elements {
+            advantage: self.advantage,
+            disadvantage: self.disadvantage,
+        }
     }
 }
 
