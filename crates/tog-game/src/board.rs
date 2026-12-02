@@ -120,11 +120,166 @@ pub struct GodEntry {
     /// 应该立刻反映到所有单位上；存快照就要同步几十个实体。
     pub proto: ProtoKeyCfg,
     /// 等级。
+    ///
+    /// **这是派生量，不是独立状态**：它等于「香火折算的全队等级 + 同名卡加成」，
+    /// 由 `run::apply_levels` 在每次结算后重算。直接写它只在两种情况下合法：
+    /// 构造初始阵容，以及调试键（后者会被下一次结算覆盖回去，这是有意的）。
     pub level: u16,
+    /// 同名卡已经转化的次数（本局）。
+    ///
+    /// 它才是"等级为什么比别人高"的**存储**，等级只是它的表现。
+    /// 上限来自 `shop.ron` 的 `same_name_max_stacks`，叠满的那一张同时触发觉醒。
+    ///
+    /// **存储的正确位置是 [`MergeBook`]，不是这里**。这一份是镜像：撤下再上阵时
+    /// 从账本读回。之所以不在 `GodEntry` 里单独维护，是因为"合成进度属于英雄，
+    /// 不属于阵位"——单位会被撤下、换位、重上，进度不能跟着蒸发。
+    /// 唯一合法的两个写入点是 `deploy::play_card`（合成）与上阵时从账本读回。
+    pub merges: u8,
+    /// 是否已觉醒（金身）。
+    ///
+    /// 与 [`GodEntry::merges`] 同源镜像，同样以 [`MergeBook`] 为准。
+    /// 觉醒**只改面板**（开战时乘 `awake_pv_mult`），不改等级——等级是另一条成长线。
+    pub awake: bool,
+    /// 商店阶位 1..=6，与卡面上的阶位同源。
+    ///
+    /// 存在的理由不是显示，而是**合成的材料判定**：万象棋要求"名字 + 稀有度 + 形态"
+    /// 三项全一致才能合。本作当前每尊神只有一种形态，两项校验恒真——但它是
+    /// 为了将来加"同英雄不同形态/皮肤"时**当场拒绝**，而不是静默串味。
+    pub rank: u8,
+    /// 战技：这尊神"什么时候来一下"（`tog_core::Art`）。
+    ///
+    /// 与 `proto` 一样是**进战斗的第三样东西**：`proto` 决定属性怎么摊成形状，
+    /// 战技决定这份属性按什么节拍花出去。没有它，同阶同原型的两位神
+    /// （例如老子与尼约德）在战斗里逐位可互换——卡面是两个名字，打起来是同一个人。
+    ///
+    /// 从卡带进来，不从配置反查：`GodEntry` 是"上阵那一刻的镜像"，
+    /// 反查要带 `CardPool`（一个 `Res`）进战斗装配，而那条路每多一个依赖，
+    /// 装配函数就多一个可能为 `None` 的参数。
+    pub art: tog_core::Art,
     /// 阵位行（**相对行**，0 = 己方最前排）。
     pub row: u8,
     /// 阵位列。
     pub col: u8,
+}
+
+/// 一次合成的身份指纹：**名字 + 阶位 + 原型**。
+///
+/// 对应万象棋材料判定的三要素（名字一致 / 稀有度一致 / 形态一致）。
+/// 用结构体而不是拼字符串：拼串时漏一个字段不会报错，只会让两种不同的卡
+/// 悄悄共用同一份进度——而症状是"我明明没合过这尊，它却自己觉醒了"。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct MergeKey {
+    /// 神名。
+    pub name: String,
+    /// 阶位（"稀有度"）。
+    pub rank: u8,
+    /// 属性原型（"形态"）。
+    pub proto: ProtoKeyCfg,
+}
+
+impl MergeKey {
+    /// 从名字 + 阶位 + 原型构造。
+    #[must_use]
+    pub fn of(name: &str, rank: u8, proto: ProtoKeyCfg) -> Self {
+        Self {
+            name: name.to_string(),
+            rank,
+            proto,
+        }
+    }
+}
+
+/// 一尊英雄的合成进度。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MergeState {
+    /// 本局累计打出的同名卡张数。**第 1 张是本体，之后每一张都是一次合成。**
+    ///
+    /// 记"张数"而不是"合成次数"，是因为两者差一。只记合成次数的话，
+    /// "撤下英雄、再打一张同名牌"这一步在账本里看起来和"第一次上阵"一模一样，
+    /// 那张牌就白费了——而玩家没有理由认为换个位置要交一张牌。
+    pub copies: u8,
+    /// 是否已觉醒。
+    pub awake: bool,
+}
+
+impl MergeState {
+    /// 已完成几次合成（= 张数 − 1，第 1 张是本体）。
+    #[must_use]
+    pub fn merges(&self) -> u8 {
+        self.copies.saturating_sub(1)
+    }
+}
+
+/// 本局每尊英雄的合成进度账本。
+///
+/// # 为什么进度不挂在单位上
+/// 阵位是可变的：撤下、换位、重上，一个单位能死好几次。而万象棋的规则要求
+/// 材料卡**可分布在不同回合陆续打出**——进度必须跟着"这尊英雄"走，不是跟着
+/// 它此刻站的那一格走。挂在单位上的话，玩家凑到 2/3 想换个前排位置，
+/// 撤下再放回，进度归零，而画面上没有任何东西告诉他发生了这件事。
+///
+/// 这个缺陷在只有 2 次上限时还能忍（最多亏 8 级），到觉醒就必须修：
+/// 三次合成白费等于一整条成长线被"换位"吃掉。
+///
+/// # 为什么放在 [`Roster`] 里而不是一个独立资源
+/// 它和上阵名单是**同一份状态的两面**：名单回答"现在谁站在哪"，
+/// 账本回答"这些神本局攒了多少"。放进独立资源，`play_card` 与
+/// `apply_levels` 就都要多收一个参数，而其中一个忘了传不会有任何编译期提示。
+/// 合在一起，`&mut Roster` 既改得出阵容，也读得到进度。
+#[derive(Debug, Default)]
+pub struct MergeBook {
+    entries: HashMap<MergeKey, MergeState>,
+}
+
+impl MergeBook {
+    /// 查某尊英雄的进度。没记录过就是零。
+    #[must_use]
+    pub fn state(&self, key: &MergeKey) -> MergeState {
+        self.entries.get(key).copied().unwrap_or_default()
+    }
+
+    /// 记录**打出了一张**同名卡。返回这一张之后的状态。
+    ///
+    /// `max` 是叠加上限（`same_name_max_stacks`）：合成次数达到它的那一次
+    /// 同时点亮觉醒。`copies` 最多夹到 `max + 1`（本体 + 全部合成），
+    /// 再打就只是"已满"，不 panic——一次数据异常不该让整局崩掉。
+    pub fn record_copy(&mut self, key: MergeKey, max: u8) -> MergeState {
+        let entry = self.entries.entry(key).or_default();
+        entry.copies = entry.copies.saturating_add(1).min(max.saturating_add(1));
+        if max > 0 && entry.merges() >= max {
+            entry.awake = true;
+        }
+        *entry
+    }
+
+    /// 撤销一次 [`MergeBook::record_copy`]（上阵失败时用）。
+    ///
+    /// 不撤的话会出现"这张牌没打出去，却已经算过一次合成"——
+    /// 玩家会把牌重试一次，然后发现进度凭空跳了两格。
+    pub fn rollback_copy(&mut self, key: &MergeKey, max: u8) {
+        let Some(entry) = self.entries.get_mut(key) else {
+            return;
+        };
+        entry.copies = entry.copies.saturating_sub(1);
+        // 觉醒是由次数推出来的，次数退回去了，标记也必须跟着退——
+        // 否则会出现"人没上阵，金冠已经扣上"。
+        entry.awake = max > 0 && entry.merges() >= max;
+        let emptied = entry.copies == 0;
+        if emptied {
+            self.entries.remove(key);
+        }
+    }
+
+    /// 已觉醒的尊数。战报与测试用。
+    #[must_use]
+    pub fn awake_count(&self) -> usize {
+        self.entries.values().filter(|s| s.awake).count()
+    }
+
+    /// 重开一局时清空：进度属于"这一局的神有多强"，不是跨局遗产。
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
 }
 
 /// 队伍状态。整备阶段唯一的可变输入。
@@ -137,6 +292,8 @@ pub struct GodEntry {
 pub struct Roster {
     /// 上阵神祇。
     pub gods: Vec<GodEntry>,
+    /// 本局每尊英雄的合成进度。**比 `GodEntry::merges` 权威**。
+    pub book: MergeBook,
     /// 当前选中下标。
     pub selected: usize,
     /// 上阵上限。
@@ -150,6 +307,18 @@ impl Roster {
     #[must_use]
     pub fn occupant(&self, row: u8, col: u8) -> Option<&GodEntry> {
         self.gods.iter().find(|g| g.row == row && g.col == col)
+    }
+
+    /// 某尊神的合成身份指纹（名字 + 阶位 + 原型）。
+    #[must_use]
+    pub fn merge_key(god: &GodEntry) -> MergeKey {
+        MergeKey::of(&god.name, god.rank, god.proto)
+    }
+
+    /// 某尊神账本里的进度。**权威值**，`GodEntry::merges` 只是它的镜像。
+    #[must_use]
+    pub fn state_of(&self, god: &GodEntry) -> MergeState {
+        self.book.state(&Self::merge_key(god))
     }
 
     /// 按 id 找下标。
@@ -196,71 +365,36 @@ impl Roster {
 impl Roster {
     /// 按配置生成初始阵容。
     ///
-    /// # 起手为什么只有 3 尊
-    /// 上阵上限是 6，如果开局就满员，"打出"这个动作永远没有落点——
-    /// 玩家买了卡也放不上去，卡牌系统等于死路。起手 3 尊留出 3 个空位，
-    /// 第一回合就有"把牌打上去"的空间。
+    /// # 为什么开局是空棋盘
+    /// 试玩版的第一分钟必须是玩家自己的决定：手里三张牌、棋盘空着、人口 3——
+    /// "先上谁、站哪儿"是他要回答的第一个问题。原来的做法是系统先摆好三尊
+    /// （`START_SEATS`），开局即满员，玩家能做的只剩"双击同名卡"：
+    /// 布阵这一步被系统替他做完了，而他连"这里本来可以摆"都不知道。
     ///
-    /// `TOG_DEMO_LEVELS` 下仍起手 6 尊：截图要一次对比全部质变档位，
-    /// 少了三尊就少三个档。这是唯一一处演示路径与试玩路径分叉的地方。
+    /// 卡不放进 `Roster`：起手卡组归手牌（`cards::init_cards`），
+    /// 阵容只管"已经站在场上的"。两处各放一份就有两份真相，
+    /// 而"手牌少了一张却没人说明"这类问题最难查。
+    ///
+    /// `TOG_DEMO_LEVELS` 下仍铺满六个阵位：那套开关的用途是
+    /// "一张截图对比全部质变档位"，空棋盘会让它什么都拍不到。
+    /// 这是唯一一处演示路径与试玩路径分叉的地方。
     ///
     /// # Panics
-    /// 配置缺少这三个阵营之一时 panic。这是启动期不变量：
-    /// `Config::validate` 已保证 8 个阵营且各有 Core，走到这里缺失只可能是有人改了
-    /// `ROSTER_PANTHEONS` 而没改配置。
+    /// 演示态下配置缺少三系阵营之一时 panic。这是启动期不变量：
+    /// `Config::validate` 已保证 8 个阵营且各有 Core，走到这里缺失只可能是
+    /// 有人改了 `ROSTER_PANTHEONS` 而没改配置。
     #[must_use]
     pub fn from_config(config: &Config) -> Self {
-        let find = |id: &str| {
-            config
-                .factions
-                .pantheons
-                .iter()
-                .find(|p| p.id == id)
-                .unwrap_or_else(|| {
-                    panic!("配置缺少阵营 {id}（检查 ROSTER_PANTHEONS 与 factions.ron）")
-                })
-        };
-
-        let mut picks: Vec<(String, PantheonView, ProtoKeyCfg)> = Vec::new();
-        // 前排：各系核心
-        for id in ROSTER_PANTHEONS {
-            let pantheon = find(id);
-            let core = pantheon
-                .god_by_role("Core")
-                .unwrap_or_else(|| panic!("阵营 {id} 缺少 Core 神祇（Config::validate 本应拦住）"));
-            picks.push((core.name.clone(), PantheonView::new(pantheon), core.proto));
-        }
-        // 后排：各系首个辅助
-        for id in ROSTER_PANTHEONS {
-            let pantheon = find(id);
-            if let Some(support) = pantheon.god_by_role("Support") {
-                picks.push((
-                    support.name.clone(),
-                    PantheonView::new(pantheon),
-                    support.proto,
-                ));
-            }
-        }
-
         let demo = std::env::var("TOG_DEMO_LEVELS").is_ok();
-        if !demo {
-            picks.truncate(START_SEATS.len());
-        }
-        let seats: Vec<(u8, u8)> = if demo {
-            ROSTER_SEATS.to_vec()
-        } else {
-            START_SEATS.to_vec()
-        };
 
         // 人口上限 = min(棋盘格数, 棋手等级给的）。
         //
-        // Lv1 是 3，与 `START_SEATS` 的三尊正好相等：**起手就满员**。
-        // 这不是巧合，是设计要的那个压力——想多上一尊，先花体力把棋手抬上去
-        // （`docs/16 §1.2` 的人口列）。原来的写法直接取棋盘格数（6），
-        // 等于说"开局就能上满"，棋手等级在游戏里无处落脚。
+        // Lv1 是 3：起手三张牌正好放得下，**多一张都放不下**。
+        // 这是设计要的那个压力——想多上一位，先花体力把棋手抬上去
+        // （`docs/16 §1.2` 的人口列）。直接取棋盘格数（6）等于说"开局就能上满"，
+        // 棋手等级在游戏里无处落脚。
         //
-        // 演示态（`TOG_DEMO_LEVELS`）放开到棋盘满格：那套开关是给截图用的，
-        // 要一次看到六个质变档位，不能只有三尊。
+        // 演示态放开到棋盘满格：要给六个质变档位各摆一尊。
         let pilot_lv = crate::pilot::demo_level().unwrap_or(1);
         let board_max = usize::from(config.rooms.board.max_deployed);
         let capacity = if demo {
@@ -271,23 +405,74 @@ impl Roster {
 
         let mut roster = Self {
             gods: Vec::new(),
+            book: MergeBook::default(),
             selected: 0,
             capacity,
             next_id: 0,
         };
-        for ((name, pantheon, proto), (row, col)) in picks.into_iter().zip(seats) {
-            roster.deploy(GodEntry {
-                id: 0,
-                name,
-                pantheon,
-                proto,
-                level: 1,
-                row,
-                col,
-            });
+        if demo {
+            for ((name, pantheon, proto, rank, art), (row, col)) in
+                demo_picks(config).into_iter().zip(ROSTER_SEATS)
+            {
+                roster.deploy(GodEntry {
+                    id: 0,
+                    name,
+                    pantheon,
+                    proto,
+                    level: 1,
+                    merges: 0,
+                    awake: false,
+                    rank,
+                    art,
+                    row,
+                    col,
+                });
+            }
         }
         roster
     }
+}
+
+/// 演示态的六尊：三系核心 + 三系首个辅助，按 `ROSTER_SEATS` 的楔形排开。
+///
+/// 阶位一起带上：合成的材料判定要看它（`MergeKey` 的三要素之一），
+/// 而这张表已经是"这套阵容的身份表"，再单开一份映射迟早会漂。
+fn demo_picks(config: &Config) -> Vec<(String, PantheonView, ProtoKeyCfg, u8, tog_core::Art)> {
+    let find = |id: &str| {
+        config
+            .factions
+            .pantheons
+            .iter()
+            .find(|p| p.id == id)
+            .unwrap_or_else(|| panic!("配置缺少阵营 {id}（检查 ROSTER_PANTHEONS 与 factions.ron）"))
+    };
+    let mut picks: Vec<(String, PantheonView, ProtoKeyCfg, u8, tog_core::Art)> = Vec::new();
+    for id in ROSTER_PANTHEONS {
+        let pantheon = find(id);
+        let core = pantheon
+            .god_by_role("Core")
+            .unwrap_or_else(|| panic!("阵营 {id} 缺少 Core 神祇（Config::validate 本应拦住）"));
+        picks.push((
+            core.name.clone(),
+            PantheonView::new(pantheon),
+            core.proto,
+            core.rank,
+            core.art.to_art(),
+        ));
+    }
+    for id in ROSTER_PANTHEONS {
+        let pantheon = find(id);
+        if let Some(support) = pantheon.god_by_role("Support") {
+            picks.push((
+                support.name.clone(),
+                PantheonView::new(pantheon),
+                support.proto,
+                support.rank,
+                support.art.to_art(),
+            ));
+        }
+    }
+    picks
 }
 
 #[cfg(test)]
@@ -296,19 +481,13 @@ impl Roster {
     pub(crate) fn empty(capacity: usize) -> Self {
         Self {
             gods: Vec::new(),
+            book: MergeBook::default(),
             selected: 0,
             capacity,
             next_id: 0,
         }
     }
 }
-
-/// 起手三尊的阵位，`(相对行, 列)`。
-///
-/// **两翼前排 + 中轴后排**的正三角形。8 列的中轴落在 3 与 4 之间，
-/// 三尊并排必然偏半格，只有"2 / 5 夹角 + 中轴"这种排法是对称的——
-/// 队伍看起来是"摆出来的"，而不是"摆歪了"。
-const START_SEATS: [(u8, u8); 3] = [(0, 2), (0, 5), (1, 3)];
 
 /// 上阵六尊的阵位，`(相对行, 列)`。
 ///
@@ -526,6 +705,11 @@ pub(crate) fn spawn_god(
         .id();
 
     // 躯干
+    //
+    // 三个部件的 `Pickable::IGNORE` 不是省事：网格拾取默认**所有网格都可拾取且遮挡**，
+    // 于是站在格子上的神会把脚下的格子挡掉——点他身上什么都收不到，
+    // 而"点单位 = 撤下"这条规则就永远触发不了。让射线穿过去、落到格子上，
+    // 点击语义就统一成"点格子"，布阵与撤下共用同一条通路。
     commands.spawn((
         Mesh3d(assets.body.clone()),
         MeshMaterial3d(materials.add(StandardMaterial {
@@ -535,6 +719,7 @@ pub(crate) fn spawn_god(
         })),
         Transform::from_xyz(0.0, 0.65, 0.0),
         GodPart::Body,
+        Pickable::IGNORE,
         ChildOf(root),
     ));
 
@@ -548,6 +733,7 @@ pub(crate) fn spawn_god(
         })),
         Transform::from_xyz(0.0, 1.58, 0.0),
         GodPart::Head,
+        Pickable::IGNORE,
         ChildOf(root),
     ));
 
@@ -562,6 +748,7 @@ pub(crate) fn spawn_god(
         })),
         Transform::from_xyz(0.0, 2.02, 0.0),
         GodPart::Crown,
+        Pickable::IGNORE,
         ChildOf(root),
     ));
 
@@ -1002,7 +1189,18 @@ fn apply_level_visuals(
         };
         let (glow, r, g, b) = grade_visual(&data.rules.grades, god.level);
         if let Some(mut material) = materials.get_mut(&material_handle.0) {
-            material.emissive = LinearRgba::rgb(r * glow, g * glow, b * glow);
+            if god.awake {
+                // 金身：冠一律点亮成金色，压过等级档位的配色。
+                //
+                // 为什么不叠加到 `grade_visual` 上：觉醒是**另一条成长线**，
+                // 不该被等级的颜色吃掉。两套信号抢同一块像素时，
+                // 玩家只会看到"这个金冠好像比刚才亮了一点"，而不是"它觉醒了"。
+                material.base_color = Color::srgb(1.00, 0.88, 0.52);
+                material.emissive = LinearRgba::rgb(1.00, 0.76, 0.26);
+            } else {
+                material.base_color = Color::srgb(0.95, 0.84, 0.45);
+                material.emissive = LinearRgba::rgb(r * glow, g * glow, b * glow);
+            }
         }
     }
 }
@@ -1028,6 +1226,32 @@ fn update_selection_ring(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 起手必须是空棋盘，人口取棋手等级给的那个数。
+    ///
+    /// 这条钉的是试玩版的核心承诺：第一分钟的三步（布阵 → 合成 → 开战）
+    /// 里，第一步是**玩家**做的。系统先摆好三尊的话，"布阵"就退化成了
+    /// "双击手牌看它去哪"——而玩家连这里本来可以摆都不知道。
+    ///
+    /// 人口单独断言，是因为"空棋盘 + 容量 0"也能让上面那句通过，
+    /// 而那样的开局是一张牌都打不出去。
+    #[test]
+    fn 起手是空棋盘且人口等于棋手等级() {
+        let c =
+            tog_config::Config::load_dir(&tog_config::Config::default_dir()).expect("配置应能加载");
+        let roster = Roster::from_config(&c);
+        assert!(
+            roster.gods.is_empty(),
+            "起手应当空棋盘，实际站着 {} 尊",
+            roster.gods.len()
+        );
+        assert_eq!(
+            roster.capacity,
+            usize::from(c.pilot.level(1).deploy_cap),
+            "起手人口应取棋手 Lv1 的 deploy_cap"
+        );
+        assert!(roster.capacity > 0, "容量为 0：一张牌都打不出去");
+    }
 
     fn shape() -> BoardShape {
         BoardShape { rows: 8, cols: 8 }

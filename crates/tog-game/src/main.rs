@@ -1,4 +1,4 @@
-//! 万神黄昏 · Bevy 表现层入口。
+//! 水浒108 · Bevy 表现层入口。
 //!
 //! # 分层
 //! ```text
@@ -25,6 +25,7 @@
 //! - [`data`]：配置加载与规则参数包
 //! - [`state`]：`AppState` + `TurnPhase` 双层状态机、战斗推进、战报缓冲
 //! - [`hud`]：把等级 / 倍率 / 档位 / 战报搬上屏幕
+//! - [`unit_plate`]：每个上阵单位头顶的名称 / 等级 / 血条 / 蓝条
 
 mod board;
 mod cards;
@@ -32,8 +33,11 @@ mod data;
 mod deploy;
 mod gear;
 mod hud;
+mod input_sim;
 mod pilot;
+mod run;
 mod state;
+mod unit_plate;
 
 use bevy::camera::Hdr;
 use bevy::post_process::bloom::Bloom;
@@ -61,7 +65,7 @@ fn main() -> AppExit {
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
-                title: "万神黄昏 · Twilight of Gods".to_string(),
+                title: "水浒108 · Water Margin 108".to_string(),
                 resolution: (1280, 720).into(),
                 ..default()
             }),
@@ -75,11 +79,18 @@ fn main() -> AppExit {
         .add_plugins((
             BootstrapPlugin,
             BoardPlugin,
+            // 单局推进要早于流程：它建的是 `Session`，而 `begin_battle`
+            // 第一件事就是读当前该打哪一波。
+            run::RunPlugin,
             FlowPlugin,
             HudPlugin,
             CardPlugin,
             DeployPlugin,
             GearPlugin,
+            unit_plate::UnitPlatePlugin,
+            // 开发期指针模拟：只在 `TOG_SIM_INPUT` 存在时生效，
+            // 用来把"双击 / 拖拽出牌"跑成一条可复现的日志。
+            input_sim::InputSimPlugin,
             DevCapturePlugin,
         ))
         .add_systems(Startup, setup_camera)
@@ -139,7 +150,7 @@ fn smoke_check(data: Res<GameData>) {
     use tog_core::combat::{Battle, BoardPos, Side, Stats, Unit};
 
     let rules = &data.rules;
-    println!("── 万神黄昏 · 规则层自检 ─────────────────────────");
+    println!("── 水浒108 · 规则层自检 ─────────────────────────");
     for level in [1u16, 100, 300, 500, 999] {
         println!(
             "  Lv {level:>3}  {:<6} 倍率 ×{:.2}  词条槽 {}",

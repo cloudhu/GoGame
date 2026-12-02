@@ -19,6 +19,7 @@
 //! 没装任何一款的机器会回落到 `sans-serif`，此时中文会缺字形——这是可接受的降级。
 
 use bevy::prelude::*;
+use bevy::text::TextLayoutInfo;
 use tog_core::Rules;
 use tog_core::combat::Side;
 
@@ -48,13 +49,20 @@ pub(crate) const INK_HOT: Color = Color::srgb(1.00, 0.82, 0.42);
 /// 面板圆角。
 const RADIUS: f32 = 6.0;
 
+/// 「开战」按钮。只用来给观察者挂事件，没有状态。
+///
+/// `pub(crate)` 是为了让 `input_sim` 能找到它并合成一次点击——
+/// 否则"点开战能不能进战斗"只能靠人手验证，而那正是上一版漏掉的东西。
+#[derive(Component)]
+pub(crate) struct BattleButton;
+
 /// HUD 插件。
 pub struct HudPlugin;
 
 impl Plugin for HudPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(Startup, setup_hud)
-            .add_systems(Update, refresh_hud);
+            .add_systems(Update, (refresh_hud, probe_ui));
     }
 }
 
@@ -78,6 +86,10 @@ enum HudSlot {
     Roster,
     /// 左下战报。
     Log,
+    /// 右下「开战」按钮上的文字。
+    Battle,
+    /// 开战按钮上方的一行敌情。
+    Enemy,
 }
 
 impl HudSlot {
@@ -90,13 +102,15 @@ impl HudSlot {
             Self::Card => 3,
             Self::Roster => 4,
             Self::Log => 5,
+            Self::Battle => 6,
+            Self::Enemy => 7,
         }
     }
 }
 
 /// 上一帧写进 UI 的文本。内容没变就不写——重写会触发整段文本重排。
 #[derive(Resource, Default)]
-struct HudCache([String; 6]);
+struct HudCache([String; 8]);
 
 /// 文本样式。字号用 `FontSize::Px`，颜色单独给 `TextColor`。
 pub(crate) fn text_style(size: f32, color: Color) -> (TextFont, TextColor) {
@@ -113,34 +127,16 @@ pub(crate) fn text_style(size: f32, color: Color) -> (TextFont, TextColor) {
     )
 }
 
-/// 水平锚点。
+/// 一块**钉在右边**的绝对定位面板：底色 + 描边 + 圆角 + 内边距。
 ///
-/// 面板宽度是固定的，但窗口不是：写死 `left: 1032` 在 1080 宽（DPI 缩放后）
-/// 会直接出右边界。左边的东西钉 `left`，右边的东西钉 `right`——
-/// 这是"面板贴着哪条边"的语义，而不是"面板在坐标系的哪个数上"。
-enum HAnchor {
-    /// 贴左边。
-    Left(f32),
-    /// 贴右边。
-    Right(f32),
-}
-
-/// 一块绝对定位的面板：底色 + 描边 + 圆角 + 内边距。
-fn panel_at(
-    x: HAnchor,
-    top: f32,
-    width: f32,
-    padding: f32,
-) -> (Node, BackgroundColor, BorderColor) {
-    let (left, right) = match x {
-        HAnchor::Left(v) => (Val::Px(v), Val::Auto),
-        HAnchor::Right(v) => (Val::Auto, Val::Px(v)),
-    };
+/// 为什么钉 `right` 而不是 `left`：面板宽度固定，但窗口不是——写死
+/// `left: 1032` 在 1080 宽（DPI 缩放后）会直接出右边界。
+/// 左边那一列已经改成 flex 竖排（见 `setup_hud`），所以这里只管右边。
+fn panel_right(top: f32, width: f32, padding: f32) -> (Node, BackgroundColor, BorderColor) {
     (
         Node {
             position_type: PositionType::Absolute,
-            left,
-            right,
+            right: Val::Px(12.0),
             top: Val::Px(top),
             width: Val::Px(width),
             padding: UiRect::all(Val::Px(padding)),
@@ -177,56 +173,172 @@ fn setup_hud(mut commands: Commands) {
             Pickable::IGNORE,
         ))
         .with_children(|bar| {
-            bar.spawn((
-                Text::new("万神黄昏"),
-                text_style(14.0, INK),
-                HudSlot::Status,
-            ));
+            bar.spawn((Text::new("水浒108"), text_style(14.0, INK), HudSlot::Status));
             bar.spawn((Text::new(""), text_style(11.5, INK_DIM), HudSlot::Hint));
         });
 
-    // ── 左侧：选中神祇详情 ──
+    // ── 左侧：一列两块（选中详情 / 战报）──
+    //
+    // **两块必须在同一列里自然排下去，不能各自写死 `top`。**
+    // 曾经的写法是详情 `top: 66`、战报 `top: 228`，而详情的高度由文字撑开：
+    // 一尊 999 级的神能写到近 200px，底边压到 265——比战报的 228 还低。
+    // 后 spawn 的战报于是**盖住了详情的最后一行**（面板底色 0.78 不透明，
+    // 看起来就像"文字画到面板外面去了"）。
+    //
+    // 换成 flex 列之后，位置由内容决定，谁长谁短都不会互相压。
     commands
-        .spawn(panel_at(HAnchor::Left(12.0), 66.0, 236.0, 12.0))
-        .with_children(|card| {
-            card.spawn((Text::new("整备"), text_style(15.0, INK_HOT), HudSlot::Title));
-            card.spawn((Text::new(""), text_style(12.5, INK), HudSlot::Card));
+        .spawn(Node {
+            position_type: PositionType::Absolute,
+            left: Val::Px(12.0),
+            top: Val::Px(66.0),
+            width: Val::Px(236.0),
+            flex_direction: FlexDirection::Column,
+            row_gap: Val::Px(8.0),
+            ..default()
+        })
+        .with_children(|col| {
+            col.spawn((
+                Node {
+                    padding: UiRect::all(Val::Px(12.0)),
+                    border: UiRect::all(Val::Px(1.0)),
+                    border_radius: BorderRadius::all(Val::Px(RADIUS)),
+                    flex_direction: FlexDirection::Column,
+                    row_gap: Val::Px(4.0),
+                    ..default()
+                },
+                BackgroundColor(PANEL),
+                BorderColor::all(LINE),
+                Pickable::IGNORE,
+            ))
+            .with_children(|card| {
+                card.spawn((Text::new("整备"), text_style(15.0, INK_HOT), HudSlot::Title));
+                card.spawn((Text::new(""), text_style(12.5, INK), HudSlot::Card));
+            });
+
+            // 战报：`min_height` 让"还没有交战记录"时也是一块完整的板，
+            // 否则开局它会缩成一条细线，看起来像没画完。
+            col.spawn((
+                Node {
+                    min_height: Val::Px(72.0),
+                    padding: UiRect::all(Val::Px(10.0)),
+                    border: UiRect::all(Val::Px(1.0)),
+                    border_radius: BorderRadius::all(Val::Px(RADIUS)),
+                    flex_direction: FlexDirection::Column,
+                    ..default()
+                },
+                BackgroundColor(PANEL),
+                BorderColor::all(LINE),
+                Pickable::IGNORE,
+            ))
+            .with_children(|log| {
+                log.spawn((Text::new("战报"), text_style(11.5, INK_DIM), HudSlot::Log));
+            });
         });
 
     // ── 右侧：全队一览（参考图同侧，靠近棋盘右缘）──
     commands
-        .spawn(panel_at(HAnchor::Right(12.0), 66.0, 236.0, 12.0))
+        .spawn(panel_right(66.0, 236.0, 12.0))
         .with_children(|list| {
             list.spawn((Text::new("全队"), text_style(12.5, INK), HudSlot::Roster));
         });
 
-    // ── 左下：战报 ──
+    // ── 开战按钮：右下、商店按钮上方 ──
     //
-    // 从"底部横条"改成"左栏第二块"：手牌栏现在最多放 8 张卡、居中铺满底部，
-    // 一条 372 宽的横条会和它抢位置。左侧竖排是唯一不打架的方案，
-    // 顺手也让"选中详情 / 战报"变成同一列——都在回答"我这局怎么样"。
+    // 为什么需要一个按钮：整备阶段唯一"必须做"的动作就是开战，而它原来只绑了
+    // 空格键。一个只有键盘入口的界面，第一次见到的人会以为"卡住了"——
+    // 尤其开局是空棋盘，画面上本来就没有任何可以点的东西。
+    //
+    // 标签里写阵位数（`开战 · 2/3`）：起手空盘时，玩家需要一个数字告诉他
+    // "还差几个人"，而这个数字比一句提示更早被看见。
     commands
         .spawn((
             Node {
                 position_type: PositionType::Absolute,
-                left: Val::Px(12.0),
-                top: Val::Px(228.0),
-                width: Val::Px(236.0),
-                min_height: Val::Px(96.0),
-                padding: UiRect::all(Val::Px(10.0)),
-                border: UiRect::all(Val::Px(1.0)),
+                right: Val::Px(12.0),
+                bottom: Val::Px(126.0),
+                width: Val::Px(150.0),
+                height: Val::Px(40.0),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                border: UiRect::all(Val::Px(1.5)),
                 border_radius: BorderRadius::all(Val::Px(RADIUS)),
                 ..default()
             },
-            BackgroundColor(PANEL),
-            BorderColor::all(LINE),
+            BackgroundColor(Color::srgba(0.11, 0.09, 0.05, 0.92)),
+            BorderColor::all(INK_HOT),
+            // UI 节点**不挂 `Pickable` 就是不参与拾取**。
+            // 少了这一行，按钮画得出来、看得见、点下去什么都没有——
+            // 而"点了没反应"和"这个按钮不存在"在画面上是同一件事。
+            Pickable::default(),
+            BattleButton,
+        ))
+        .with_children(|b| {
+            b.spawn((
+                Text::new("开战"),
+                text_style(17.0, INK_HOT),
+                // 文字退出去：命中的应当是**按钮本体**。
+                // 不退出的话指针下压着的是文字，点击靠冒泡照样能到按钮上，
+                // 但"我停的是不是那个按钮"就无从核对——工具与人都需要一个确定的答案。
+                Pickable::IGNORE,
+                HudSlot::Battle,
+            ));
+        })
+        .observe(click_battle);
+
+    // ── 敌情：开战按钮正上方 ──
+    //
+    // 放在按钮上方而不是左侧面板：**做决定的那一刻**才需要这个数。
+    // 左侧那块是"我有什么"，这里是"它有多强"；两者隔着一整个画面时，
+    // 玩家得来回看，而看第二眼的时候还得记住第一眼的数字——
+    // 那正是"布阵靠猜"的来源。
+    //
+    // 标签写"敌 / 我"而不是"敌方战力 / 我方战力"：这两个数只用来做比值，
+    // 名字越长，越容易被当成两个独立的成绩去比较。
+    commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                right: Val::Px(12.0),
+                bottom: Val::Px(172.0),
+                width: Val::Px(150.0),
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::FlexEnd,
+                ..default()
+            },
             Pickable::IGNORE,
         ))
-        .with_children(|log| {
-            log.spawn((Text::new("战报"), text_style(11.5, INK_DIM), HudSlot::Log));
+        .with_children(|b| {
+            b.spawn((
+                Text::new(""),
+                text_style(11.0, INK_DIM),
+                Pickable::IGNORE,
+                HudSlot::Enemy,
+            ));
         });
 
     commands.insert_resource(HudCache::default());
+}
+
+/// 点「开战」：与空格走同一条状态切换。
+///
+/// 空阵容在这里就挡掉，而不是让它进 `begin_battle` 再被推回来——
+/// 那条路会先切状态、再切回来，画面上是一帧战斗背景的闪烁，
+/// 玩家读到的却是"我点了开战，然后什么都没发生"。
+fn click_battle(
+    _: On<PointerClick>,
+    state: Res<State<AppState>>,
+    roster: Res<Roster>,
+    mut toast: ResMut<crate::cards::Toast>,
+    mut next: ResMut<NextState<AppState>>,
+) {
+    if *state.get() != AppState::Ready {
+        return;
+    }
+    if roster.gods.is_empty() {
+        toast.warn("先把手里的人打到场上：点手牌，再点己方格");
+        return;
+    }
+    next.set(AppState::Battle);
 }
 
 /// 每帧重建六个格子的文本，内容没变就不写。
@@ -244,6 +356,7 @@ fn refresh_hud(
     state: Res<State<AppState>>,
     phase: Option<Res<State<TurnPhase>>>,
     session: Option<Res<BattleSession>>,
+    run_session: Option<Res<crate::run::Session>>,
     mut cache: ResMut<HudCache>,
     mut texts: Query<(&HudSlot, &mut Text)>,
 ) {
@@ -258,12 +371,32 @@ fn refresh_hud(
             _ => "交战 · 结算",
         },
         AppState::Reward => "战后",
+        AppState::RunOver => "一局结束",
     };
     let mut status = format!("【{stage}】");
+    // 进度行放在最前：它是玩家唯一能确认"这一局走到哪了"的地方。
+    // 没有它，第 3 波和第 7 波在画面上完全一样——而这正是这一个版本
+    // 最需要被看见的差别。
+    if let Some(run) = run_session.as_ref() {
+        status.push_str(&format!(
+            "   {}   香火 {}   全队 Lv{}",
+            run.progress_label(),
+            run.run.faith(),
+            run.run.level()
+        ));
+        // 神火只有"还剩几点"这一个事实，但它是**这局唯一的容错预算**：
+        // 不显示的话，玩家在第 3 次输掉时才发现"原来已经没得退了"，
+        // 而那时候他前面每一次失败都可以更谨慎地花。
+        let left = run.run.flame();
+        let max = run.run.flame_max();
+        if max > 0 {
+            let marks: String = (0..max).map(|i| if i < left { "●" } else { "○" }).collect();
+            status.push_str(&format!("   神火 {marks}"));
+        }
+    }
     if let Some(s) = &session {
         status.push_str(&format!(
-            "   房 {}   敌 {:.0}   我方 {:.0}   {:.1}s   血线 {:.0}%",
-            s.room,
+            "   敌 {:.0}   我方 {:.0}   {:.1}s   血线 {:.0}%",
             s.enemy_pv,
             s.player_pv,
             s.battle.elapsed,
@@ -278,11 +411,20 @@ fn refresh_hud(
     //
     // 分阶段给提示：交战中还挂着"点击布阵"，玩家会以为战斗里也能补人。
     let hint = match state.get() {
-        AppState::Ready => {
-            "点击手牌 → 点己方格布阵 · Enter 放首位 · G 穿装备 / Shift+G 卸下 · 空格 开战 · B 商店"
-        }
-        AppState::Battle => "交战中 · 空格 继续",
-        AppState::Reward => "空格 进入下一回合（体力 +3）",
+        // 空棋盘是第一分钟唯一会卡住人的状态，提示必须回答"下一步点哪里"，
+        // 而不是先罗列全部按键。
+        AppState::Ready if roster.gods.is_empty() => format!(
+            "棋盘是空的 · 点下方手牌 → 再点己方格布阵（{} 个阵位）",
+            roster.capacity
+        ),
+        AppState::Ready => format!(
+            "点手牌 → 点己方格布阵 · 双击同名卡合成 · B 商店 · 空格/开战 开打（{}/{}）",
+            roster.gods.len(),
+            roster.capacity
+        ),
+        AppState::Battle => "交战中 · 空格 继续".to_string(),
+        AppState::Reward => "空格 进入下一波（体力 +3）".to_string(),
+        AppState::RunOver => "这一局结束 · R 重开".to_string(),
     };
 
     // ② 选中卡片：标题单独上强调色
@@ -330,13 +472,73 @@ fn refresh_hud(
     if log.lines.is_empty() {
         lines.push_str("（还没有交战记录）");
     } else {
+        // 战报按**视觉行数**截断，不按条目数。
+        //
+        // `BattleLog::CAP` 限的是条目（9 条），但一条战报能折成三行
+        // （"…最重一击 301 打在单位 102" 这类），九条最长能折出二十多行。
+        // 面板是从 `top: 228` 往下长的绝对定位节点，长出去就把最后一行
+        // 切成一半——**半行字比没有字更难看**，而且它看起来像渲染坏了。
+        //
+        // 代价是"最旧的几条在地板上看不到"，这没关系：它们本来就会被
+        // `CAP` 丢掉，且玩家看战报永远从最新一条往下读。
+        let mut used = 0;
+        let mut shown: Vec<&str> = Vec::new();
         for l in &log.lines {
-            lines.push_str(l);
-            lines.push('\n');
+            let n = visual_lines(l);
+            // 留一行给"还有 N 条"那句，否则截断本身又会顶出去。
+            if used + n > LOG_VISUAL_LINES - 1 && !shown.is_empty() {
+                break;
+            }
+            used += n;
+            shown.push(l);
+        }
+        let folded = log.lines.len() - shown.len();
+        lines.push_str(&shown.join("\n"));
+        if folded > 0 {
+            lines.push_str(&format!("\n… 还有 {folded} 条更早的"));
         }
     }
 
-    let fresh = [status, hint.to_string(), title, card, team, lines];
+    // ⑤ 开战按钮：只写"现在点它会怎样"，不写解释。
+    //    空阵容的提示在点击时给（那时玩家才需要被教），按钮上只保留事实。
+    let battle = match state.get() {
+        AppState::Ready if roster.gods.is_empty() => "开战 · 空阵容".to_string(),
+        AppState::Ready => format!("开战 · {}/{}", roster.gods.len(), roster.capacity),
+        AppState::Battle => "交战中…".to_string(),
+        AppState::Reward => "战后 · 空格继续".to_string(),
+        AppState::RunOver => "一局结束".to_string(),
+    };
+
+    // ⑥ 敌情。
+    //
+    // 只在整备阶段显示：交战里顶栏已经有实时的"敌 / 我方 / 血线"，
+    // 再挂一块预估就是同一件事说两遍，而且两处的数会不一致
+    // （预估按开战前的布阵算，交战中有人倒下它就不该再变）。
+    //
+    // 已结束的局显示空串而不是留着最后一个数：一局打完还挂着"劣势"，
+    // 玩家会以为下一局还是这个敌人。
+    let enemy = match (state.get(), run_session.as_deref()) {
+        (AppState::Ready, Some(s)) => {
+            s.enemy_preview(&roster, rules, &data.config)
+                .map_or_else(String::new, |p| {
+                    // 三行封顶：敌/我 → 三档 → 共鸣。
+                    //
+                    // 共鸣必须显示出来，否则"凑两尊同阵营 +10%"是玩家永远发现不了的规则——
+                    // 而它正是这一版给"要不要买第二尊儒系"这个决策唯一的正反馈。
+                    // 没有共鸣时第三行是空串，不写"无共鸣"：常驻面板上写着"无"，
+                    // 玩家会以为那是一个坏掉的开关。
+                    let mut t = format!("{}\n{}", p.label(), p.verdict.name());
+                    if !p.resonance.is_empty() {
+                        t.push('\n');
+                        t.push_str(&p.resonance);
+                    }
+                    t
+                })
+        }
+        _ => String::new(),
+    };
+
+    let fresh = [status, hint, title, card, team, lines, battle, enemy];
     for (slot, mut text) in &mut texts {
         let i = slot.index();
         if cache.0[i] == fresh[i] {
@@ -417,4 +619,69 @@ fn god_card(g: &GodEntry, rules: &Rules, gear: Option<&GearPool>) -> String {
         gear_block,
         to_next
     )
+}
+
+/// 一条战报会折成几行。
+///
+/// 不接 Bevy 的文本布局来问"实际行数"——那要等排版结果回读，而这里每帧都在拼字符串。
+/// 用一个显式的估算：面板宽 236 − 左右内边距 20 = **216px** 可用，
+/// 字号 11.5px，于是每行约 `216 / (11.5 × 1.05) ≈ 18` 个"全角字宽"。
+/// 中文按 1 个全角、ASCII 按 0.55 个（数字与冒号的实测宽度）。
+/// 估偏一行无害（少显示一条），估少一行才是那个"半行字"。
+fn visual_lines(s: &str) -> usize {
+    /// 面板里一行能放下的全角字宽数。取整后偏保守。
+    const PER_LINE: f32 = 18.0;
+    let mut width = 0.0_f32;
+    let mut lines = 1;
+    for c in s.chars() {
+        if c == '\n' {
+            lines += 1;
+            width = 0.0;
+            continue;
+        }
+        let w = if c.is_ascii() { 0.55 } else { 1.0 };
+        if width + w > PER_LINE {
+            lines += 1;
+            width = w;
+        } else {
+            width += w;
+        }
+    }
+    lines
+}
+
+/// 战报最多占几行（含"还有 N 条"那句）。
+///
+/// 由几何推出来，不是试出来的：面板顶在 `top: 228`，720 高的窗口下
+/// 留 40px 底部余量 → 452px 可用；行高 = 11.5 × 1.15 ≈ 13.2 → 34 行。
+/// 取 22 是留足余量的结果：菜单缩放、系统字体回退都可能把行高抬到 1.4 倍。
+const LOG_VISUAL_LINES: usize = 22;
+
+/// 布局探针：`TOG_UI_DEBUG` 存在时，把每个文字块的"盒子高 vs 文字实际高"打出来。
+///
+/// 存在理由很具体：`Node` 的自动高度与文字的排版高度对不上时，字会**溢出面板**
+/// （上方溢一点、下方也溢一点，看起来像"文字画在面板外面"）。
+/// 这类偏差靠截图只能估，靠数字才能定方案——所以让它能被量。
+fn probe_ui(
+    q: Query<(&HudSlot, &ComputedNode, &TextLayoutInfo)>,
+    mut last: Local<[Option<(f32, f32)>; 6]>,
+) {
+    if std::env::var("TOG_UI_DEBUG").is_err() {
+        return;
+    }
+    for (slot, node, layout) in &q {
+        let now = (node.size().y, layout.size.y);
+        let i = slot.index();
+        if last[i] == Some(now) {
+            continue;
+        }
+        last[i] = Some(now);
+        println!(
+            "▶ UI {:?}: 盒子高 {:.1} / 文字高 {:.1}（{} 行）",
+            slot,
+            now.0,
+            now.1,
+            layout.glyphs.len()
+        );
+    }
 }

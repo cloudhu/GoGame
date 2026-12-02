@@ -12,8 +12,13 @@
 //! # 卡面信息从哪来
 //! 名称 / 角色 / 机制说明来自 `factions.ron` 的 `gods`；**词条**取本命阵营里
 //! 乘法维度一致的那一条（`FactionsFile::native_tag`）；**共鸣**取 `dual_resonance`
-//! 里含本阵营的那一对。全部现场推导，不在代码里再抄一份词条表——
+//! 里含本阵营的那一对；**战技**直接来自 `god.art`（同一条也进战斗）。
+//! 全部现场推导，不在代码里再抄一份词条表——
 //! 抄一份的后果不是"多写几行"，是策划改 RON 之后卡面开始撒谎。
+//!
+//! 战技那一行是唯一一条"卡面与战斗共享同一个值"的信息：`Art::label()` 读的
+//! 就是 `Art::trigger()` 用的 `when` / `burst`。所以改一个参数，卡面跟着变，
+//! 不会出现"卡面写每 3 击、打起来是每 4 击"。
 //!
 //! # 交互约定
 //! - `B`：开关商店（也可点右下角按钮）
@@ -26,12 +31,14 @@
 
 use bevy::prelude::*;
 
+use crate::board::BoardShape;
 use crate::board::pantheon_color;
 use crate::data::GameData;
-use crate::deploy::Deploy;
+use crate::deploy::{DRAG_SLOP, Deploy, DropAt, PlayRequest, cell_at_screen, trace};
 use crate::hud::{INK, INK_DIM, INK_HOT, LINE, PANEL, text_style};
 use crate::pilot::Pilot;
 use crate::state::AppState;
+use tog_config::Config;
 use tog_config::combat::{DamageKindCfg, ProtoKeyCfg};
 use tog_core::shop::{CardKind, PityCfg, PityStreak, Request, ShopTable, Source};
 
@@ -55,6 +62,16 @@ const EMPTY_BG: Color = Color::srgba(0.14, 0.16, 0.22, 0.30);
 
 /// 卡名用的近白色。比 `INK` 更亮，因为它压在花色底板上。
 const CARD_NAME: Color = Color::srgb(0.97, 0.96, 0.93);
+
+/// 警告色（"这一下没做成"）。比正红浅一档：它压在深色棋盘上，
+/// 纯红在暗底上发闷，偏橙的珊瑚色才既醒目又不刺眼。
+const WARN: Color = Color::srgb(1.00, 0.55, 0.44);
+
+/// 觉醒色（白金）。
+///
+/// 比 `INK_HOT`（1.00, 0.82, 0.42）更亮、更接近白：金色的"更金"是量变，
+/// 玩家在深色底上分不出两条黄色提示；**往白里推**才读得出"这一条不一样"。
+const AWAKE_GOLD: Color = Color::srgb(1.00, 0.96, 0.74);
 
 /// 一张可招募的神祇卡。
 ///
@@ -93,6 +110,14 @@ pub struct Card {
     pub resonance: String,
     /// 立绘底色（跟随阵营）。
     pub color: Color,
+    /// 战技（`tog_core::Art`）：这尊神"什么时候来一下"。
+    ///
+    /// 它进战斗、也上卡面。在它之前，同阶同原型的两尊神在战斗中逐位可互换：
+    /// 卡面写着两个名字、两句不同的机制说明，打起来是一个人。
+    /// 这里存**运行时类型**而不是配置枚举：卡是给玩家看的东西，
+    /// 它上面的每一句文案都要能直接从同一个值生成（`Art::label`），
+    /// 另存一份字符串就等于允许卡面与战斗各说一套。
+    pub art: tog_core::Art,
     /// 商店阶位 1..=6（`docs/16 §4.2`）。
     ///
     /// 阶位是**门**，不是坡：它只决定"这个等级能不能刷到"，
@@ -122,6 +147,14 @@ impl Card {
 pub struct CardPool(Vec<Card>);
 
 impl CardPool {
+    /// 整池的只读切片。
+    ///
+    /// `start_round` 要给 `reroll_offers` 一份池子，而它只读——开一个
+    /// 只读出口，比把 `Vec` 字段改成 `pub(crate)` 更不容易被误改。
+    pub(crate) fn cards(&self) -> &[Card] {
+        &self.0
+    }
+
     /// 按神名反查原始卡。
     ///
     /// 下阵要把单位还原成卡，而 `GodEntry` 只留了上阵必需字段（名字/阵营/等级/位置）。
@@ -254,6 +287,14 @@ pub struct Toast {
     pub text: String,
     /// 剩余秒数。
     pub ttl: f32,
+    /// 是不是一条"没做成"的提示。
+    ///
+    /// 三类提示混用同一条时，玩家读到的都是"有字冒出来"：
+    /// "已购入 孔子"和"上阵已满"长得一样。拒绝必须一眼可辨——
+    /// 玩家的第一反应是"我这一下有没有生效"，颜色回答的就是这个问题。
+    pub warn: bool,
+    /// 是不是一条庆祝提示（觉醒）。金色，比普通提示多停一会儿。
+    pub awake: bool,
 }
 
 impl Toast {
@@ -261,6 +302,28 @@ impl Toast {
     pub(crate) fn show(&mut self, text: impl Into<String>) {
         self.text = text.into();
         self.ttl = 2.6;
+        self.warn = false;
+        self.awake = false;
+    }
+
+    /// 显示一条"没做成"的提示。
+    pub(crate) fn warn(&mut self, text: impl Into<String>) {
+        self.show(text);
+        self.warn = true;
+        // 拒绝要多留一会儿：它附带一条"接下来该怎么做"，
+        // 而玩家此刻正在疑惑，读得比平常慢。
+        self.ttl = 3.4;
+    }
+
+    /// 显示一条"觉醒"提示。
+    ///
+    /// 第三态的理由：觉醒是一局里最重的一次正反馈，如果它和"已购入 孔子"
+    /// 同色同字号，玩家会把它当成又一条流水账滑过去。金色 + 更长的停留
+    /// 是这一件事配得上的分量。
+    pub(crate) fn awake(&mut self, text: impl Into<String>) {
+        self.show(text);
+        self.awake = true;
+        self.ttl = 4.2;
     }
 }
 
@@ -304,7 +367,18 @@ struct HandRoot;
 /// 带槽位索引：点击要回写"哪一格被选中"，而卡面是按实牌顺序铺的，
 /// 中间可能有空槽，不能用铺排序号当槽位。
 #[derive(Component)]
-struct HandCard(usize);
+pub(crate) struct HandCard(usize);
+
+/// 卡牌的"未选中"描边色。
+///
+/// 选中态以前靠整行重建来换颜色，代价是**实体换了**——而 picking 的连击计数
+/// 是按实体记的（`PointerState.clicking: EntityHashMap`）。重建之后第二次点击
+/// 落到新实体上，`count` 从 1 重新开始，于是双击永远被当成两次单击：
+/// 第一下选中、第二下取消，牌纹丝不动。症状就是"双击没反应"，且没有任何日志。
+///
+/// 所以描边必须原地改：把底色存进组件，选中/取消只是在两个色值之间来回写。
+#[derive(Component)]
+struct CardBorder(Color);
 
 /// 商店按钮。
 #[derive(Component)]
@@ -332,6 +406,7 @@ impl Plugin for CardPlugin {
                     buy_pilot_xp,
                     sync_roster_capacity,
                     refresh_card_ui,
+                    sync_selection,
                     tick_toast,
                 ),
             )
@@ -342,6 +417,70 @@ impl Plugin for CardPlugin {
             // 回合推进：离开结算 = 进入下一回合，体力在这里恢复
             .add_systems(OnExit(AppState::Reward), grant_stamina);
     }
+}
+
+/// 把 `shop.ron` 的起手卡组填进手牌槽（从 0 号槽开始，顺序即配置顺序）。
+///
+/// # 为什么反查用 `(阵营, 角色位)` 而不是神名
+/// 写死"孔子"的话，改名/换阵容时这里不会报错，只会**静默少一张牌**——
+/// 而"起手只有两张"看起来像设计，不像 bug。
+///
+/// # 为什么抽成函数
+/// 开局与"重开一局"必须填出**一模一样**的手牌。两份实现迟早分叉，
+/// 而分叉的症状是"第二局起手比第一局少一张"，第一次遇到会以为是随机。
+fn fill_start_deck(config: &Config, pool: &[Card], slots: &mut [Option<Card>]) {
+    slots.fill(None);
+    let mut written = 0usize;
+    for item in &config.shop.start_deck {
+        let name = config
+            .factions
+            .pantheons
+            .iter()
+            .find(|p| p.id == item.pantheon)
+            .and_then(|p| p.god_by_role(&item.role))
+            .map(|g| g.name.clone())
+            .unwrap_or_else(|| {
+                panic!(
+                    "起手卡组引用了 {} / {}，配置里找不到（Config::validate 本应拦住）",
+                    item.pantheon, item.role
+                )
+            });
+        let card = pool
+            .iter()
+            .find(|c| c.name == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("卡池里没有 {name}"));
+        for _ in 0..item.count {
+            if written < slots.len() {
+                slots[written] = Some(card.clone());
+                written += 1;
+            }
+        }
+    }
+}
+
+/// 重开一局：手牌回到起手卡组、体力回到起手值、商店重新开张。
+///
+/// 抽出来而不是在 `state.rs` 里重写一遍：这三件事的判据都在本模块，
+/// 重写就意味着"重开后的商店"和"开局第一家店"用的是两套算法。
+pub(crate) fn reset_run_start(
+    config: &Config,
+    pool: &CardPool,
+    hand: &mut Hand,
+    stamina: &mut Stamina,
+    shop: &mut Shop,
+) {
+    fill_start_deck(config, &pool.0, &mut hand.slots);
+    stamina.current = config.economy.stamina.start;
+    shop.turn = 0;
+    shop.reroll_count = 0;
+    shop.held.clear();
+    shop.pity = PityStreak::default();
+    let pity_cfg = PityCfg {
+        pantheon_misses: config.shop.pity.pantheon_misses,
+        rank_drought_waves: config.shop.pity.rank_drought_waves,
+    };
+    reroll_offers(shop, &pool.0, 1, 2, pity_cfg, None);
 }
 
 /// 从配置建卡池、手牌、商店、体力。
@@ -384,6 +523,7 @@ fn init_cards(mut commands: Commands, data: Res<GameData>) {
                 note: god.note.clone(),
                 resonance: resonance.clone(),
                 color,
+                art: god.art.to_art(),
                 rank: god.rank,
                 cost: cfg.card_cost,
             });
@@ -434,14 +574,8 @@ fn init_cards(mut commands: Commands, data: Res<GameData>) {
     };
     reroll_offers(&mut shop, &pool, 1, 2, pity_cfg, None);
 
-    // 起手两张：一张只够看清"手牌栏长什么样"，两张才有取舍——
-    // 棋盘留了 3 个空位，手里有 2 张时玩家第一回合就要决定"先上哪一尊"。
     let mut slots = vec![None; usize::from(cfg.hand_slots)];
-    for (i, slot) in slots.iter_mut().take(2).enumerate() {
-        if let Some(card) = pool.get(i) {
-            *slot = Some(card.clone());
-        }
-    }
+    fill_start_deck(&data.config, &pool, &mut slots);
     // 开发期开关：`TOG_DEMO_HAND=n` 直接塞 n 张不同的牌。
     // 折叠只在 7~8 张时才发生，而"买到 8 张"要按 7 次 A——人手验证可以，
     // 截图验证不行。和 `TOG_DEMO_LEVELS` 同一条理由：可复现的画面才是证据。
@@ -732,7 +866,7 @@ fn reroll(
     ctx: &RerollCtx<'_>,
 ) {
     if stamina.current < stamina.reroll_cost {
-        toast.show(format!("体力不足，刷新要 {} 点", stamina.reroll_cost));
+        toast.warn(format!("体力不足，刷新要 {} 点", stamina.reroll_cost));
         return;
     }
     stamina.current -= stamina.reroll_cost;
@@ -744,15 +878,15 @@ fn reroll(
 /// 购买：检查空位与体力、移动卡、扣费。所有购买入口都必须走这里。
 fn buy(shop: &mut Shop, hand: &mut Hand, stamina: &mut Stamina, toast: &mut Toast, index: usize) {
     let Some(Some(card)) = shop.offers.get(index).cloned() else {
-        toast.show("这个位置已经买走了");
+        toast.warn("这个位置已经买走了");
         return;
     };
     let Some(slot) = hand.free_slot() else {
-        toast.show("卡牌栏已满（先把牌打出去）");
+        toast.warn("卡牌栏已满（先把牌打出去）");
         return;
     };
     if stamina.current < card.cost {
-        toast.show(format!("体力不足：需要 {} 点", card.cost));
+        toast.warn(format!("体力不足：需要 {} 点", card.cost));
         return;
     }
     stamina.current -= card.cost;
@@ -842,6 +976,8 @@ fn spawn_card(
     selected: bool,
 ) -> Entity {
     let m = CardMetrics::of(w);
+    // 阵营色描边是"未选中"的样子，也是选中被取消后要还原的那一色。
+    let accent = shade(card.color, 0.95);
 
     let root = commands
         .spawn((
@@ -857,11 +993,8 @@ fn spawn_card(
             BackgroundColor(if affordable { CARD_BG } else { POOR_BG }),
             // 选中用金色描边 + 加粗：折叠状态下每张卡只露出 80% 宽，
             // 换个底色反而看不出来，边框是唯一"每张都完整可见"的边。
-            BorderColor::all(if selected {
-                INK_HOT
-            } else {
-                shade(card.color, 0.95)
-            }),
+            BorderColor::all(if selected { INK_HOT } else { accent }),
+            CardBorder(accent),
             Pickable::default(),
         ))
         .id();
@@ -979,6 +1112,16 @@ fn spawn_card(
         Pickable::IGNORE,
         ChildOf(desc),
     ));
+    // 战技：这一行是这一版**新增且唯一一条"打起来会变"的卡面信息**。
+    //
+    // 放在机制说明之前：说明是设定（"礼，位次加成源"），战技是规则（"每 3 击 ×1.6"）。
+    // 版面从上到下依次是"它是什么 → 它怎么打 → 它的背景"，玩家扫一眼就能做取舍。
+    commands.spawn((
+        Text::new(format!("战技 {}", card.art.label())),
+        text_style(m.body * 1.04, INK_HOT),
+        Pickable::IGNORE,
+        ChildOf(desc),
+    ));
     commands.spawn((
         Text::new(card.note.clone()),
         text_style(m.body, INK),
@@ -1086,8 +1229,20 @@ fn fill_hand(commands: &mut Commands, root: Entity, hand: &Hand, selected: Optio
         );
         commands
             .entity(card_e)
-            .insert((ChildOf(root), HandCard(slot)))
-            .observe(click_hand_card);
+            .insert((
+                ChildOf(root),
+                HandCard(slot),
+                // 拖拽跟手用 `UiTransform::translation`，不改 `Node` 的 left/top：
+                // 那会让这张卡脱离 flex 流，兄弟卡当场重新排位，
+                // 拖到一半整行"哗"地散开。
+                UiTransform::IDENTITY,
+            ))
+            // 三条手势挂在同一张卡上。分开挂是因为它们回答三个不同的问题：
+            // 点了几下（click）、有没有按住拖走（drag）、拖到哪儿松手（drag end）。
+            .observe(click_hand_card)
+            .observe(start_drag)
+            .observe(update_drag)
+            .observe(end_drag);
         shown += 1;
     }
 }
@@ -1163,6 +1318,30 @@ fn setup_card_ui(mut commands: Commands) {
         Pickable::IGNORE,
     ));
 
+    // ── 提示行：手牌栏正上方，居中 ──
+    //
+    // 这一行以前只画在商店面板的标题里。商店默认收起，于是"上阵已满""该格已有单位"
+    // 这类拒绝**一个字都看不见**——玩家双击一张牌，画面毫无变化，只能得出
+    // "双击坏了"这个结论，而实际上规则正常、提示也在，只是被藏起来了。
+    //
+    // 拒绝类提示必须出现在**玩家视线所在的位置**：他正在看手牌和棋盘，
+    // 不在看一个没打开的面板。
+    commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                bottom: Val::Px(190.0),
+                left: Val::Px(0.0),
+                width: Val::Percent(100.0),
+                justify_content: JustifyContent::Center,
+                ..default()
+            },
+            Pickable::IGNORE,
+        ))
+        .with_children(|row| {
+            row.spawn((Text::new(""), text_style(15.0, INK_HOT), CardUi::Toast));
+        });
+
     // ── 体力：右下 ──
     commands
         .spawn((
@@ -1212,10 +1391,17 @@ fn setup_card_ui(mut commands: Commands) {
             },
             BackgroundColor(CARD_BG),
             BorderColor::all(LINE),
+            // 与「开战」按钮同一个道理：不挂 `Pickable` 的 UI 节点不参与拾取，
+            // 按钮画得出来却点不动。这里此前只靠 `B` 键能用，鼠标一直是死的。
+            Pickable::default(),
             ShopButton,
         ))
         .with_children(|b| {
-            b.spawn((Text::new("卡牌商店  B"), text_style(13.0, INK)));
+            b.spawn((
+                Text::new("卡牌商店  B"),
+                text_style(13.0, INK),
+                Pickable::IGNORE,
+            ));
         })
         .observe(click_shop_button);
 
@@ -1254,15 +1440,15 @@ fn setup_card_ui(mut commands: Commands) {
                 panel
                     .spawn((
                         Node {
-                            justify_content: JustifyContent::SpaceBetween,
                             align_items: AlignItems::Center,
                             ..default()
                         },
                         Pickable::IGNORE,
                     ))
                     .with_children(|row| {
+                        // 提示不再画在这里：商店默认收起，画在收起的面板里等于没画。
+                        // 唯一的提示行在手牌上方（见 [`setup_card_ui`]）。
                         row.spawn((Text::new("卡牌商店"), text_style(16.0, INK_HOT)));
-                        row.spawn((Text::new(""), text_style(12.0, INK_DIM), CardUi::Toast));
                     });
 
                 // 货架行：位置固定在标题与提示之间，卡由 refresh 填
@@ -1340,10 +1526,24 @@ fn card_hotkeys(
     }
 }
 
-/// 点手牌 = 选中/取消选中。
+/// 点手牌：**双击直接出牌，单击选中**。
 ///
-/// 选中之后点棋盘格子才会放置；这是两段式，而不是"点一下牌直接飞到一个空位"——
-/// 自走棋的乐趣在站位，替玩家选位置等于把这一步删掉。
+/// 单选是两段式（选牌 → 点格子），双击是"系统替 you 挑一格"。
+/// 两者都要：两段式是精确布阵，双击是快——一局要打 9 波、每波可能买牌，
+/// 每次布阵都点两下会让整备阶段变成操作负担。
+///
+/// # 双击从哪来
+/// picking 已经内置了连击计数：`PointerClick::count` 是"连续第几次点击"，
+/// 间隔阈值由 `PickingSettings::multi_click_interval` 决定（默认 500ms）。
+/// 自己开一个计时器记"上次点这张牌是什么时候"会与引擎的判定不一致——
+/// 玩家在 480ms 内点了两下，引擎认为是双击，自制的计时器可能认为是两次单击。
+///
+/// # 拖拽的时候这里什么都不做
+/// `PointerDragStart` 在**第一次指针移动**时就触发（没有距离阈值），
+/// 所以每次点击都可能顺带触发一次拖拽。真正区分"拖"和"按着抖了一下"的
+/// 是 `PointerDrag` 里累计的距离（见 [`update_drag`]），在这里表现为
+/// `drag_moved()`。已经拖动了就交给 [`end_drag`] 处理落点，
+/// 否则松手这一刻会有两条规则同时想处理同一张牌。
 fn click_hand_card(
     event: On<PointerClick>,
     cards: Query<&HandCard>,
@@ -1351,6 +1551,7 @@ fn click_hand_card(
     hand: Res<Hand>,
     mut deploy: ResMut<Deploy>,
     mut toast: ResMut<Toast>,
+    mut play: MessageWriter<PlayRequest>,
 ) {
     if *state.get() != AppState::Ready {
         return;
@@ -1363,15 +1564,143 @@ fn click_hand_card(
     if hand.slots.get(card.0).and_then(Option::as_ref).is_none() {
         return;
     }
+    if deploy.drag_moved() {
+        return;
+    }
+
+    if event.count >= 2 {
+        deploy.selected = None;
+        trace(format!("click：槽 {} 双击（count=2）→ 出牌", card.0));
+        play.write(PlayRequest {
+            slot: card.0,
+            at: DropAt::Anywhere,
+        });
+        return;
+    }
+
+    trace(format!(
+        "click：实体 {} 槽 {} 单击（count={}）→ 选中切换",
+        event.entity, card.0, event.count
+    ));
     deploy.selected = if deploy.selected == Some(card.0) {
         None
     } else {
         Some(card.0)
     };
     toast.show(if deploy.selected.is_some() {
-        "已选中 · 点击己方格布阵"
+        "已选中 · 点格子精确布阵，或双击直接打出"
     } else {
         "已取消选择"
+    });
+}
+
+/// 按住一张牌开始拖。
+fn start_drag(
+    event: On<PointerDragStart>,
+    cards: Query<&HandCard>,
+    state: Res<State<AppState>>,
+    hand: Res<Hand>,
+    mut deploy: ResMut<Deploy>,
+    mut toast: ResMut<Toast>,
+    mut transforms: Query<&mut UiTransform>,
+) {
+    if *state.get() != AppState::Ready || event.button != PointerButton::Primary {
+        return;
+    }
+    let Ok(card) = cards.get(event.entity) else {
+        return;
+    };
+    if hand.slots.get(card.0).and_then(Option::as_ref).is_none() {
+        return;
+    }
+    // 上一把若在拖拽中途被打断（切状态、窗口失焦），偏移会留在卡上。
+    // 开局清一次，牌就不会"自己飘着"。
+    if let Ok(mut transform) = transforms.get_mut(event.entity) {
+        transform.translation = Val2::ZERO;
+    }
+    deploy.begin_drag(card.0);
+    toast.show("拖到己方格子松手（同名英雄则直接升级）");
+}
+
+/// 拖拽中：只负责判断"这次到底算不算拖"。
+///
+/// 阈值判定放在这里而不是 `PointerDragStart` 里：那个事件在第一次移动就发，
+/// 此时 `distance` 还是 0。用 `PointerDrag` 的累计位移，
+/// 玩家手抖 2px 不会被当成拖拽——否则"想点一下"和"想拖一下"会混成同一件事。
+fn update_drag(
+    event: On<PointerDrag>,
+    state: Res<State<AppState>>,
+    mut deploy: ResMut<Deploy>,
+    mut transforms: Query<&mut UiTransform>,
+) {
+    if *state.get() != AppState::Ready {
+        return;
+    }
+    // 不管有没有超过阈值都跟手：玩家按住那一刻就该看到"这张牌被我拿起来了"。
+    // 阈值只决定**松手时算拖拽还是算点击**，不决定视觉要不要动。
+    if let Ok(mut transform) = transforms.get_mut(event.entity) {
+        let (x, y) = match (transform.translation.x, transform.translation.y) {
+            (Val::Px(x), Val::Px(y)) => (x, y),
+            _ => (0.0, 0.0),
+        };
+        transform.translation = Val2::px(x + event.delta.x, y + event.delta.y);
+    }
+    if !deploy.drag_moved() && event.distance.length() >= DRAG_SLOP {
+        deploy.mark_drag_moved();
+        trace(format!(
+            "drag：位移 {:.1}px 超过阈值",
+            event.distance.length()
+        ));
+    }
+}
+
+/// 拖拽松手：把**松手处的屏幕坐标**换成格子，交给布阵逻辑。
+///
+/// 落点用 `event.pointer.position` 而不是当前鼠标位置：两者在松手这一帧通常相同，
+/// 但事件里带的是**这次拖拽结束时的**位置，语义更准，也不受帧序影响。
+#[allow(clippy::too_many_arguments)]
+fn end_drag(
+    event: On<PointerDragEnd>,
+    state: Res<State<AppState>>,
+    shape: Res<BoardShape>,
+    cameras: Query<(&Camera, &GlobalTransform)>,
+    mut deploy: ResMut<Deploy>,
+    mut toast: ResMut<Toast>,
+    mut transforms: Query<&mut UiTransform>,
+    mut play: MessageWriter<PlayRequest>,
+) {
+    // 松手就把牌放回原位——不论这一下算拖拽还是算点击。
+    if let Ok(mut transform) = transforms.get_mut(event.entity) {
+        transform.translation = Val2::ZERO;
+    }
+    // 先取"是否真的拖了"，再清状态：`end_drag` 一旦拿走状态，就无从判断了。
+    let Some(slot) = deploy.end_drag() else {
+        trace("drag end：没超过阈值，按点击处理");
+        return;
+    };
+    if *state.get() != AppState::Ready {
+        trace(format!("drag end：不在整备阶段（{:?}），丢弃", state.get()));
+        return;
+    }
+    let Some((camera, cam_transform)) = cameras.iter().next() else {
+        trace("drag end：找不到相机");
+        return;
+    };
+    let Some((row, col)) = cell_at_screen(event.pointer.position, camera, cam_transform, &shape)
+    else {
+        // 松手在棋盘之外（包括 UI 面板上）：不发请求，牌留在手里。
+        // 这里必须给提示——否则玩家会以为"拖出去了但没反应"，反复尝试。
+        trace(format!(
+            "drag end：{:?} 不在己方格上",
+            event.pointer.position
+        ));
+        toast.warn("没落在己方格子上，牌还在手里");
+        return;
+    };
+    trace(format!("drag end：槽 {slot} → 格 ({row},{col})"));
+    play.write(PlayRequest {
+        slot,
+        at: DropAt::Cell(row, col),
     });
 }
 
@@ -1437,11 +1766,24 @@ fn refresh_card_ui(
         }
     }
 
-    // ② 手牌：内容变了就整行重建
-    // 选中态进指纹：它只改变其中一张卡的描边，但卡面是整行重建的，
-    // 不把选中算进指纹就永远等不到重建。
-    let hand_sig = format!("{}#{:?}", hand.signature(), deploy.selected);
-    if sig.hand.as_deref() != Some(hand_sig.as_str()) {
+    // ② 手牌：**内容**变了才整行重建。
+    //
+    // 选中态不进指纹——这一条是双击能不能工作的全部原因。选中会让整行重建，
+    // 重建换掉了卡实体，而 picking 的连击计数与"按下的实体"都是按实体记的：
+    // 第二下点击落到一张新实体上，`count` 从 1 重来，`>= 2` 的分支永远进不去。
+    // 选中只是一圈描边，改它不需要动实体树（见 [`sync_selection`]）。
+    let hand_sig = hand.signature();
+    // **拖拽期间冻结重建。**
+    //
+    // 重建会 despawn 旧卡实体，而正在被拖的那张也在其中：实体一消失，
+    // `PointerDragEnd` 的目标就没了，observer 不触发——这次拖拽永久丢失
+    // （牌从手里消失了，或者飞出去什么都没发生）。
+    //
+    // 这个坑有个具体的触发路径：`begin_drag` 会清掉选中态（拖拽优先），
+    // 于是"先单击选中 A、再拖 A"会**因为选中态变化**触发一次重建，
+    // 正好把手上这张炸掉。拖拽只有几百毫秒，期间不重建没有任何副作用。
+    let dragging = deploy.dragging().is_some();
+    if !dragging && sig.hand.as_deref() != Some(hand_sig.as_str()) {
         for entity in &hand_cards {
             commands.entity(entity).despawn();
         }
@@ -1496,9 +1838,15 @@ fn refresh_card_ui(
                 if toast.ttl > 0.0 {
                     toast.text.clone()
                 } else {
-                    format!("手牌 {}/{}", hand.len(), hand.slots.len())
+                    String::new()
                 },
-                INK_DIM,
+                if toast.awake {
+                    AWAKE_GOLD
+                } else if toast.warn {
+                    WARN
+                } else {
+                    INK_HOT
+                },
             ),
         };
         if text.0 != next {
@@ -1522,6 +1870,36 @@ fn refresh_card_ui(
     }
 }
 
+/// 把选中态写到描边上——**原地改，不重建**。
+///
+/// 这个系统存在的唯一理由是保住实体身份：双击靠 `PointerClick::count`，
+/// 而那个计数按实体存。整行重建会让第二次点击落到新实体、计数回到 1。
+///
+/// 只在 `Deploy` 变化时跑。注意 `Deploy` 里还有 `hover`，鼠标划格子也会让它变脏，
+/// 所以循环里必须"值不同才写"：无脑写 `Node.border` 会把整棵 UI 树每帧标脏。
+fn sync_selection(
+    deploy: Res<Deploy>,
+    mut cards: Query<(&HandCard, &CardBorder, &mut BorderColor, &mut Node)>,
+) {
+    if !deploy.is_changed() {
+        return;
+    }
+    for (card, base, mut border, mut node) in &mut cards {
+        let on = deploy.selected == Some(card.0);
+        let want = if on { INK_HOT } else { base.0 };
+        // `BorderColor` 是四边分开存的（四边同色时 `left` 就是代表色）。
+        // 比较 `left` 而不是整块相等，是为了让"值没变就不写"这条守卫成立。
+        if border.left != want {
+            *border = BorderColor::all(want);
+        }
+        let width = if on { 2.0 } else { 1.0 };
+        let next = UiRect::all(Val::Px(width));
+        if node.border != next {
+            node.border = next;
+        }
+    }
+}
+
 /// 提示计时。
 fn tick_toast(time: Res<Time>, mut toast: ResMut<Toast>) {
     if toast.ttl <= 0.0 {
@@ -1534,46 +1912,141 @@ fn tick_toast(time: Res<Time>, mut toast: ResMut<Toast>) {
     }
 }
 
-/// 回合推进：离开结算 = 新回合开始，恢复体力。
-fn grant_stamina(
-    mut stamina: ResMut<Stamina>,
-    mut pilot: ResMut<Pilot>,
-    mut shop: ResMut<Shop>,
-    data: Res<GameData>,
-    mut toast: ResMut<Toast>,
-) {
+/// 一次"新回合开张"的结果。给提示行用，不参与任何判定。
+pub(crate) struct RoundStart {
+    /// 开张前的体力。
+    pub stamina_before: u32,
+    /// 实际恢复的体力（可能因上限被截断）。
+    pub gained: u32,
+    /// 开张前的棋手等级。
+    pub level_before: u8,
+    /// 开张后的棋手等级。
+    pub level_after: u8,
+    /// 是否补满（背水那一次）。
+    pub refilled: bool,
+}
+
+/// 新回合开张：体力、棋手经验、货架，一次做完。
+///
+/// # 为什么是一个函数而不是两处 `if`
+/// "进新回合"有**两个入口**：打赢后从结算页出来（[`grant_stamina`]，
+/// 挂在 `OnExit(Reward)`），以及输了烧神火重打（`state::settle_battle`，
+/// 从战斗页直接回整备）。两处各写一遍的话，"重打时商店不换货"
+/// 这种偏差不会报错，只会让玩家觉得"重打的那一局特别难",
+/// 然后把它归因成数值问题。
+///
+/// # 为什么抽货架也在这里
+/// 回合之所以是回合，是因为**它给你新货**。只加体力不换货的话，
+/// 第二波看到的三张牌和第一波一模一样，整备就退化成"看旧货架"——
+/// 而玩家手里那 3 点体力也就只有"买那两张不想买的"一个去处。
+pub(crate) fn start_round(
+    stamina: &mut Stamina,
+    pilot: &mut Pilot,
+    shop: &mut Shop,
+    pool: &[Card],
+    roster: &crate::board::Roster,
+    config: &Config,
+    refill: bool,
+) -> RoundStart {
     // 回合推进也要推进抽卡种子的两个分量之一。
     // 不推进的话，每回合的"自动上货"都是同一手牌——
     // 而症状是"商店从来不变"，看起来像 bug，其实是种子少了一个输入。
     shop.turn = shop.turn.saturating_add(1);
     shop.reroll_count = 0;
-    let before = stamina.current;
+
+    let stamina_before = stamina.current;
     let level_before = pilot.level();
-    stamina.current = (stamina.current + stamina.per_turn).min(stamina.max);
-    let gained = stamina.current - before;
+    stamina.current = if refill {
+        stamina.max
+    } else {
+        (stamina.current + stamina.per_turn).min(stamina.max)
+    };
+    let gained = stamina.current - stamina_before;
 
     // 棋手的保底经验与体力在**同一个入口**结算（`docs/16 §1.1` 的第一条轨）。
     // 另开一个系统也能跑，但两处的时序迟早对不上，
     // 而症状是"偶尔少 2 点经验"——这种偏差不会报错，只会让配平表慢慢失真。
-    let ups = pilot.add_xp(data.config.pilot.xp_per_wave, &data.config);
+    pilot.add_xp(config.pilot.xp_per_wave, config);
 
-    if let Some(up) = ups.last() {
+    // ── 自动上货 ──
+    //
+    // 这里必须走**与手动刷新同一个** `reroll_offers`，包括同一个 `pity`：
+    // 免费上货若绕开保底计数，就等于"白嫖一次不推进保底"，
+    // 而保底的语义是"连续 N 波没出本命就必出"——被免费轮次冲掉之后，
+    // 玩家永远等不到那一次。
+    let pity_cfg = PityCfg {
+        pantheon_misses: config.shop.pity.pantheon_misses,
+        rank_drought_waves: config.shop.pity.rank_drought_waves,
+    };
+    reroll_offers(
+        shop,
+        pool,
+        pilot.level(),
+        pilot.rank_cap(config),
+        pity_cfg,
+        native_pantheon(roster),
+    );
+
+    // 打一行货架。无头环境里没有眼睛，"这一回合换没换货"必须能被 diff 出来：
+    // 否则验证 A1 的唯一手段就是截图，而截图看不出"和上一回合比变了没有"。
+    println!(
+        "货架：{}",
+        shop.offers
+            .iter()
+            .map(|o| o
+                .as_ref()
+                .map_or_else(|| "—".to_string(), |c| format!("{}·{}阶", c.name, c.rank)))
+            .collect::<Vec<_>>()
+            .join(" / ")
+    );
+
+    RoundStart {
+        stamina_before,
+        gained,
+        level_before,
+        level_after: pilot.level(),
+        refilled: refill,
+    }
+}
+
+/// 回合推进：离开结算 = 新回合开始，恢复体力。
+fn grant_stamina(
+    mut stamina: ResMut<Stamina>,
+    mut pilot: ResMut<Pilot>,
+    mut shop: ResMut<Shop>,
+    pool: Res<CardPool>,
+    roster: Res<crate::board::Roster>,
+    data: Res<GameData>,
+    mut toast: ResMut<Toast>,
+) {
+    let r = start_round(
+        &mut stamina,
+        &mut pilot,
+        &mut shop,
+        &pool.0,
+        &roster,
+        &data.config,
+        false,
+    );
+
+    if r.level_after > r.level_before {
         toast.show(format!(
             "棋手升到 Lv{}：人口上限 {} 人",
-            up.level,
+            r.level_after,
             pilot.deploy_cap(&data.config)
         ));
         println!(
-            "棋手：Lv{level_before} → Lv{}（+{} 经验），人口上限 {}",
-            up.level,
+            "棋手：Lv{} → Lv{}（+{} 经验），人口上限 {}",
+            r.level_before,
+            r.level_after,
             data.config.pilot.xp_per_wave,
             pilot.deploy_cap(&data.config)
         );
-    } else if gained > 0 {
-        toast.show(format!("新回合：体力 +{gained}"));
+    } else if r.gained > 0 {
+        toast.show(format!("新回合：体力 +{}", r.gained));
         println!(
-            "新回合：体力 {before} → {} / {}",
-            stamina.current, stamina.max
+            "新回合：体力 {} → {} / {}",
+            r.stamina_before, stamina.current, stamina.max
         );
     } else {
         toast.show("新回合：体力已满");
@@ -1600,7 +2073,7 @@ fn buy_pilot_xp(
         return;
     }
     if stamina.current < cfg.xp_cost {
-        toast.show(format!("体力不足：买经验要 {} 点", cfg.xp_cost));
+        toast.warn(format!("体力不足：买经验要 {} 点", cfg.xp_cost));
         return;
     }
     stamina.current -= cfg.xp_cost;
@@ -1665,6 +2138,7 @@ mod tests {
             note: "位次加成源".to_string(),
             resonance: "礼法自然".to_string(),
             color: Color::srgb(0.78, 0.26, 0.22),
+            art: tog_core::Art::Cleave,
             // 与下面的 `test_table` 对齐：夹具表只给 1 阶 100%，
             // 卡也就必须是 1 阶，否则"抽不出任何牌"——那测的是空池，不是刷新。
             rank: 1,
@@ -1715,6 +2189,17 @@ mod tests {
             offer_count: 3,
             run_seed: 0x1234_5678,
         }
+    }
+
+    /// 货架的名字快照。
+    ///
+    /// `Card` 没有 `PartialEq`（它带 `Color` 与一堆展示字段），而这里要比的
+    /// 只是"换没换货"——比名字就够了，也让失败信息直接可读。
+    fn names(offers: &[Option<Card>]) -> Vec<String> {
+        offers
+            .iter()
+            .map(|o| o.as_ref().map_or_else(String::new, |c| c.name.clone()))
+            .collect()
     }
 
     /// `slots` 格、前 `filled` 格有卡。
@@ -1937,5 +2422,97 @@ mod tests {
         assert_eq!(shop.affordable(3), Some(1), "5 买不起，应选中第 2 张");
         assert_eq!(shop.affordable(5), Some(0), "够钱时先买第一张");
         assert_eq!(shop.affordable(1), None, "都买不起时返回 None");
+    }
+
+    /// 新回合必须换货。
+    ///
+    /// 这条钉的是"回合之所以是回合"：只加体力不换货的话，第二波看到的
+    /// 三张牌和第一波一模一样，整备就退化成"看旧货架"。
+    ///
+    /// 断言用"连续两回合的货架不同"而不是"与开局那手不同"：开局那手只有
+    /// 两格是 `None`，换不换货都会"不同"——那种断言永远绿，也永远没用。
+    #[test]
+    fn 每回合开张会换货() {
+        let c = Config::load_dir(&Config::default_dir()).expect("配置应能加载");
+        let pool: Vec<Card> = (0..8)
+            .map(|i| {
+                let mut k = card(3);
+                k.name = format!("神{i}");
+                k
+            })
+            .collect();
+        let mut shop = shop_with(3);
+        let mut stamina = Stamina {
+            current: 0,
+            max: 12,
+            per_turn: 3,
+            reroll_cost: 1,
+        };
+        let mut pilot = Pilot::from_config(&c);
+        let roster = crate::board::Roster::empty(6);
+
+        let first = start_round(
+            &mut stamina,
+            &mut pilot,
+            &mut shop,
+            &pool,
+            &roster,
+            &c,
+            false,
+        );
+        assert_eq!(first.gained, 3, "常规回合按 per_turn 恢复");
+        assert_eq!(shop.turn, 1);
+        assert_eq!(shop.reroll_count, 0, "换了回合，手动刷新计数要归零");
+        let a: Vec<String> = names(&shop.offers);
+
+        start_round(
+            &mut stamina,
+            &mut pilot,
+            &mut shop,
+            &pool,
+            &roster,
+            &c,
+            false,
+        );
+        let b: Vec<String> = names(&shop.offers);
+        assert_ne!(a, b, "连续两回合的货架不该一模一样");
+    }
+
+    /// 背水那一次是补满，不是 +per_turn。
+    ///
+    /// 这一条与上一条分开写：`refill` 与"换货"是两件事，
+    /// 合在一个测试里的话，`refill` 写错会被"货架换了"的绿色掩盖过去。
+    #[test]
+    fn 背水补满体力而不是加几点() {
+        let c = Config::load_dir(&Config::default_dir()).expect("配置应能加载");
+        let pool: Vec<Card> = (0..8)
+            .map(|i| {
+                let mut k = card(3);
+                k.name = format!("神{i}");
+                k
+            })
+            .collect();
+        let mut shop = shop_with(3);
+        let mut stamina = Stamina {
+            current: 2,
+            max: 12,
+            per_turn: 3,
+            reroll_cost: 1,
+        };
+        let mut pilot = Pilot::from_config(&c);
+        let roster = crate::board::Roster::empty(6);
+
+        let r = start_round(
+            &mut stamina,
+            &mut pilot,
+            &mut shop,
+            &pool,
+            &roster,
+            &c,
+            true,
+        );
+        assert_eq!(stamina.current, 12, "背水 = 补满");
+        assert_eq!(r.gained, 10);
+        assert!(r.refilled);
     }
 }

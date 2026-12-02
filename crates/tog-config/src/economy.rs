@@ -58,6 +58,13 @@ pub enum CurrencyScopeCfg {
 pub struct FaithCfg {
     /// 波次公式。
     pub wave_formula: WaveFormulaCfg,
+    /// 起手香火。
+    ///
+    /// 这是 `docs/05 §8` 的 C1「起香」在局内的落点。Demo 直接给满，
+    /// 理由是低段等级曲线太缓（1→100 级只涨 61%），而敌人第一幕就涨 246%：
+    /// 从 1 级硬啃前两房在数学上过不去，玩家会在"还没看懂规则"时先输掉。
+    /// 局外天赋落地后，这个字段应当由天赋决定，而不是写死在配置里。
+    pub start_faith: u32,
     /// 单波总量区间。
     pub wave_total_range: Vec<u32>,
     /// 房间奖励。

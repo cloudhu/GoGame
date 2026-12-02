@@ -150,6 +150,13 @@ pub struct BattleRules {
     pub timeout_secs: f32,
     /// 减免公式参数。
     pub mitigation: Mitigation,
+    /// 防御/抗性随 PV 的缩放指数（`1.0` = 与生命/攻击同比例，`0.0` = 绝对值）。
+    ///
+    /// 它不属于 [`Mitigation`]：减免公式本身没变，变的是"防御怎么随战力涨"。
+    /// 放在这里是因为它必须与 `mitigation.k` 一起被看见——只调一个会得到
+    /// "减伤率看起来变了、其实是因为分母换了"这种查不动的现象。
+    /// 取值理由见 [`crate::PowerModel::stats`]。
+    pub def_growth: f32,
     /// 碾压参数。
     pub crushing: Crushing,
     /// 是否记录战报。
@@ -170,6 +177,8 @@ pub enum RulesError {
     InvalidMitigation,
     /// 碾压倍率必须 > 1，比例必须在 (0, 1) 内。
     InvalidCrushing,
+    /// 防御缩放指数必须在 `[0, 1]` 内。
+    InvalidDefGrowth,
 }
 
 impl core::fmt::Display for RulesError {
@@ -178,6 +187,10 @@ impl core::fmt::Display for RulesError {
             Self::InvalidTickRate => write!(f, "tick_hz 必须为正有限值"),
             Self::InvalidTimeout => write!(f, "timeout_secs 必须为正有限值"),
             Self::InvalidMitigation => write!(f, "减免参数非法：要求 k > 0 且 0 < cap < 1"),
+            Self::InvalidDefGrowth => write!(
+                f,
+                "防御缩放指数非法：要求 0 ≤ def_growth ≤ 1（> 1 会让堆防御变成平方增长）"
+            ),
             Self::InvalidCrushing => write!(
                 f,
                 "碾压参数非法：要求 damage_mult > 1 且 0 < level_ratio < 1"
@@ -203,6 +216,11 @@ impl BattleRules {
         let m = self.mitigation;
         if !m.k.is_finite() || m.k <= 0.0 || !(m.cap > 0.0 && m.cap < 1.0) {
             return Err(RulesError::InvalidMitigation);
+        }
+        // 指数越界不会当场算出 NaN，只会让"总战力守恒"这条性质悄悄不成立——
+        // 而守恒被破坏时没有任何一个数字看起来是错的，所以必须加载期挡住。
+        if !self.def_growth.is_finite() || !(0.0..=1.0).contains(&self.def_growth) {
+            return Err(RulesError::InvalidDefGrowth);
         }
         let c = self.crushing;
         if !c.damage_mult.is_finite()
@@ -776,6 +794,7 @@ mod tests {
                 k: 300.0,
                 cap: 0.75,
             },
+            def_growth: 0.0,
             crushing: Crushing {
                 min_level: 999,
                 level_ratio: 0.5,
@@ -1105,5 +1124,85 @@ mod tests {
         );
         let legacy = damage(a.atk, t.def, a.pen, 1.0, 1.0, 1.0, &r);
         assert_eq!(via_kind, legacy);
+    }
+
+    /// **目标选择是"按列各自为战"，只有站同一列才会集火。**
+    ///
+    /// # 这条测试守的是什么
+    /// `docs/18 §6.14` 量出来的一件事：同一份总 PV 摊给 3 尊，总血/总有效血/总 DPS
+    /// **一分不差**，但结局随人数单调变差；把同样的三尊从"三列"改成"同列"，
+    /// 首次击杀就从 42.9 秒提前到 14.3 秒（实测正好 3 倍），三系 Core 从 0 杀
+    /// 变成 3 杀。原因是 [`Battle::pick_target`] 按**自己那一列**选目标，
+    /// 于是"人多"默认等于"伤害被摊到不同目标上"，敌方总 DPS 迟迟不下降。
+    ///
+    /// # 为什么用断言把它钉住
+    /// 这不是"正确"的行为，是**当前**的行为。将来若把目标选择改成全队共享集火
+    /// （那会一次性移动 `docs/14` 的全部基线），这条测试必须**报红**，
+    /// 逼着改的人显式重跑配平——而不是让新的战斗结果悄悄盖掉旧结论。
+    #[test]
+    fn 三列各自为战而同列才集火() {
+        let r = rules();
+        // 打不死的我方：血量给足，避免"打着打着自己先死"干扰首杀时刻。
+        // 攻击给到 150 是为了让**两种摆法都在 45 秒内打出击杀**——90 那档
+        // 三列要 46 秒才够 2000 血，会先撞超时，测出来的就不是集火而是时限。
+        let durable = Stats {
+            atk: 150.0,
+            max_hp: 100_000.0,
+            def: 0.0,
+            ..base()
+        };
+        // 敌人：2000 血、1 点攻击。单看输出，与"打不打得到"无关。
+        let dummy = Stats {
+            atk: 1.0,
+            max_hp: 2000.0,
+            def: 0.0,
+            ..base()
+        };
+        // 首个敌方阵亡的帧号。`seats` 是玩家三个单位的阵位。
+        let first_kill = |seats: [(u8, u8); 3]| {
+            let mut units = Vec::new();
+            for (i, (row, col)) in seats.iter().enumerate() {
+                units.push(Unit::new(
+                    u32::try_from(i).unwrap_or(0) + 1,
+                    Side::Player,
+                    100,
+                    durable,
+                    BoardPos::new(*row, *col),
+                ));
+            }
+            for j in 0..3u8 {
+                units.push(Unit::new(
+                    100 + u32::from(j),
+                    Side::Enemy,
+                    100,
+                    dummy,
+                    BoardPos::new(0, j),
+                ));
+            }
+            let mut b = Battle::new(units, r);
+            b.run_to_end();
+            b.log
+                .iter()
+                .find_map(|e| match e {
+                    BattleEvent::Death {
+                        tick,
+                        side: Side::Enemy,
+                        ..
+                    } => Some(*tick),
+                    _ => None,
+                })
+                .expect("三列/同列两种摆法都该有首个击杀")
+        };
+
+        // 三列：三人分别在 col 0/1/2，各自对上同列的那个敌人。
+        let spread = first_kill([(0, 0), (0, 1), (0, 2)]);
+        // 同列：三人都站 col 0，都由 `pick_target` 指向 col 0 的最前排。
+        let stack = first_kill([(0, 0), (1, 0), (2, 0)]);
+
+        assert!(
+            stack * 2 < spread,
+            "同列首杀 {stack} 帧、三列首杀 {spread} 帧：集火没有把首杀提前近 3 倍，\
+             `pick_target` 的按列语义可能已被改动——请重跑 docs/14 的全部基线"
+        );
     }
 }

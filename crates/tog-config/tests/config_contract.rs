@@ -731,7 +731,7 @@ fn 类别权重表与设计稿逐格一致() {
     }
 }
 
-/// `docs/16 §4.2` 的阶位分配：每阶神数 4/4/8/6/5/5，每阵营跨度 ≥ 3。
+/// `docs/16 §4.2` 的阶位分配：每阶神数 4/8/4/6/5/5，每阵营跨度 ≥ 3。
 ///
 /// 跨度那条不是审美：阵营锁定之后，若某阵营四尊神全挤在 4–6 阶，
 /// 棋手 Lv1 就凑不出一套阵容，那是死局而不是难度。
@@ -758,7 +758,8 @@ fn 阶位分配与设计稿一致() {
         }
     }
     assert_eq!(total, 32);
-    assert_eq!(per_rank, [4, 4, 8, 6, 5, 5], "每阶神数与设计稿不符");
+    // 2026-12-02：4 尊 3 阶辅助降到 2 阶（Lv1 可抽池 8 → 12）。
+    assert_eq!(per_rank, [4, 8, 4, 6, 5, 5], "每阶神数与设计稿不符");
 }
 
 /// 两张表必须互相印证：每行最高非零列 == 该级的 `rank_cap`。
@@ -1156,5 +1157,469 @@ fn 六原型都有足够的装备落点() {
     assert!(
         most * 3 <= c.equipment.gear.len(),
         "最多的原型有 {most} 件，超过 20 件的三分之一：装备层在向一个原型倾斜"
+    );
+}
+
+/// 一局必须能被装配成一条闭合的序列。
+///
+/// 这条断言守的是"四张表对得上"：`rooms.acts` 说三幕各五个位次、
+/// `room_types` 说每种房型打几波、`enemies.rooms` 说每房多强、
+/// `economy.faith` 说第 k 波给多少香火。任何一处改了忘了另一处，
+/// 都不会在加载时报错——只会变成"第 11 房突然打不动"这类怪现象。
+/// 装配 + 对账是唯一能当场抓住它的地方。
+#[test]
+fn 单局装配成一条闭合的波次序列() {
+    let c = config();
+    let full = c.full_run().expect("三幕应能装配成一条序列");
+    // 幕一 3+3+2+0+1 = 9 波：房 4 是商店房，没有战斗。
+    let act1 = c.run_plan(1).expect("幕一应能装配");
+    assert_eq!(act1.len(), 9, "幕一应为 9 波，实际 {}", act1.len());
+    assert_eq!(full.len(), 27, "三幕应为 27 波，实际 {}", full.len());
+    for act in 1..=3 {
+        let p = c
+            .run_plan(act)
+            .unwrap_or_else(|e| panic!("第 {act} 幕装配失败：{e}"));
+        assert_eq!(p.len(), 9, "第 {act} 幕应为 9 波");
+        assert!(p.faith_total() > 0, "第 {act} 幕的香火为 0：波次公式没接上");
+    }
+    // 三幕的香火必须正好等于 `run_total`。多一分少一分都说明
+    // 波次公式、房间奖励、房型波数三者之中有一个和总量脱了钩。
+    assert_eq!(
+        full.faith_total(),
+        u64::from(c.economy.faith.run_total),
+        "三幕香火合计与 faith.run_total 不符"
+    );
+    assert_eq!(
+        full.start_faith,
+        u64::from(c.economy.faith.start_faith),
+        "起手香火没从配置传进装配结果"
+    );
+    // 每一波的房号单调不减，房内波号从 1 数到 total。
+    let mut last_room = 0;
+    for w in &full.waves {
+        assert!(w.room >= last_room, "房号回退：{} → {}", last_room, w.room);
+        last_room = w.room;
+        assert!(
+            w.index >= 1 && w.index <= w.total,
+            "波号越界：{}/{}",
+            w.index,
+            w.total
+        );
+    }
+}
+
+/// 香火 → 等级：用局内同一条曲线，不另算一套。
+fn level_for_faith(c: &Config, faith: u64) -> u16 {
+    let rules = c.rules().expect("grades.ron 应能折成规则包");
+    let (min, max) = (rules.level.range().min, rules.level.range().max);
+    let mut level = min;
+    while level < max && rules.xp.cumulative(level + 1) <= faith {
+        level += 1;
+    }
+    level
+}
+
+/// 起手不白送等级：第一波必须落在**一支 Lv1 满编队**的射程内。
+///
+/// 这条断言在 2026-12-02 之前钉的是「起手香火 > 0」（当时给 2,000 = 全队 Lv47）。
+/// 那一版把开局三步全跳过了：一睁眼就有 47 级和满员阵容，
+/// 布阵、合成、开战没有一步是玩家做的决定。
+///
+/// 现在钉反向的约束。后半段才是这条断言真正的价值：它把
+/// "Lv1 能不能打过第一波"从手感变成一个**加载期就报错**的数——
+/// 数值一旦往上调，第一回合变成必输局，这里先炸，而不是等玩家输。
+#[test]
+fn 起手不白送等级且第一波打得过() {
+    let c = config();
+    let rules = c.rules().expect("grades.ron 应能折成规则包");
+    let start = u64::from(c.economy.faith.start_faith);
+    assert_eq!(start, 0, "起手香火应当为 0：试玩版从最原始的全队 Lv1 起步");
+
+    let (min, max) = (rules.level.range().min, rules.level.range().max);
+    assert_eq!(
+        level_for_faith(&c, start),
+        min,
+        "0 香火应折合等级下限，否则起手等级还有别的来源"
+    );
+    assert!(min < max, "等级区间上下限相同：一局里没有成长空间");
+
+    // 口径与 `state.rs::begin_battle` 一致：团队 PV = 基准 × 平均倍率 × 1.15。
+    // 人数不影响团队 PV（同样的战力摊薄到更多人），所以"满编"取的是
+    // 等级倍率而不是人数。
+    let first = c
+        .run_plan(1)
+        .expect("幕一应能装配")
+        .waves
+        .first()
+        .copied()
+        .expect("幕一至少一波");
+    let team_pv = rules.base_stats.atk * rules.level.mult(min) * 1.15;
+    assert!(
+        f32::from(u16::try_from(first.enemy_pv).unwrap_or(u16::MAX)) <= team_pv,
+        "第 1 波敌人 {} 高于 Lv1 满编队的 {team_pv:.0}：起手就是必输局",
+        first.enemy_pv
+    );
+}
+
+/// 起手卡组必须"全部放得下"，而且里面有一对同名。
+///
+/// 两条对应两个具体的失败：
+/// - **放不下**：牌躺在手里、人口已满，玩家第一回合就遇到"买了用不了"。
+/// - **没有同名**：合成是本作唯一的纵向成长，而 Lv1 商店只出 1–2 阶，
+///   起手的神是 5–6 阶——随机永远凑不出第二张，这条线整局都不会出现。
+#[test]
+fn 起手卡组放得下且含一对同名() {
+    let c = config();
+    let deck = &c.shop.start_deck;
+    let total: u32 = deck.iter().map(|d| u32::from(d.count)).sum();
+    let cap = u32::from(c.pilot.level(1).deploy_cap);
+    assert!(total >= 2, "起手只有 {total} 张牌：布阵没有选择");
+    assert!(
+        total <= cap,
+        "起手 {total} 张牌超过 Lv1 的人口上限 {cap}：开局就有牌放不下"
+    );
+    assert!(
+        deck.iter().any(|d| d.count >= 2),
+        "起手卡组没有一对同名：第一局里看不到合成"
+    );
+    assert_eq!(
+        total,
+        c.shop
+            .start_deck
+            .iter()
+            .map(|d| u32::from(d.count))
+            .sum::<u32>(),
+        "张数自洽"
+    );
+}
+
+/// 同名卡的额外等级不能盖过香火主轴。
+///
+/// 同名卡是"把一尊神往上抬一点"的补充手段，香火买全队等级才是主轴。
+/// 两者的区别在于**口径**：同名卡是定点加成，香火是平均加成；
+/// 而团队战力读的是平均倍率——定点加成在平均口径下永远更划算。
+/// 所以只要同名卡能给的等级逼近一幕的成长幅度，最优解就会变成
+/// "只买同名卡、不管香火"，而那条路上没有"整队变强"的体验。
+#[test]
+fn 同名卡加成不盖过香火主轴() {
+    let c = config();
+    let pools = &c.shop.pools;
+    assert_eq!(
+        pools.same_name_levels, 8,
+        "同名卡 +8 级与 docs/16 §4.5 不符"
+    );
+    assert_eq!(
+        pools.same_name_max_stacks, 3,
+        "同名卡上限 3 次（第三次即觉醒）与 docs/16 §4.5 不符"
+    );
+    assert!(
+        pools.same_name_max_stacks < pools.hero_hold_cap,
+        "叠加上限 {} 不小于持有上限 {}：最后一张打出去必然溢出",
+        pools.same_name_max_stacks,
+        pools.hero_hold_cap
+    );
+    assert!(
+        (pools.awake_pv_mult - 1.2).abs() < 1e-6,
+        "觉醒乘区 {} 与 docs/16 §4.5.3 的 1.20 不符",
+        pools.awake_pv_mult
+    );
+
+    // 一幕里香火能把全队抬高几级。这是"主轴"的量级。
+    let start = u64::from(c.economy.faith.start_faith);
+    let act1 = c.run_plan(1).expect("幕一应能装配").faith_total();
+    let climb = level_for_faith(&c, start + act1).saturating_sub(level_for_faith(&c, start));
+    let bonus = pools.same_name_levels * u16::from(pools.same_name_max_stacks);
+    assert!(
+        climb > 0,
+        "幕一香火没能把全队抬高一级：这一局的成长链条是断的"
+    );
+    assert!(
+        bonus < climb,
+        "同名卡叠满给 {bonus} 级，而幕一香火才抬 {climb} 级：主次颠倒了"
+    );
+}
+
+/// 战技：32 尊神都要有，同 (阶位, 原型) 组内不得重样，五门都要有人用。
+///
+/// # 这条测试在守什么
+///
+/// `docs/18 §6.12` 之前，一尊神进战斗只带 `proto` + 等级折算的属性，
+/// 于是 32 尊神只有 6 种打法：同阶同原型的两尊（老子 / 尼约德，同为 5 阶法师，
+/// 属性逐位相同）在战斗里可以二进制位互换。卡面写着两个名字，打起来一模一样。
+///
+/// 战技把"节奏"补进去，而**同组重样就等于没补**——所以这一条必须是硬断言，
+/// 不能是"提醒一下"。
+#[test]
+fn 每尊神都有战技且同阶同原型不重样() {
+    use std::collections::{BTreeMap, HashMap};
+
+    let c = config();
+    let mut used: BTreeMap<&str, u32> = BTreeMap::new();
+    let mut groups: HashMap<(u8, String), &str> = HashMap::new();
+    let mut total = 0;
+
+    for p in &c.factions.pantheons {
+        for g in &p.gods {
+            let art = g.art.to_art();
+            *used.entry(art.name()).or_default() += 1;
+            total += 1;
+
+            let key = (g.rank, format!("{:?}", g.proto));
+            if let Some(other) = groups.get(&key) {
+                assert_ne!(
+                    *other,
+                    art.name(),
+                    "{} 与另一尊同为 {} 阶 {:?} 的神都带「{}」：它们仍然逐位可互换",
+                    g.name,
+                    g.rank,
+                    g.proto,
+                    art.name()
+                );
+            } else {
+                groups.insert(key, art.name());
+            }
+        }
+    }
+    assert_eq!(total, 32);
+    // 五门都要有人用：少一门就是配置里的一条死档，卡面上写"五门"却是四门。
+    for art in tog_core::Art::ALL {
+        let n = used.get(art.name()).copied().unwrap_or(0);
+        assert!(n > 0, "战技「{}」没有任何神使用", art.name());
+    }
+    // 不要求均匀，但任何一门占掉三分之一以上都说明分配时没在想节拍。
+    for (name, n) in &used {
+        assert!(*n >= 3, "战技「{name}」只有 {n} 尊神在用，太偏了");
+    }
+}
+
+/// Lv1 可抽池必须够宽：12 尊，且六原型都在。
+///
+/// # 为什么量的是"池子有多宽"，不是"牌有多强"
+///
+/// Lv1 商店一次出三张候选（`economy.ron` 的 `candidates`）。池子只有 8 尊、
+/// 且集中在两三个原型上时，三选一里"同一个原型出现两次"是常态——
+/// 玩家看到的三张牌在战斗里是同一尊，选择是假的。
+///
+/// 2026-12-02：4 尊 3 阶辅助降到 2 阶，池子 8 → 12。
+/// 降的不是强度（阶位只决定"能不能刷到"，价格一律 3 体力），是**可达性**。
+#[test]
+fn 一阶可抽池够宽() {
+    use std::collections::BTreeMap;
+    let c = config();
+    let cap = c
+        .pilot
+        .levels
+        .iter()
+        .find(|l| l.level == 1)
+        .map_or(0, |l| l.rank_cap);
+    assert_eq!(cap, 2, "Lv1 的阶位上限变了，这条测试的前提没了");
+
+    let mut pool: Vec<&str> = Vec::new();
+    let mut protos: BTreeMap<&str, u32> = BTreeMap::new();
+    for p in &c.factions.pantheons {
+        for g in &p.gods {
+            if g.rank <= cap {
+                pool.push(&g.name);
+                *protos.entry(g.proto.name()).or_default() += 1;
+            }
+        }
+    }
+    assert_eq!(pool.len(), 12, "Lv1 可抽池应是 12 尊，实际 {pool:?}");
+    assert!(
+        protos.len() >= 5,
+        "Lv1 可抽池只覆盖 {} 种原型（{protos:?}）：三选一里会反复撞同一个形状",
+        protos.len()
+    );
+    // 每门战技在 Lv1 池里都要露过面——否则新手整局见不到其中几门。
+    let arts: std::collections::BTreeSet<&str> = c
+        .factions
+        .pantheons
+        .iter()
+        .flat_map(|p| p.gods.iter())
+        .filter(|g| g.rank <= cap)
+        .map(|g| g.art.to_art().name())
+        .collect();
+    assert_eq!(arts.len(), 5, "Lv1 池里只出现了 {} 门战技", arts.len());
+}
+
+/// 阵营共鸣的数值必须在"值得凑"和"不凑就别玩"之间。
+#[test]
+fn 阵营共鸣的门槛与加成在设计区间内() {
+    let c = config();
+    let res = c.factions.resonance;
+    assert_eq!(res.threshold, 2, "共鸣门槛改了就重跑 tog-sim 的共鸣扫描");
+    assert!(
+        (res.pct - 0.06).abs() < 1e-6,
+        "共鸣加成与 docs/18 §6.12 不符"
+    );
+
+    // 一尊不成共鸣，两尊才成；再多不再叠。
+    assert!((tog_core::resonance_mult(1, res.threshold, res.pct) - 1.0).abs() < 1e-6);
+    assert!((tog_core::resonance_mult(2, res.threshold, res.pct) - 1.06).abs() < 1e-6);
+    assert!((tog_core::resonance_mult(4, res.threshold, res.pct) - 1.06).abs() < 1e-6);
+}
+
+/// **证红**：把同组两尊神改成同一门战技，加载期校验必须拒绝。
+///
+/// 没有这一条，"同组不重样"只是一句注释：谁也不知道那个 `return Err` 分支
+/// 到底跑不跑得到。守卫要先在已知坏样本上报警，才配谈"它守住了"。
+#[test]
+fn 同组重样会被加载期校验拒绝() {
+    let mut c = config();
+    c.validate().expect("基线配置应当通过");
+
+    // 孔子（5 阶 · 辅助）与……同组没有第二尊，改成和尼约德同组：
+    // 直接构造一处必然违规——把老子（5 阶 · 法师）的战技改成与尼约德相同。
+    let daoist = c
+        .factions
+        .pantheons
+        .iter_mut()
+        .find(|p| p.id == "Daoist")
+        .expect("八阵营里应有 Daoist");
+    let laozi = daoist
+        .gods
+        .iter_mut()
+        .find(|g| g.name == "老子")
+        .expect("道家应有老子");
+    laozi.art = tog_config::factions::ArtCfg::Cleave;
+
+    let err = c.validate().expect_err("同阶同原型重样必须报错");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("老子") && msg.contains("破军"),
+        "报错信息没说清是哪两尊神、哪门战技：{msg}"
+    );
+}
+
+/// **证红**：一门战技没人用，加载期校验必须拒绝。
+///
+/// 替换表是手写的，而且刻意选成"替换后不产生同组重样"——否则报出来的会是
+/// 另一条错误，这条门到底跑不跑得动仍然没被证明（一次只证一道门）。
+#[test]
+fn 死档战技会被加载期校验拒绝() {
+    use tog_config::factions::ArtCfg;
+    let mut c = config();
+    let swap = [
+        ("伊米尔", ArtCfg::Charge),    // 6 阶坦克组：地藏 铁壁、伊米尔 背水 → 蓄势
+        ("约翰·亨利", ArtCfg::Charge), // 4 阶坦克组：荀子 铁壁 → 蓄势
+        ("观音", ArtCfg::Swift),       // 2 阶辅助组：周公 破军、张道陵 蓄势 → 疾风
+        ("弗雷", ArtCfg::Charge),      // 4 阶辅助组只有他自己
+        ("海姆达尔", ArtCfg::Cleave),  // 1 阶游侠组：安妮 疾风 → 破军
+    ];
+    let mut hit = 0;
+    for p in &mut c.factions.pantheons {
+        for g in &mut p.gods {
+            if let Some((_, art)) = swap.iter().find(|(name, _)| *name == g.name) {
+                g.art = *art;
+                hit += 1;
+            }
+        }
+    }
+    assert_eq!(hit, swap.len(), "替换表里有名字没对上");
+
+    let err = c.validate().expect_err("没有任何神使用的战技必须报错");
+    assert!(err.to_string().contains("背水"), "报错信息没点名：{err}");
+}
+
+/// **防御不随战力缩放**（`def_growth = 0`）。
+///
+/// # 这一条为什么是硬断言，不是"建议"
+///
+/// `run::god_pv` 把全队 PV 除以人数，设计意图是"人多每人更薄，总量不变"。
+/// 这句话在 DPS 腿恒成立，在 EHP 腿**只在减伤率与 PV 无关时才成立**——
+/// 因为 `MIT = DEF/(DEF+k)` 是凹函数，`DEF` 跟着 `k` 缩，`MIT` 掉得更快。
+///
+/// 实测（`tog-sim curve`，Lv108，同一份总 PV）：
+///
+/// | def_growth | 1 尊总 EHP | 6 尊总 EHP | 漂移 | 总 DPS 漂移 |
+/// |---|---|---|---|---|
+/// | 1.0（旧口径） | 4621 | 3334 | **−27.8%** | 0.0% |
+/// | 0.0（现口径） | 3861 | 3861 | 0.0% | 0.0% |
+///
+/// 于是旧口径下"上 1 尊"比"上 3 尊"更强：`SIM_UNITS=1` 首遍通关 BOSS 301，
+/// `SIM_UNITS=3` 要烧一点神火。**上阵是负收益**，而商店与布阵循环全在鼓励上阵。
+///
+/// 这也是参考表（`docs/王者万象棋英雄属性数值表.xlsx`）的做法：防御只有
+/// 10/40/100/150/200 五个节点跳变、200 级封顶，1→999 级只从 20 涨到 32，
+/// 而生命涨了 100 倍。**防御在他们那儿本来就是绝对值。**
+#[test]
+fn 防御不随战力缩放() {
+    let c = config();
+    assert!(
+        c.combat.def_growth.abs() < 1e-6,
+        "def_growth = {} 不是 0：上阵更多人会变成负收益（见本测试文档）",
+        c.combat.def_growth
+    );
+}
+
+/// 999 级时六原型的减伤率仍互不相同，且没有一个撞上硬上限。
+///
+/// # 这条守的是"后期还有六个原型"
+///
+/// 旧口径下 `DEF = 原型防御 × 27.39`（999 级倍率）：
+/// 坦克 92 × 27.39 = 2520，刺客 38 × 27.39 = 1041——两者都越过
+/// `cap = 0.75` 所需的 900，于是**全部被削平成同一个 75%**。
+/// 那一刻起，"坦克"与"刺客"在防御这一项上没有区别，而这不会有任何报错。
+///
+/// 现口径（`def_growth = 0`）下防御是绝对值，减伤率恒定：
+/// 刺客 11.2% / 法师 12.3% / 辅助 13.8% / 战士 18.9% / 坦克 23.5%。
+#[test]
+fn 高等级下六原型减伤仍互不相同() {
+    use tog_config::combat::ProtoKeyCfg;
+    let c = config();
+    let rules = c.rules().expect("grades.ron 应能折成规则包");
+    let level = rules.level.range().max;
+    let anchor = rules.base_stats.atk;
+    let margin = f64::from(c.enemies.curve.player_headroom) as f32;
+
+    // 一局终局与长线终局各看一次；人数取 6（最容易被摊薄到"减伤归零"的档）。
+    for n in [3.0f32, 6.0] {
+        let mut mits: Vec<(&str, f32)> = Vec::new();
+        for key in ProtoKeyCfg::ALL {
+            let model = c.combat.prototype_model(key).expect("六原型齐");
+            let pv = anchor * margin * rules.level.mult(level) / n;
+            let st = model.stats(pv);
+            let md = tog_core::combat::mitigation(st.def, st.pen, &rules.battle);
+            let mr = tog_core::combat::mitigation(st.res, st.pen, &rules.battle);
+            // 不能只看物防：法师与游侠的 `def` 都是 42，它们的差别在 `res`。
+            // 沿用 `power.rs` 的双腿几何平均口径——那才是"这尊神耐不耐打"。
+            // 只看减伤不够：法师（42/78）与辅助（48/70）的双腿减伤几乎互补，
+            // 它们的差别在血量（787 vs 934）。所以比的必须是**有效血量**本身。
+            let ehp = st.max_hp / ((1.0 - md) * (1.0 - mr)).sqrt();
+            assert!(
+                md < rules.battle.mitigation.cap - 1e-4 && mr < rules.battle.mitigation.cap - 1e-4,
+                "{} 在 {level} 级 / {n} 尊时减伤撞上了上限：六原型在这一项上被削平",
+                key.name()
+            );
+            mits.push((key.name(), ehp));
+        }
+        for i in 0..mits.len() {
+            for j in (i + 1)..mits.len() {
+                assert!(
+                    (mits[i].1 - mits[j].1).abs() > 0.01,
+                    "{} 与 {} 在 {level} 级 / {n} 尊时耐打程度只差 {:.2} 倍，                     已经不是两个原型了",
+                    mits[i].0,
+                    mits[j].0,
+                    mits[i].1 - mits[j].1
+                );
+            }
+        }
+    }
+}
+
+/// **证红**：把防御指数调回 1.0，加载期校验必须拒绝。
+#[test]
+fn 防御指数越界会被加载期校验拒绝() {
+    let mut c = config();
+    c.validate().expect("基线配置应当通过");
+    // 0.5 是**合法**的（区间是 [0,1]，留给将来"防御随等级缓慢成长"的可能性），
+    // 所以证红要拿真正越界的值：1.5 会让"堆防御"变成平方增长。
+    c.combat.def_growth = 1.5;
+    let err = c
+        .rules()
+        .expect_err("def_growth = 1.5 必须被拒绝（见 check 里的理由）");
+    assert!(
+        err.to_string().contains("def_growth") || err.to_string().contains("防御"),
+        "报错信息没点名：{err}"
     );
 }

@@ -13,6 +13,12 @@ pub struct CombatFile {
     pub tick_hz: f32,
     /// 减免参数。
     pub mitigation: MitigationCfg,
+    /// 防御/抗性随 PV 的缩放指数。
+    ///
+    /// `1.0` = 与生命/攻击同比例（旧口径，会让队伍摊薄时总有效血量下降）；
+    /// `0.0` = 绝对值（参考表口径，也是"总战力守恒"的唯一精确解）。
+    /// 取值理由见 `tog_core::PowerModel::stats`。
+    pub def_growth: f32,
     /// 1 级裸装基准属性。
     pub base_stats: BaseStatsCfg,
     /// 六个原型向量。
@@ -37,7 +43,9 @@ impl CombatFile {
     #[must_use]
     pub fn prototype_model(&self, key: ProtoKeyCfg) -> Option<PowerModel> {
         self.prototype(key).map(|p| {
-            PowerModel::anchored(p.to_stats(), self.base_stats.atk).with_kind(p.damage.to_kind())
+            PowerModel::anchored(p.to_stats(), self.base_stats.atk)
+                .with_kind(p.damage.to_kind())
+                .with_def_growth(self.def_growth)
         })
     }
 }

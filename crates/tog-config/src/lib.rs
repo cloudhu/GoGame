@@ -1,4 +1,4 @@
-//! 万神黄昏 · 数据层。
+//! 水浒108 · 数据层。
 //!
 //! 职责只有两件：把 `config/*.ron` 读成强类型，把强类型转成 `tog-core` 的规则参数。
 //! 它不解释玩法，也不做平衡——那些在 `docs/` 与配置文件的注释里。
@@ -32,6 +32,7 @@ pub mod grades;
 pub mod meta;
 pub mod pilot;
 pub mod rooms;
+pub mod run;
 pub mod shop;
 
 use serde::de::DeserializeOwned;
@@ -168,6 +169,7 @@ impl Config {
             tick_hz: self.combat.tick_hz,
             timeout_secs: self.enemies.timeout.seconds,
             mitigation: self.combat.mitigation.to_mitigation(),
+            def_growth: self.combat.def_growth,
             crushing: Crushing {
                 min_level: crushing_min,
                 level_ratio: self.grades.crushing.level_threshold,
@@ -1054,6 +1056,110 @@ impl Config {
                 )));
             }
         }
+
+        self.check_arts()?;
+
+        // 共鸣：阈值 < 2 等于"人人都算同阵营"，那就是一条全局加成，
+        // 而不是一个"要不要凑同阵营"的决策。
+        let res = &self.factions.resonance;
+        if res.threshold < 2 {
+            return Err(ConfigError::Validation(format!(
+                "阵营共鸣的阈值是 {}，必须 ≥ 2——写 1 等于给全队一份白送的战力",
+                res.threshold
+            )));
+        }
+        if !(0.0..=0.25).contains(&res.pct) || res.pct <= 0.0 {
+            return Err(ConfigError::Validation(format!(
+                "阵营共鸣的加成是 {:.3}，应在 (0, 0.25] 内——\
+                 超过 25% 就不是「凑一凑」，而是「不凑就别玩」",
+                res.pct
+            )));
+        }
+        Ok(())
+    }
+
+    /// 战技自检（`docs/18 §6.12`）。
+    ///
+    /// 三条，每条都对应一个**不报错但会让设计作废**的错误：
+    ///
+    /// - 同 (阶位, 原型) 组里两尊神共用一门战技 → 它们仍然是逐位可互换的替身。
+    ///   这正是这个补丁要修的那个洞，所以它必须是加载期错误，不是"提醒一下"。
+    /// - 某门战技没有任何神使用 → 配置里有一条永远看不见的死档，
+    ///   而卡面上的"五门战技"会变成四门。
+    /// - 某门战技在它所属原型的伤害腿上**切不出**属性（`price` 返回 `None`）→
+    ///   战技收益没有任何东西可切，等于白送。枚举保证可定价，但这条断言的
+    ///   真正作用是"将来加第六门时，忘了定价会当场炸"。
+    fn check_arts(&self) -> Result<(), ConfigError> {
+        use std::collections::HashMap;
+
+        let mut used: HashMap<tog_core::Art, u32> = HashMap::new();
+        // 键是 (阶位, 原型)：这两个量决定"进战斗后看起来是不是同一尊"。
+        let mut groups: HashMap<(u8, String), (tog_core::Art, String)> = HashMap::new();
+
+        for pantheon in &self.factions.pantheons {
+            for god in &pantheon.gods {
+                let art = god.art.to_art();
+                *used.entry(art).or_insert(0) += 1;
+
+                let key = (god.rank, format!("{:?}", god.proto));
+                if let Some((other, other_name)) = groups.get(&key) {
+                    if *other == art {
+                        return Err(ConfigError::Validation(format!(
+                            "{} 与 {} 同为 {} 阶 {:?}，且都带「{}」——\
+                             这两尊神进战斗后仍然逐位可互换，卡面写两个名字没有意义",
+                            god.name,
+                            other_name,
+                            god.rank,
+                            god.proto,
+                            art.name()
+                        )));
+                    }
+                } else {
+                    groups.insert(key, (art, god.name.clone()));
+                }
+
+                // 切出量必须算得出来，且必须落在非零的那条腿上。
+                let kind = self
+                    .combat
+                    .prototype(god.proto)
+                    .map_or(tog_core::DamageKind::Physical, |p| p.damage.to_kind());
+                // 校验用 `ratio = 1.0`：这里只问"能不能定价"，不问切多少。
+                let cut = art.carve(kind, 1.0).ok_or_else(|| {
+                    ConfigError::Validation(format!(
+                        "{} 的战技「{}」在 {kind:?} 上不可定价——收益没有东西可切，等于白送",
+                        god.name,
+                        art.name()
+                    ))
+                })?;
+                if cut.pct >= 0.0 {
+                    return Err(ConfigError::Validation(format!(
+                        "{} 的战技「{}」切出量是 {:.3}，必须是负数",
+                        god.name,
+                        art.name(),
+                        cut.pct
+                    )));
+                }
+            }
+        }
+
+        // 兑现率补偿：区间之外就是"暗税"或"白送"。
+        let ratio = self.factions.arts.carve_ratio;
+        if !(0.4..=1.0).contains(&ratio) {
+            return Err(ConfigError::Validation(format!(
+                "战技兑现率补偿 carve_ratio = {ratio:.2}，应在 [0.4, 1.0] 内——\
+                 低于 0.4 是白送战力，高于 1.0 是给每张牌上暗税（账面 PV 会骗人）"
+            )));
+        }
+
+        // 五门都要有人用。缺一门就是配置里的一条死档。
+        for art in tog_core::Art::ALL {
+            if !used.contains_key(&art) {
+                return Err(ConfigError::Validation(format!(
+                    "战技「{}」没有任何神使用",
+                    art.name()
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -1188,6 +1294,54 @@ impl Config {
             }
         }
 
+        // ── ③b 起手卡组：必须真的凑得出一对同名 ─────────────
+        //
+        // 这三条守的是"第一分钟能不能看见合成"。起手卡组如果全是不同名，
+        // 玩家要等商店随机发第二张同名牌——而 Lv1 的商店只出 1–2 阶，
+        // 起手的神是 5–6 阶，那一等整局都不会来。合成会变成一条**存在但不可达**
+        // 的规则，比没有更糟：它看起来像 bug。
+        if s.start_deck.is_empty() {
+            return Err(ConfigError::Validation(
+                "起手卡组为空：玩家开局无牌可打".to_string(),
+            ));
+        }
+        let mut deck_total = 0u32;
+        for item in &s.start_deck {
+            if item.count == 0 {
+                return Err(ConfigError::Validation(format!(
+                    "起手卡组里 {} 的 {} 张数是 0——这一项没有任何作用",
+                    item.pantheon, item.role
+                )));
+            }
+            let pantheon = self
+                .factions
+                .pantheons
+                .iter()
+                .find(|p| p.id == item.pantheon)
+                .ok_or_else(|| {
+                    ConfigError::Validation(format!("起手卡组引用了不存在的阵营 {}", item.pantheon))
+                })?;
+            if pantheon.god_by_role(&item.role).is_none() {
+                return Err(ConfigError::Validation(format!(
+                    "起手卡组引用了 {} 里没有的角色位 {}",
+                    item.pantheon, item.role
+                )));
+            }
+            deck_total += u32::from(item.count);
+        }
+        if deck_total > u32::from(self.economy.stamina.hand_slots) {
+            return Err(ConfigError::Validation(format!(
+                "起手卡组共 {deck_total} 张，超过手牌格数 {}——多出来的牌开局就无处安放",
+                self.economy.stamina.hand_slots
+            )));
+        }
+        if !s.start_deck.iter().any(|item| item.count >= 2) {
+            return Err(ConfigError::Validation(
+                "起手卡组没有一对同名：第一局里看不到合成（Lv1 商店不出 5–6 阶，                 靠随机凑不出第二张）"
+                    .to_string(),
+            ));
+        }
+
         // ── ④ 阶位归属：每阵营跨度 ≥ 3、每阶神数对得上 ──────
         let mut per_rank = [0u32; 6];
         let mut total = 0u32;
@@ -1224,7 +1378,13 @@ impl Config {
         }
         // 每阶神数是设计表里的硬数字（docs/16 §4.2）。写死是刻意的：
         // 它决定"哪一阶是主力池"，改了就是改玩法，那就该同时改文档并显式更新一次。
-        for (i, want) in [4u32, 4, 8, 6, 5, 5].into_iter().enumerate() {
+        //
+        // 2026-12-02 显式更新：把 4 尊 3 阶辅助（孟子/观音/列子/芙蕾雅）降到 2 阶。
+        // 3 → 2 的不是"调平衡"，是**让 Lv1 的池子够宽**：升到 Lv1 的可抽池
+        // 从 8 尊变成 12 尊，三选一里"同原型 ≥2"的概率随之下降，
+        // 玩家在起手那几刷里才真的在做选择，而不是被同一张牌反复砸中。
+        // Lv2 以上总池不变（这些神本来就在 Lv2 的阶位上限内）。
+        for (i, want) in [4u32, 8, 4, 6, 5, 5].into_iter().enumerate() {
             if per_rank[i] != want {
                 return Err(ConfigError::Validation(format!(
                     "{} 阶有 {} 尊神，设计表是 {want} 尊",
@@ -1285,6 +1445,8 @@ impl Config {
         }
         // 叠满 `max_stacks` 次之后那几张必须"打出无效"，
         // 所以持有上限恰好等于「1 张上阵 + max_stacks 张可叠」。
+        // 叠满的**最后一张**触发觉醒（不是"无效"）：它仍然消耗一张牌、
+        // 仍然 +N 级，额外把该神变成金身。所以这条等式一个字都不用改。
         if p.same_name_max_stacks + 1 != p.hero_hold_cap {
             return Err(ConfigError::Validation(format!(
                 "同名卡最多叠 {} 次 + 1 张上阵 = {}，与持有上限 {} 不符——\
@@ -1298,6 +1460,16 @@ impl Config {
             return Err(ConfigError::Validation(
                 "同名卡 +0 级：三张牌换零收益".to_string(),
             ));
+        }
+        // 觉醒乘区的上下界都有意义，不是洁癖：
+        // ≤ 1.0 等于"觉醒什么都没发生"，玩家凑齐 4 张只看到一句提示；
+        // > 2.0 则单尊战力翻倍以上，四张牌的定点加成会盖过整幕香火（§4.5.3 的锚点）。
+        if p.awake_pv_mult <= 1.0 || p.awake_pv_mult > 2.0 {
+            return Err(ConfigError::Validation(format!(
+                "觉醒面板乘区 {} 越界：必须落在 (1.0, 2.0]——\
+                 等于 1 时觉醒没有收益，大于 2 会盖过香火主轴",
+                p.awake_pv_mult
+            )));
         }
         if p.gear_by_rank.len() != 6 {
             return Err(ConfigError::Validation(format!(

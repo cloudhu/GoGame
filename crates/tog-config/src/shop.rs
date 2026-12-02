@@ -26,10 +26,30 @@ pub struct ShopFile {
     pub category_table: Vec<CategoryRowCfg>,
     /// 牌池规则。
     pub pools: PoolsCfg,
+    /// 起手卡组。空棋盘 + 这几张牌，就是试玩版的起手局面。
+    pub start_deck: Vec<StartCardCfg>,
     /// 保底规则。
     pub pity: PityCfg,
     /// 十八张效果牌。
     pub effects: Vec<EffectCardCfg>,
+}
+
+/// 起手卡组的一项：某阵营某个角色位的若干张。
+///
+/// # 为什么按「阵营 + 角色位」而不是写神名
+///
+/// 写 `"孔子"` 会把起手卡组焊死在某一尊神上：改名、换阵容、做多形态时，
+/// 这里不会报错，只会静默失效（找不到就跳过），而症状是"起手只有两张牌"。
+/// 用角色位表达的是**设计意图**——"三系核心，其中一系给两张"——
+/// 它对配置改名免疫，也让校验能真正检查"这个角色位存在吗"。
+#[derive(Debug, Clone, Deserialize)]
+pub struct StartCardCfg {
+    /// 阵营 id（`factions.ron` 的 `pantheons[].id`）。
+    pub pantheon: String,
+    /// 角色位：`Core` / `Support` / `Tactic`。
+    pub role: String,
+    /// 张数。≥ 1，合计不超过手牌格数。
+    pub count: u8,
 }
 
 /// 阶位概率表的一行。
@@ -149,8 +169,19 @@ pub struct PoolsCfg {
     pub hero_hold_cap: u8,
     /// 同名卡打出去 = 该神加几级。
     pub same_name_levels: u16,
-    /// 同名卡本局最多叠几次。第 3 张打出无效。
+    /// 同名卡本局最多叠几次。**叠满的那一张同时触发觉醒**。
+    ///
+    /// 「叠满即觉醒」是本作对万象棋「4 张同名 = 1 本体 + 3 次合成」的对应实现：
+    /// 万象棋的觉醒点是第 3 次合成，本作的叠加上限也是 3，两个数天然重合，
+    /// 所以不再单独给一个 `awake_at` 字段去制造"两个数必须一致"的额外不变量。
     pub same_name_max_stacks: u8,
+    /// 觉醒后的面板乘区。作用在开战时的战斗属性上，不进等级。
+    ///
+    /// 万象棋的觉醒主收益是「卡面词条效果翻倍」，而本作的词条系统（`factions.ron`
+    /// 的 `tags`）目前只有配置、没有战斗结算——把"词条翻倍"写进代码只会得到
+    /// 一条永远进不来的分支。所以这一轮只兑现**真实生效**的那一半：
+    /// 面板乘区。词条那一半的接口留在 `docs/16 §4.5.4`，等词条落地再接线。
+    pub awake_pv_mult: f32,
     /// 每种基础件的库存。
     pub material_stock: u8,
     /// 每件 T2 成装的库存。

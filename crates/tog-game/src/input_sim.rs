@@ -1,0 +1,610 @@
+//! 开发期指针模拟：把"布阵 / 双击 / 拖拽 / 合成"这条链路做成**可以无人值守跑一遍**的形式。
+//!
+//! # 为什么必须有它
+//! `TOG_AUTO_DEPLOY` 走的是 `play_card_auto` 直调——它证明"落点判定对不对"，
+//! 却绕过了整条输入链路：UI 命中、连击计数、拖拽事件、observer 绑定。
+//! 这几处任何一处断了，表现都是"点了没反应"，而日志里一个字都没有。
+//!
+//! 本模块不伪造命中结果，也不直接调 `play_card`：它**只写 [`PointerInput`] 消息**，
+//! 和真人移动鼠标发出的东西是同一种消息，之后完全交给 `bevy_picking` 与 UI 后端。
+//! 于是"跑通"这件事就有了与手点同一级别的证据。
+//!
+//! # 怎么用
+//! ```text
+//! TOG_SIM_INPUT=deploy  cargo run   # 点卡 → 点格：两段式布阵
+//! TOG_SIM_INPUT=click   cargo run   # 双击手牌：直接上阵（落点随机）
+//! TOG_SIM_INPUT=drag    cargo run   # 拖到手牌到指定格
+//! TOG_SIM_INPUT=merge   cargo run   # 先上阵，再双击同名卡合成
+//! TOG_SIM_INPUT=select  cargo run   # 只单击：选中不重建卡实体
+//! TOG_SIM_INPUT=awake   cargo run   # 预置到 2/3 合成 → 双击触发觉醒
+//! TOG_SIM_INPUT=full    cargo run   # 预置满员 → 双击非同名卡 → 验拒绝提示
+//! ```
+//! 每帧打印一行 `[sim]`，结尾打印一条 `[sim] 结论`。
+//!
+//! # 为什么从"空棋盘"起手
+//! 试玩版的开局是空棋盘 + 三张手牌（`board::Roster::from_config`）。
+//! 这不是量具的方便，而是被测对象本来的样子：模拟器如果能靠"开局已站三尊"
+//! 才跑得通，那它验的就不是玩家会遇到的那条路。
+//!
+//! # 时序为什么这么啰嗦
+//! picking 的 Press 判定读 `hover_map`（本帧），Click 判定读 `previous_hover_map`
+//! （上一帧）。所以"移过去 → 空一帧 → 按下"不能省：少了那一帧，
+//! 指针虽然已经在目标上，但"上一次悬停的位置"还是空的，Click 不会触发。
+//! 这不是模拟器的怪癖，是真实鼠标也会遇到的一帧延迟。
+
+use bevy::camera::{NormalizedRenderTarget, RenderTarget};
+use bevy::ecs::system::SystemParam;
+use bevy::picking::pointer::{
+    Location, PointerAction, PointerButton, PointerId, PointerInput, PointerInteraction,
+};
+use bevy::prelude::*;
+use bevy::window::PrimaryWindow;
+
+use crate::board::{BoardShape, GodEntry, PantheonView, Roster};
+use crate::cards::{Card, CardPool, Hand, HandCard, Toast};
+use crate::data::GameData;
+use crate::deploy::Deploy;
+use crate::run::Session;
+
+/// 模拟脚本里的一步。
+///
+/// 位置**不在编脚本时算死**：每出一张牌，手牌栏就会重排，卡心随之变化。
+/// 每一步执行时才去查当前位置，脚本才不必关心"上一步改了什么布局"。
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    /// 移到最左侧那张手牌的中心。
+    ///
+    /// 最左是刻意的：折叠是"后一张压前一张的右缘"，最左那张是唯一整张露在外面的。
+    ToCard,
+    /// 移到某个己方格的中心（屏幕坐标由相机投影现场算）。
+    ToCell(u8, u8),
+    /// 移到右下「开战」按钮的中心。
+    ///
+    /// 按钮的位置是布局算出来的，脚本里没法写死——而且它必须由 UI 自己给出，
+    /// 模拟器要是自己算一个坐标，验的就成了"我算的对不对"。
+    ToBattle,
+    /// 按下左键。
+    Press,
+    /// 松开左键。
+    Release,
+    /// 空过一帧。
+    Wait,
+}
+
+impl Step {
+    fn label(self) -> String {
+        match self {
+            Step::ToCard => "ToCard".to_string(),
+            Step::ToCell(r, c) => format!("ToCell({r},{c})"),
+            Step::ToBattle => "ToBattle".to_string(),
+            Step::Press => "Press".to_string(),
+            Step::Release => "Release".to_string(),
+            Step::Wait => "Wait".to_string(),
+        }
+    }
+}
+
+/// 下一次按下**应该**落在什么上。
+///
+/// 只在"指针下面是东西"是不够的：启动期 `world_to_viewport` 可能还算不准，
+/// 于是"移到格子"实际停在手牌上——按下就变成第二次点同一张牌，
+/// 把选中状态又切回去。症状是"脚本跑完了，但场上一个人都没多"，
+/// 而它偶尔才发生一次，最容易被当成偶发。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Aim {
+    /// 还没有目标（脚本开头）。
+    Any,
+    /// 手牌。
+    Card,
+    /// 己方格。
+    Tile,
+    /// 开战按钮。
+    Button,
+}
+
+/// 模拟器状态。
+#[derive(Resource)]
+struct Sim {
+    acts: Vec<Step>,
+    cursor: usize,
+    last: Vec2,
+    mode: String,
+    /// 脚本开跑前的场上人数。结论用它判断"这一下到底有没有改到世界"。
+    baseline: Option<usize>,
+    /// 连续多少帧没能解析出下一步的位置。
+    stall: u32,
+    /// 上一次移动的落点类型。按下前用它核对"指针下面是**该有的东西**"。
+    aim: Aim,
+    done: bool,
+}
+
+/// 起手那一格：`(相对行, 列)`。
+///
+/// 取中轴偏左：8 列的中轴落在 3 与 4 之间，列 3 是最快的"看着像中间"的一格。
+const FIRST_SEAT: (u8, u8) = (1, 3);
+
+/// 指针模拟插件。没设 `TOG_SIM_INPUT` 时完全不注册。
+pub struct InputSimPlugin;
+
+impl Plugin for InputSimPlugin {
+    fn build(&self, app: &mut App) {
+        let Ok(mode) = std::env::var("TOG_SIM_INPUT") else {
+            return;
+        };
+        println!("▶ TOG_SIM_INPUT={mode}：开始模拟指针");
+        app.insert_resource(Sim {
+            acts: script(&mode),
+            cursor: 0,
+            last: Vec2::ZERO,
+            mode: mode.clone(),
+            baseline: None,
+            stall: 0,
+            aim: Aim::Any,
+            done: false,
+        })
+        .add_systems(First, drive.before(bevy::picking::PickingSystems::Input));
+
+        // 预置系统要造"差一张就觉醒"或"已经满员"的局面。
+        //
+        // 为什么不在 `drive` 里顺手改：`drive` 每帧都在跑，拿着 `ResMut` 会让
+        // roster / hand 每帧都是 changed，从而让手牌与模型每帧重建——测出来的东西全变味。
+        //
+        // 为什么必须挂 `PostStartup`：`Session` 与 `CardPool` 都是在 `Startup` 里
+        // `insert_resource` 的，同阶段注册的系统顺序不确定——撞在前面就是
+        // "Resource does not exist"，而 panic 发生在渲染线程，日志里只剩一行空泛的报错。
+        match mode.as_str() {
+            "awake" => {
+                app.add_systems(PostStartup, prime_awake);
+            }
+            "full" => {
+                app.add_systems(PostStartup, prime_full);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 从一张卡造一个上场单位。字段口径与 `deploy::play_card` 完全一致。
+fn entry_of(card: &Card, row: u8, col: u8, level: u16) -> GodEntry {
+    GodEntry {
+        id: 0,
+        name: card.name.clone(),
+        pantheon: PantheonView {
+            id: card.pantheon_id.clone(),
+            name: card.pantheon.clone(),
+            color: card.color,
+        },
+        proto: card.proto,
+        level,
+        merges: 0,
+        awake: false,
+        rank: card.rank,
+        art: card.art,
+        row,
+        col,
+    }
+}
+
+/// 预置：场上先站一尊"再打一张同名牌就觉醒"的神，手牌留着那张同名卡。
+///
+/// 这不是绕过规则——`record_copy` 就是真实出牌走的那条路，这里只是替玩家
+/// 把"前面三张"点了。前三张本身由 `merge` / `click` 脚本覆盖，
+/// 所以觉醒脚本只需要验最后一段：**合成进度满 → 觉醒 → 金身**。
+fn prime_awake(
+    mut roster: ResMut<Roster>,
+    mut hand: ResMut<Hand>,
+    session: Res<Session>,
+    data: Res<GameData>,
+) {
+    // 起手卡组第一张就是本体，第二张是同名卡——正好用作"最后一手"。
+    let Some(card) = hand.take(0) else {
+        println!("[sim] 手牌是空的，觉醒预置跳过");
+        return;
+    };
+    let god = entry_of(&card, FIRST_SEAT.0, FIRST_SEAT.1, session.run.level());
+    let Some(id) = roster.deploy(god) else {
+        println!("[sim] 无法上阵（容量已满），觉醒预置跳过");
+        return;
+    };
+    let Some(placed) = roster.find(id).and_then(|i| roster.gods.get(i)).cloned() else {
+        return;
+    };
+    let key = Roster::merge_key(&placed);
+    // 打满 `merge_max` 张：第 1 张是本体，合成次数正好是 max − 1。
+    for _ in 0..session.merge_max {
+        roster.book.record_copy(key.clone(), session.merge_max);
+    }
+    // 等级跟着账本走：预置之后要让玩家看到的数字与规则一致。
+    crate::run::apply_levels(&mut roster, &session, &data.rules);
+    let state = roster.book.state(&key);
+    println!(
+        "[sim] 觉醒预置：{} 已合成 {}/{}，同名卡还在手里",
+        placed.name,
+        state.merges(),
+        session.merge_max
+    );
+}
+
+/// 预置：场上站满，手里拿一张**场上没有**的牌。
+///
+/// 这样双击它才会走"上阵已满"那条拒绝路径；拿一张同名牌去双击走的是合成，
+/// 验不到拒绝。三个人名写死是刻意的：这是开发期夹具，不是玩法数据。
+fn prime_full(
+    mut roster: ResMut<Roster>,
+    mut hand: ResMut<Hand>,
+    pool: Res<CardPool>,
+    session: Res<Session>,
+) {
+    let lineup = [("孔子", (0, 2)), ("地藏", (0, 4)), ("老子", (1, 3))];
+    for (name, (row, col)) in lineup {
+        let Some(card) = pool.by_name(name) else {
+            println!("[sim] 卡池里没有 {name}，满员预置不完整");
+            continue;
+        };
+        roster.deploy(entry_of(card, row, col, session.run.level()));
+    }
+    // 手里换成一张不在场上的牌：双击它 = 请求上阵 = 被人口上限拒绝。
+    if let Some(card) = pool.by_name("孟子") {
+        hand.slots[0] = Some(card.clone());
+    }
+    println!(
+        "[sim] 满员预置：场上 {} 尊 / 容量 {}，手里是场上没有的牌",
+        roster.gods.len(),
+        roster.capacity
+    );
+}
+
+/// 开跑前空转的帧数。
+///
+/// 3D 格子的命中来自 `MeshRayCast`，它的包围盒树是用**上一帧的 `GlobalTransform`** 建的：
+/// 启动头几帧所有网格还在原点，射线自然打空。等两三帧它才和画面一致，
+/// 留八帧是余量——启动期的帧长短很不可控（着色器编译能到几百毫秒）。
+///
+/// 这是**模拟器的启动条件**，不是游戏的运行时问题：真人看到画面、把鼠标移过去，
+/// 早就过了几百帧。把它当成一个 bug 去改输入层，只会把正常路径改坏。
+const WARMUP_FRAMES: usize = 8;
+
+/// 视为"慢帧"的阈值（秒）。
+///
+/// 0.1s = 10fps。低于这个帧率时脚本停等：连击阈值是 500ms，
+/// 而模拟器一步一帧，慢帧会把"双击"拆成两次"单击"。
+/// 正常机器上这个分支一次都不会进。
+const SLOW_FRAME_SECS: f32 = 0.1;
+
+/// 单击一次。
+fn click() -> [Step; 4] {
+    [Step::Wait, Step::Press, Step::Release, Step::Wait]
+}
+
+/// 双击：两次按下之间**一帧都不空**。
+///
+/// `bevy_picking` 用**真实时间**判断连击（`PickingSettings.multi_click_interval`，
+/// 默认 500ms），而模拟器一步一帧。中间插一个 `Wait` 看着只多一帧，
+/// 但启动期一帧可能几百毫秒（着色器编译）——两下就会跨过 500ms，
+/// 被拆成两次单击。症状是"这条脚本偶尔 FAIL"，而它正是上一版双击失效的同一个坑。
+fn double_click() -> [Step; 6] {
+    [
+        Step::Wait,
+        Step::Wait,
+        Step::Press,
+        Step::Release,
+        Step::Press,
+        Step::Release,
+    ]
+}
+
+/// 编脚本。所有模式都从"空棋盘 + 三张手牌"这个真实开局起手。
+fn script(mode: &str) -> Vec<Step> {
+    let mut acts = vec![Step::Wait; WARMUP_FRAMES];
+
+    match mode {
+        // 两段式：点卡选中，再点格子上阵。这是界面上写着的那条路。
+        "deploy" => {
+            acts.extend([Step::ToCard]);
+            acts.extend(click());
+            acts.extend([Step::ToCell(FIRST_SEAT.0, FIRST_SEAT.1)]);
+            acts.extend(click());
+        }
+        // 双击：两下完整的按下-松开，间隔一帧（远小于 500ms 的连击阈值）。
+        "click" => {
+            acts.extend([Step::ToCard]);
+            acts.extend(double_click());
+        }
+        // 拖拽：分三段走。真人拖拽一定有中间点，而"只有一步"会让
+        // 依赖多次 `PointerDrag` 的逻辑测不到。
+        "drag" => {
+            acts.extend([Step::ToCard, Step::Wait, Step::Press]);
+            let at = Step::ToCell(FIRST_SEAT.0, FIRST_SEAT.1);
+            acts.extend([at, at, at]);
+            acts.extend([Step::Wait, Step::Release]);
+        }
+        // 合成：先上阵一张，再双击手里那张同名卡。
+        "merge" => {
+            acts.extend([Step::ToCard]);
+            acts.extend(click());
+            acts.extend([Step::ToCell(FIRST_SEAT.0, FIRST_SEAT.1)]);
+            acts.extend(click());
+            acts.extend([Step::ToCard]);
+            acts.extend(click());
+            acts.extend(click());
+        }
+        // 一回合闭环：布阵 → 合成 → 点「开战」。
+        //
+        // 这是唯一一条从头到尾走完"玩家在第一分钟会做的事"的脚本。
+        // 前三条各自只验一个手势，这一条验的是它们**串起来**能进战斗。
+        "battle" => {
+            // 孔子上阵
+            acts.extend([Step::ToCard]);
+            acts.extend(click());
+            acts.extend([Step::ToCell(0, 2)]);
+            acts.extend(click());
+            // 第二张孔子：双击合成到场上那尊
+            acts.extend([Step::ToCard]);
+            acts.extend(click());
+            acts.extend([Step::ToCell(0, 4)]);
+            acts.extend(click());
+            // 地藏上阵
+            acts.extend([Step::ToCard]);
+            acts.extend(click());
+            acts.extend([Step::ToCell(1, 3)]);
+            acts.extend(click());
+            // 点「开战」
+            acts.extend([Step::ToBattle, Step::Wait]);
+            acts.extend(click());
+            acts.extend([Step::Wait, Step::Wait]);
+        }
+        // 单击：验"选中只改描边、不重建实体"——
+        // 重建会把 picking 的连击计数清掉，也就是双击失效的那个根因。
+        "select" => {
+            acts.extend([Step::ToCard]);
+            acts.extend(click());
+        }
+        // 觉醒：局面已被 `prime_awake` 预置成"差一张"，只差最后一下双击。
+        "awake" => {
+            acts.extend([Step::ToCard, Step::Wait]);
+            // 双击前留一段**静止窗口**：既要等 3D 首帧画出来（着色器编译可能几百毫秒），
+            // 也要让 `TOG_CAPTURE` 能稳稳地截到"●●○ 进度"那一帧。
+            acts.extend(std::iter::repeat_n(Step::Wait, 40));
+            acts.extend(double_click());
+        }
+        // 满员：局面已被 `prime_full` 预置成"场上 3 尊、手里一张非同名"。
+        "full" => {
+            acts.extend([Step::ToCard]);
+            acts.extend(double_click());
+        }
+        other => {
+            panic!("未知的 TOG_SIM_INPUT={other}（deploy/click/drag/merge/select/awake/full）")
+        }
+    }
+    acts
+}
+
+/// 只读的规则侧资源。
+///
+/// 打成一个 `SystemParam` 不是审美选择：`drive` 原本有 17 个参数，
+/// 而 Bevy 的 `IntoSystem` 只实现到 16 个——多一个就编译不过，
+/// 而报错形式是"`before` 方法不存在"，与真实原因隔了十万八千里。
+#[derive(SystemParam)]
+struct SimRules<'w> {
+    roster: Res<'w, Roster>,
+    hand: Res<'w, Hand>,
+    deploy: Res<'w, Deploy>,
+    toast: Res<'w, Toast>,
+    shape: Res<'w, BoardShape>,
+    state: Res<'w, State<crate::state::AppState>>,
+}
+
+/// 一帧走一步。
+#[allow(clippy::too_many_arguments)]
+fn drive(
+    mut sim: ResMut<Sim>,
+    mut input: MessageWriter<PointerInput>,
+    windows: Query<(Entity, &Window), With<PrimaryWindow>>,
+    cameras: Query<(&Camera, &GlobalTransform)>,
+    targets: Query<&RenderTarget>,
+    rules: SimRules,
+    cards: Query<(&ComputedNode, &UiGlobalTransform), With<HandCard>>,
+    tiles: Query<Entity, With<crate::board::CellTile>>,
+    battle_button: Query<&UiGlobalTransform, With<crate::hud::BattleButton>>,
+    hover: Query<&PointerInteraction>,
+    time: Res<Time>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    if sim.done {
+        // 结论打完就退：脚本跑完还挂在窗口上，外部只能靠 `timeout` 判断
+        // "它到底跑完了没有"——而"卡住"和"跑完"在日志里长得一样。
+        // 要截图（`TOG_CAPTURE`）时留在窗口里，那是另一条用途。
+        if std::env::var("TOG_CAPTURE").is_err() {
+            exit.write(AppExit::Success);
+        }
+        return;
+    }
+
+    // 慢帧不推进脚本。
+    //
+    // 连击判定读的是**真实时间**：一帧 300ms 时，`Press` 与 `Press`
+    // 之间哪怕只隔一帧也会跨过 500ms 阈值，双击被拆成两次单击。
+    // 启动期（着色器编译）完全可能出现这种帧。
+    // 这不是在"给模拟器开后门"：真人双击也不会落在两个 300ms 的帧上——
+    // 慢帧本身就是渲染还没准备好的证据，等它过去再测，测的才是输入逻辑。
+    if time.delta_secs() > SLOW_FRAME_SECS {
+        sim.stall += 1;
+        if sim.stall > 600 {
+            println!("[sim] 帧一直很慢（> {SLOW_FRAME_SECS}s），硬着头皮继续");
+        } else {
+            return;
+        }
+    }
+    let Some(act) = sim.acts.get(sim.cursor).copied() else {
+        // 结论给一个**可 grep 的判定**，而不只是一行数字：
+        // 每次改输入层之后跑一遍，看的就是这一行有没有翻成 PASS。
+        let before = sim.baseline.unwrap_or(0);
+        let after = rules.roster.gods.len();
+        let seated = rules.roster.occupant(FIRST_SEAT.0, FIRST_SEAT.1).is_some();
+        let ok = match sim.mode.as_str() {
+            // 两段式布阵：必须落在**点的那一格**上。
+            "deploy" | "drag" => after == before + 1 && seated,
+            // 双击：只要求"多了一尊"，落点由 `play_card_auto` 随机决定。
+            "click" => after == before + 1,
+            // 合成：脚本固定"先上一尊、再双击同名"，所以终局就是 1 尊 + 进度 1。
+            // 这里不能拿 `before` 比：基线记在**第一次点卡**之前，
+            // 而那次点卡的目的正是上阵，中间必然 +1。
+            "merge" => after == 1 && rules.roster.gods.first().is_some_and(|g| g.merges == 1),
+            // 单击只需证明"选中成立"——它不再重建卡面。
+            "select" => rules.deploy.selected.is_some() && after == before,
+            // 觉醒：金身点亮，且**没有多出一尊**（觉醒不改阵位）。
+            "awake" => rules.roster.gods.first().is_some_and(|g| g.awake) && after == before,
+            // 一回合闭环：两张场上（孔子已合成）+ 已经进战斗态。
+            // 只看人数会漏掉"点了没反应"——而按钮点不动正是最可能的坏法。
+            "battle" => {
+                after == 2
+                    && *rules.state.get() == crate::state::AppState::Battle
+                    && rules.roster.gods.iter().any(|g| g.merges == 1)
+            }
+            // 满员：人数不变，**而且真的生成了警告提示**。
+            // 只验人数的话，"被静默吞掉"也会通过——上一版就是这么坏的。
+            "full" => after == before && rules.toast.warn && rules.toast.ttl > 0.0,
+            _ => false,
+        };
+        println!(
+            "[sim] 结论 {} · mode={} · 场上 {after} 尊（脚本前 {before}）/ 手牌 {} / 选中 {:?}",
+            if ok { "PASS" } else { "FAIL" },
+            sim.mode,
+            rules.hand.len(),
+            rules.deploy.selected
+        );
+        sim.done = true;
+        return;
+    };
+
+    let Some(target) = target_of(&windows, &targets) else {
+        println!("[sim] 拿不到渲染目标，模拟中止");
+        sim.done = true;
+        return;
+    };
+
+    // 相机的 `GlobalTransform` 要等第一次 `PostUpdate` 传播完才有值。
+    // 在那之前 `world_to_viewport` 会因为单位矩阵而算出错误的屏幕点，
+    // 于是"点格子"落到别的格上（或者落空）——冷启动时偶发，热启动时看不见，
+    // 是最难查的一类不稳定。
+    let ready = cameras
+        .iter()
+        .next()
+        .is_some_and(|(_, cam_transform)| cam_transform.translation().length_squared() > 0.01);
+    if !ready {
+        sim.stall += 1;
+        if sim.stall > 600 {
+            println!("[sim] 相机一直没就位，模拟中止");
+            sim.done = true;
+        }
+        return;
+    }
+
+    // 按下之前必须确认"指针下面真的有东西"。
+    //
+    // 命中是**上一帧**算出来的：3D 走 `MeshRayCast`（缓存在第一次 `PostUpdate`
+    // 之后才有内容），UI 走 `UiStack`。启动头几帧这两样都可能还是空的，
+    // 于是"移过去立刻按下"会打空——而症状是"点了完全没反应"，
+    // 和真正的手势失效长得一模一样。宁可多等几帧，也不要测出一个假失败。
+    let hits: Vec<Entity> = hover
+        .iter()
+        .next()
+        .map(|i| i.iter().map(|(e, _)| *e).collect())
+        .unwrap_or_default();
+    let on_target = match sim.aim {
+        Aim::Any => !hits.is_empty(),
+        Aim::Card => hits.iter().any(|e| cards.contains(*e)),
+        Aim::Tile => hits.iter().any(|e| tiles.contains(*e)),
+        Aim::Button => hits.iter().any(|e| battle_button.contains(*e)),
+    };
+    if matches!(act, Step::Press) && !on_target {
+        sim.stall += 1;
+        if sim.stall > 600 {
+            println!(
+                "[sim] 指针下面一直不是该点的东西（aim={:?}，{act:?}），模拟中止",
+                sim.aim
+            );
+            sim.done = true;
+        }
+        return;
+    }
+
+    // 位置解析失败时**不推进脚本**：开局前几帧 UI 还没排版完，卡还不存在。
+    // 直接跳过一步会让"双击"变成"单击"——那测的是别的东西。
+    // 但要有上限，否则真出问题时脚本会静默挂住。
+    let resolved = match act {
+        Step::ToCard => cards
+            .iter()
+            .map(|(_, transform)| transform.translation)
+            .min_by(|a, b| a.x.total_cmp(&b.x)),
+        Step::ToCell(row, col) => {
+            let seat = rules.shape.seat(tog_core::combat::Side::Player, row, col);
+            cameras.iter().next().and_then(|(camera, cam_transform)| {
+                camera.world_to_viewport(cam_transform, seat).ok()
+            })
+        }
+        Step::ToBattle => battle_button.iter().next().map(|t| t.translation),
+        Step::Press | Step::Release | Step::Wait => Some(sim.last),
+    };
+    let Some(position) = resolved else {
+        sim.stall += 1;
+        if sim.stall > 600 {
+            println!("[sim] 位置一直解析不出来（{act:?}），模拟中止");
+            sim.done = true;
+        }
+        return;
+    };
+    sim.stall = 0;
+    sim.cursor += 1;
+    match act {
+        Step::ToCard => sim.aim = Aim::Card,
+        Step::ToCell(..) => sim.aim = Aim::Tile,
+        Step::ToBattle => sim.aim = Aim::Button,
+        Step::Press | Step::Release | Step::Wait => {}
+    }
+
+    let action = match act {
+        Step::ToCard | Step::ToCell(..) | Step::ToBattle => PointerAction::Move {
+            delta: position - sim.last,
+        },
+        Step::Press => PointerAction::Press(PointerButton::Primary),
+        Step::Release => PointerAction::Release(PointerButton::Primary),
+        Step::Wait => PointerAction::Move { delta: Vec2::ZERO },
+    };
+
+    // 脚本第一步的位置确定之后记一次基线：这时预置已经做完，
+    // 而玩家的一次手势都还没发生。
+    if sim.baseline.is_none() && matches!(act, Step::ToCard | Step::ToCell(..) | Step::ToBattle) {
+        sim.baseline = Some(rules.roster.gods.len());
+    }
+    if matches!(act, Step::ToCard | Step::ToCell(..) | Step::ToBattle) {
+        sim.last = position;
+    }
+
+    input.write(PointerInput::new(
+        PointerId::Mouse,
+        Location { target, position },
+        action,
+    ));
+    println!(
+        "[sim] #{:02} {} @({:.0},{:.0}) · 场上 {} 手牌 {} 选中 {:?} 拖动 {:?}",
+        sim.cursor,
+        act.label(),
+        position.x,
+        position.y,
+        rules.roster.gods.len(),
+        rules.hand.len(),
+        rules.deploy.selected,
+        rules.deploy.dragging()
+    );
+}
+
+/// 渲染目标：指针必须和相机指向同一个 target，UI 后端才会把它算进来。
+fn target_of(
+    windows: &Query<(Entity, &Window), With<PrimaryWindow>>,
+    targets: &Query<&RenderTarget>,
+) -> Option<NormalizedRenderTarget> {
+    let (window, _) = windows.iter().next()?;
+    let target = targets.iter().next()?;
+    target.normalize(Some(window))
+}

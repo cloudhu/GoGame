@@ -17,8 +17,9 @@ use bevy::prelude::*;
 use std::collections::VecDeque;
 use tog_core::PowerModel;
 use tog_core::combat::{Battle, BattleEvent, BattleResult, BoardPos, Side, Unit};
+use tog_core::run::Outcome;
 
-use crate::board::{BoardShape, GOD_BASE_SCALE, March, Roster};
+use crate::board::{BoardShape, GOD_BASE_SCALE, GodRoot, March, Roster};
 use crate::data::GameData;
 use crate::gear::GearPool;
 
@@ -32,6 +33,13 @@ pub enum AppState {
     Battle,
     /// 结算：展示战果，等待确认。
     Reward,
+    /// 一局结束：通关或止步。按 `R` 重开。
+    ///
+    /// 单独一个状态而不是"在 Reward 上挂个标记"：结束态与结算态的可用操作
+    /// 完全不同（前者只能重开、后者只能继续），塞进同一个状态会让
+    /// 每个系统都要多查一次标记，而"漏查一次"的后果是玩家在结束界面上
+    /// 按空格又开了一场不存在的战斗。
+    RunOver,
 }
 
 /// 一次战斗内部的阶段。只在 [`AppState::Battle`] 下存在。
@@ -93,6 +101,29 @@ pub struct BattleSession {
     pub enemy_pv: f32,
     /// 玩家总战力。
     pub player_pv: f32,
+    /// 己方单位 id，**按 `Roster.gods` 的顺序**排列。
+    ///
+    /// 为什么单存一张表：单位牌要按"第几尊神"去查血量，而
+    /// `begin_battle` 给玩家单位编号用的是 `下标 + 1` —— 那是个隐式约定，
+    /// 一旦哪天改成全局递增（或混入敌人 id），这张牌会安静地显示错人的血。
+    /// 存一份显式映射，代价是一个 `Vec<u32>`，换来的是"改编号不会错人"。
+    pub player_ids: Vec<u32>,
+}
+
+impl BattleSession {
+    /// 己方第 `slot` 尊（`Roster.gods` 的下标）的（血量比, 行动条比）。
+    ///
+    /// 行动条就是玩家眼里的"蓝条"：它是这个游戏里唯一一条"正在积累、
+    /// 满了就出手"的资源。技能系统落地后如果引入真正的法力，
+    /// 换的是这个函数的数据来源，调用方一行都不用改。
+    #[must_use]
+    pub fn player_bars(&self, slot: usize) -> Option<(f32, f32)> {
+        let id = *self.player_ids.get(slot)?;
+        let unit = self.battle.units.iter().find(|u| u.id == id)?;
+        let hp = (unit.hp / unit.stats.max_hp.max(1e-6)).clamp(0.0, 1.0);
+        // 行动条上限是 100（`tog-core::combat` 的出手阈值），不是 1.0。
+        Some((hp, (unit.atb / 100.0).clamp(0.0, 1.0)))
+    }
 }
 
 /// 开发期自动流转：结算页停 2.5 秒后自动回到整备。
@@ -125,7 +156,7 @@ impl Plugin for FlowPlugin {
             .add_systems(Update, advance_battle.run_if(in_state(TurnPhase::Running)))
             // 不挂 run_if：`in_state(A).or(in_state(B))` 需要一个组合子，
             // 而"在系统里查一次状态"的成本比维持两条运行条件更低、更难写错。
-            .add_systems(Update, (flow_hotkeys, auto_advance))
+            .add_systems(Update, (flow_hotkeys, auto_advance, restart_run))
             // 开发期直通：设了 `TOG_AUTOBATTLE` 就跳过整备直接开打。
             // 没有它，截图验证"战斗中的 HUD"就得靠人手按空格——自动化不了。
             .add_systems(Startup, autostart_battle);
@@ -144,45 +175,159 @@ fn autostart_battle(mut next: ResMut<NextState<AppState>>) {
 fn flow_hotkeys(
     keys: Res<ButtonInput<KeyCode>>,
     state: Res<State<AppState>>,
+    roster: Res<Roster>,
+    mut toast: ResMut<crate::cards::Toast>,
     mut next: ResMut<NextState<AppState>>,
 ) {
     if !keys.just_pressed(KeyCode::Space) {
         return;
     }
     match state.get() {
-        AppState::Ready => next.set(AppState::Battle),
+        AppState::Ready => {
+            // 空阵容在**切状态之前**就挡掉，与「开战」按钮同一个判据。
+            //
+            // 交给 `begin_battle` 挡当然也安全（它会把状态推回来），
+            // 但那一步的代价是先切进战斗、再切回来：玩家看到的是一帧战斗背景，
+            // 读到的却是"我按了空格，什么都没发生"。两个入口要给同一种回答。
+            if roster.gods.is_empty() {
+                toast.warn("先把手里的人打到场上：点手牌，再点己方格");
+                return;
+            }
+            next.set(AppState::Battle);
+        }
         AppState::Reward => next.set(AppState::Ready),
-        AppState::Battle => {}
+        // 结束态**只能**按 R 重开。空格在这里什么都不做——
+        // 结束界面上的空格如果还能开战，玩家会在"以为已经结束"时又打一场。
+        AppState::Battle | AppState::RunOver => {}
     }
+}
+
+/// 结束态按 `R`：用同一份波次序列重开一局。
+///
+/// **不重建 `Session`**，而是重建里面的 `Run`：序列是这一局的地图，
+/// 重开换的是走法，不是地图。重建 `Session` 还会让 `plan` 重新装配一次，
+/// 而装配读配置——那就成了"重开可能换一局"，没人能预期。
+///
+/// # 重开 = 回到起手局面
+///
+/// 不是"清掉一半再接着打"。手牌、体力、商店、阵容、合成账本全部回到
+/// `init_cards` / `Roster::from_config` 造出来的状态。
+///
+/// 只重置其中几项会造出一种**不可能出现**的局面：例如上一局的神还站在场上、
+/// 手里却一张牌都没有。那不是新的一局，是 bug——而玩家会以为是"重开坏了"。
+/// 起手是空棋盘之后这一点尤其要紧：只清手牌不清阵容，
+/// 玩家会带着上一局的成型阵容直接跳过整备。
+#[allow(clippy::too_many_arguments)]
+fn restart_run(
+    keys: Res<ButtonInput<KeyCode>>,
+    state: Res<State<AppState>>,
+    data: Res<GameData>,
+    roots: Query<Entity, With<GodRoot>>,
+    mut commands: Commands,
+    mut session: ResMut<crate::run::Session>,
+    mut roster: ResMut<Roster>,
+    mut hand: ResMut<crate::cards::Hand>,
+    mut stamina: ResMut<crate::cards::Stamina>,
+    mut shop: ResMut<crate::cards::Shop>,
+    mut deploy: ResMut<crate::deploy::Deploy>,
+    pool: Res<crate::cards::CardPool>,
+    mut gear: ResMut<GearPool>,
+    mut log: ResMut<BattleLog>,
+    mut next: ResMut<NextState<AppState>>,
+) {
+    // 结束态按 `R` 重开。
+    //
+    // `TOG_AUTO_RESTART` 是给"这一局打完再重开看看"用的：`R` 是键盘，
+    // 而 `TOG_SIM_INPUT` 只能合成鼠标事件——重开于是成了唯一没法自动跑到的动作，
+    // 而它恰好是最容易"只清了一半"的地方。
+    let asked = keys.just_pressed(KeyCode::KeyR) || std::env::var("TOG_AUTO_RESTART").is_ok();
+    if *state.get() != AppState::RunOver || !asked {
+        return;
+    }
+    session.run = crate::run::build_run(&session.plan, &data.rules);
+    // 背水每局一次：重置的是"这一局用过没有"，不是"这一局还剩几次"。
+    // 漏掉这一行，第二局起就再也拿不到那次补满——而症状只在"第二局打输"时出现。
+    session.rallied = false;
+
+    // 模型要显式清：`Roster` 只是数据，画面上的 `GodRoot` 不会因为
+    // "数组被清空"而消失。漏了这一步，新一局开局就是"空阵容 + 六个模型"。
+    for entity in &roots {
+        commands.entity(entity).despawn();
+    }
+    roster.gods.clear();
+    // 账本是权威：只清镜像会留下"金冠还在、进度已空"的半截状态。
+    roster.book.clear();
+    roster.selected = 0;
+    // 手上的"待放置"状态也要清：`selected` 是**槽位号**，而下面会把整批手牌
+    // 换成起手那三张——留着旧槽位号，玩家点一下格子就会上阵一个他没选过的人。
+    deploy.cancel_pending();
+    crate::run::apply_levels(&mut roster, &session, &data.rules);
+
+    // 手牌、体力、商店一起回到起手状态。三者是同一次"开局"的三个面，
+    // 分开重置会让第二局的第一次商店刷新用上一局的保底计数。
+    crate::cards::reset_run_start(&data.config, &pool, &mut hand, &mut stamina, &mut shop);
+    let off = gear.unequip_all();
+    log.fights = 0;
+    log.wins = 0;
+    log.push(format!(
+        "=== 新的一局：起手 Lv{} · 卸下 {off} 件装备 ===",
+        session.run.level()
+    ));
+    println!(
+        "重开一局：起点全队 Lv{} · 香火 {}",
+        session.run.level(),
+        session.run.faith()
+    );
+    next.set(AppState::Ready);
 }
 
 /// `TOG_AUTOFLOW`：结算页停留 2.5 秒后自动回整备。
 ///
 /// 与 `TOG_AUTOBATTLE`（跳过整备直接开战）配套，两条一起用就是一个
 /// 无人值守的"整备 → 交战 → 结算 → 下一回合"循环，用来验证体力按回合恢复。
+///
+/// `TOG_AUTOPLAY`：整备页也自动开战。只有它能让一局**连着打完**——
+/// 没有它，验证"9 波推进到 BOSS"就得人手按 9 次空格，而这个环境里没有手。
+/// 结束态**不自动重开**：重开会把"打到第几波"刷掉，而那正是要观测的东西。
 fn auto_advance(
     time: Res<Time>,
     state: Res<State<AppState>>,
     mut timer: ResMut<AutoFlow>,
     mut next: ResMut<NextState<AppState>>,
 ) {
-    if std::env::var("TOG_AUTOFLOW").is_err() {
+    let flow = std::env::var("TOG_AUTOFLOW").is_ok();
+    let play = std::env::var("TOG_AUTOPLAY").is_ok();
+    if !flow && !play {
         return;
     }
-    if *state.get() != AppState::Reward {
-        timer.0.reset();
-        return;
+    let wait = match state.get() {
+        AppState::Reward if flow => 2.5,
+        AppState::Ready if play => 1.0,
+        _ => {
+            timer.0.reset();
+            return;
+        }
+    };
+    // 两个开关的停顿时长不同：结算要看清战报，整备只是走个过场。
+    if (timer.0.duration().as_secs_f32() - wait).abs() > f32::EPSILON {
+        timer.0 = Timer::from_seconds(wait, TimerMode::Once);
     }
     if timer.0.tick(time.delta()).just_finished() {
-        next.set(AppState::Ready);
+        next.set(match state.get() {
+            AppState::Reward => AppState::Ready,
+            _ => AppState::Battle,
+        });
     }
 }
 
-/// 整备 → 交战：按队伍当前等级造一场与该战力匹配的战斗。
+/// 整备 → 交战：把**单局推进给出的那一波**造成一场战斗。
 ///
-/// **打法**：队伍战力 = `100 × 平均倍率 × 协同`，然后去 `enemies.ron` 里找
-/// `need` 最接近的房间。这样"调高等级"会真的换成更强的敌人，
-/// 而不是把同一个沙包越打越碎——后者看不出等级有什么用。
+/// **打法**：队伍战力 = `基准 × 平均倍率 × 余量（enemies.ron）`，
+/// 按各自倍率与阵营共鸣分摊到个人；敌人取 `Session` 当前波次的 `enemy_pv`。
+///
+/// 这里曾经是"按战力挑一间 `need` 最接近的房"。那套打法有个致命后果：
+/// 玩家变强，敌人跟着变强，于是永远势均力敌、永远不会输——
+/// **"再打一场"和"刚才那场"是同一件事，也就没有"局"这个东西。**
 #[allow(clippy::too_many_arguments)]
 fn begin_battle(
     mut commands: Commands,
@@ -190,6 +335,7 @@ fn begin_battle(
     shape: Res<BoardShape>,
     data: Res<GameData>,
     gear: Res<GearPool>,
+    session: Res<crate::run::Session>,
     mut log: ResMut<BattleLog>,
     mut phase: ResMut<NextState<TurnPhase>>,
     mut next: ResMut<NextState<AppState>>,
@@ -208,42 +354,37 @@ fn begin_battle(
     }
 
     let rules = &data.rules;
-    let mults: Vec<f32> = roster
-        .gods
-        .iter()
-        .map(|g| rules.level.mult(g.level))
-        .collect();
-    let avg = mults.iter().sum::<f32>() / mults.len().max(1) as f32;
-    let team_pv = rules.base_stats.atk * avg * 1.15;
+    // 逐人战力，**含阵营共鸣**。与整备面板上那个"我 XXX"共用 `run::god_pv`：
+    // 两处各写一遍，迟早会变成"面板说优势、打起来是劣势"。
+    let pvs = crate::run::god_pv(&roster, rules, &data.config);
+    // 战报/日志上那个"我方 N" = 逐人之和。与整备面板的 `run::team_pv`
+    // 是同一个数（它就是逐人之和），这里不重新算一遍公式。
+    let team_pv: f32 = pvs.iter().sum();
 
-    // 找最接近的房间：|need − team_pv| 最小的一间战斗/精英房
-    let target = data
-        .config
-        .enemies
-        .rooms
-        .iter()
-        .filter(|r| r.kind != "none")
-        .min_by(|a, b| {
-            (a.need as f32 - team_pv)
-                .abs()
-                .total_cmp(&(b.need as f32 - team_pv).abs())
-        });
-    let Some(room) = target else {
-        log.push("! 配置里没有可用的战斗房（检查 enemies.ron）");
+    // 该打哪一波由**单局推进**决定，不再按队伍战力挑"最接近的敌人"。
+    //
+    // 这一行是整个 Demo 的转折点。原来是 `min_by(|need - team_pv|)`：
+    // 玩家变强，敌人跟着变强，于是永远势均力敌、永远不会输，也就永远没有"局"。
+    // 改成按波次取之后，敌人的强度是**固定曲线**，玩家必须真的成长才能跟上——
+    // "再打一场"终于和"刚才那场"不是同一件事。
+    let Some(wave) = session.wave().copied() else {
+        // 一局已结束却还进了战斗态：推去结束界面，不要留一个没有会话的死局。
+        next.set(AppState::RunOver);
         return;
     };
 
     // 敌人走基准向量：PV 100 = 无原型的那一组属性。敌人没有"原型"这个概念，
     // 它是按房间数值生成的，给它套原型等于凭空给它性格。
-    let model = PowerModel::new(rules.base_stats);
+    let model = PowerModel::from_rules(rules);
     let mut units = Vec::with_capacity(6 + 3);
+    let mut player_ids = Vec::with_capacity(roster.gods.len());
     let last_local_row = shape.rows_per_side().saturating_sub(1);
     let last_col = shape.cols.saturating_sub(1);
 
-    // 玩家：战力按等级倍率分摊到个人。集中度在这里变成"一个人打全场"。
-    let sum: f32 = mults.iter().sum::<f32>().max(1e-6);
+    // 玩家：逐人战力由 `god_pv` 给出（等级倍率 × 阵营共鸣 / 人数）。
+    // 集中度在这里变成"一个人打全场"。
     for (i, god) in roster.gods.iter().enumerate() {
-        let pv = team_pv * mults[i] / sum;
+        let pv = pvs[i];
         // 每尊神用自己的原型换算：**同一个 PV，不同的形状**。
         // 战士把 PV 摊成攻+血+防，法师全压在法强上——所以"6 尊神数值不同"
         // 不需要 6 套数值表，只需要 6 个原型向量。
@@ -256,10 +397,39 @@ fn begin_battle(
         // 整场不变的东西没有理由每帧重算；更重要的是这样 `combat::step` 里
         // 那些 `attacker.stats.atk_speed` 的读取一行都不用改，分流点保持只有一处。
         let standing = gear.standing_for_god(god.id);
-        let stats = tog_core::gear::apply_standing(proto.stats(pv), &standing);
+        // ① 原型属性（由这一尊的 PV 摊出来）
+        let stats = proto.stats(pv);
+        // ② 战技的**切出**：先从原型属性里扣掉战技等价的那一份，再由触发器按节拍还回来。
+        //
+        // 顺序放在装备之前是刻意的：切的是**原型的属性**，不是装备的。
+        // 反过来的话，"每 3 击 ×1.6"会把玩家花体力买来的那件装备也一起削一截，
+        // 而卡面上写的是"每 3 击"，没人会读出"顺便削弱装备"这层意思。
+        //
+        // 数值上两个乘子落在同一条腿上时乘积可交换，所以这里的选择不影响结果——
+        // 影响的是**将来**：一旦某个战技切的是别条腿（例如"铁壁"切生命），
+        // 顺序就会决定装备的收益被不被牵连。
+        let stats = match god
+            .art
+            .carve(proto.kind(), data.config.factions.arts.carve_ratio)
+        {
+            Some(cut) => cut.apply(stats),
+            None => stats,
+        };
+        // ③ 装备整场加成
+        let stats = tog_core::gear::apply_standing(stats, &standing);
+        // ④ 觉醒乘区放在**装备之后**。顺序有意义：先装备后乘区，等于"金身让你
+        // 身上的每一件装备都更值钱"；反过来（先乘后加装备）会让觉醒的收益
+        // 随装备数量被稀释，越到后期越像没觉醒。
+        let stats = if god.awake {
+            tog_core::gear::awaken(stats, session.awake_mult)
+        } else {
+            stats
+        };
+        let unit_id = u32::try_from(i).unwrap_or(0) + 1;
+        player_ids.push(unit_id);
         units.push(
             Unit::new(
-                u32::try_from(i).unwrap_or(0) + 1,
+                unit_id,
                 Side::Player,
                 god.level,
                 stats,
@@ -271,12 +441,23 @@ fn begin_battle(
             .with_damage_kind(proto.kind())
             // 触发器交给单位自己推进：触发判定读的是"这个单位第几次出手"，
             // 天生属于单位，放在 `Battle` 里就得维护一张迟早会不同步的旁表。
-            .with_gear(gear.triggers_for_god(god.id)),
+            //
+            // 战技排在装备之前：两者共用同一个计数器，下标 0 留给"这尊神自己的打法"，
+            // 装备的触发器从 1 开始。战报与量具都按下标反查，
+            // 混着排的话"这一下是哪来的"要翻两个来源。
+            .with_gear({
+                let mut t = vec![god.art.trigger()];
+                t.extend(gear.triggers_for_god(god.id));
+                t
+            }),
         );
     }
 
     // 敌方：三只，等级由自身 PV 反查，保证"神威碾压"按等级判定而不是另造字段。
-    let enemy_pv = room.pv as f32;
+    // 用 `run.enemy_pv()` 而不是 `wave.enemy_pv`：重打时敌人有折扣（"神火庇佑"），
+    // 而 `WaveSpec` 里那个是**设计强度**。取错了，重打会按原强度打，
+    // 神火就白烧了——同一个数在三个地方（面板/装配/量具）必须同源。
+    let enemy_pv = session.run.enemy_pv().unwrap_or(wave.enemy_pv) as f32;
     let per = enemy_pv / ENEMY_SEATS.len() as f32;
     let body = meshes.add(Cylinder::new(0.36, 1.3));
     let head = meshes.add(Sphere::new(0.28));
@@ -340,13 +521,11 @@ fn begin_battle(
     }
 
     log.push(format!(
-        "> 房 {} {}：我方 {:.0} 对敌 {:.0}",
-        room.room,
-        match room.kind.as_str() {
-            "boss" => "BOSS",
-            "elite" => "精英",
-            _ => "战斗",
-        },
+        "> 房 {} {} · 第 {}/{} 波：我方 {:.0} 对敌 {:.0}",
+        wave.room,
+        wave.kind.name(),
+        wave.index,
+        wave.total,
         team_pv,
         enemy_pv
     ));
@@ -367,16 +546,21 @@ fn begin_battle(
         ));
     }
     println!(
-        "开始战斗：房 {}（{}）我方 {:.0} / 敌方 {:.0}",
-        room.room, room.kind, team_pv, enemy_pv
+        "开始战斗：第 {} 波（房 {}·{}）我方 {:.0} / 敌方 {:.0}",
+        session.run.wave_no(),
+        wave.room,
+        wave.kind.name(),
+        team_pv,
+        enemy_pv
     );
 
     commands.insert_resource(BattleSession {
         battle: Battle::new(units, rules.battle),
         acc: 0.0,
-        room: room.room,
+        room: wave.room,
         enemy_pv,
         player_pv: team_pv,
+        player_ids,
     });
     phase.set(TurnPhase::Running);
 }
@@ -414,18 +598,27 @@ fn advance_battle(
     }
 }
 
-/// 战斗出结果：写战报、记账，转入结算阶段。
+/// 战斗出结果：写战报、推进单局、转入结算或结束。
+#[allow(clippy::too_many_arguments)]
 fn settle_battle(
-    session: Res<BattleSession>,
+    battle: Res<BattleSession>,
+    mut session: ResMut<crate::run::Session>,
+    mut roster: ResMut<Roster>,
+    data: Res<GameData>,
     mut log: ResMut<BattleLog>,
     mut next: ResMut<NextState<AppState>>,
+    mut stamina: ResMut<crate::cards::Stamina>,
+    mut pilot: ResMut<crate::pilot::Pilot>,
+    mut shop: ResMut<crate::cards::Shop>,
+    pool: Res<crate::cards::CardPool>,
+    mut toast: ResMut<crate::cards::Toast>,
 ) {
-    let Some(result) = session.battle.result else {
+    let Some(result) = battle.battle.result else {
         return;
     };
-    let won = session.battle.player_won();
-    let hp = session.battle.hp_ratio(Side::Player) * 100.0;
-    let secs = session.battle.elapsed;
+    let won = battle.battle.player_won();
+    let hp = battle.battle.hp_ratio(Side::Player) * 100.0;
+    let secs = battle.battle.elapsed;
 
     log.fights += 1;
     if won {
@@ -441,13 +634,13 @@ fn settle_battle(
         BattleResult::Timeout(Some(_)) => "超时判血",
     };
     // 战报要能回答"我为什么输"：谁挨得最重，比一句"失败"有用
-    let (victim, dmg) = heaviest_hit(&session.battle.log);
+    let (victim, dmg) = heaviest_hit(&battle.battle.log);
     log.push(format!(
         "{} 房 {} · {} · {:.1}s · 血线 {:.0}% · 最重一击 {:.0} 打在单位 {}",
         // 不用 ✔ / ✖ / ▶：U+2714 这一类会被系统按彩色 emoji 渲染，
         // 一块蓝底白勾贴在深色面板上非常刺眼。ASCII 记号没有这个问题。
         if won { "[胜]" } else { "[败]" },
-        session.room,
+        battle.room,
         how,
         secs,
         hp,
@@ -458,7 +651,7 @@ fn settle_battle(
     // 装备触发次数。条件效果的强度全靠"一局触发几次"，而这个数在战报里
     // 看不到的话，玩家只会觉得"这件装备好像有点用"——
     // 那和"它其实一次没触发"是两种完全不同的体验，长得却一模一样。
-    let procs: u32 = session
+    let procs: u32 = battle
         .battle
         .units
         .iter()
@@ -468,16 +661,135 @@ fn settle_battle(
     if procs > 0 {
         log.push(format!("> 装备触发 {procs} 次"));
     }
+
+    // 金身也要留一笔。觉醒是这一局最重的正反馈，而它的表现只有一块金冠和
+    // 一条四秒就消失的提示——不留进战报，玩家事后只能记得"好像闪过一下"。
+    let awake = roster.book.awake_count();
+    if awake > 0 {
+        log.push(format!("> 金身 {awake} 尊"));
+    }
+
+    // ── 推进单局 ──
+    //
+    // 顺序不能反：先 settle 拿到新等级，再把等级写进阵容。
+    // 反过来会让"这一波刚涨的等级"晚一波才生效，而玩家在战报上看到的是
+    // 新等级、下一场打的却是旧数值——最难受的一类不一致。
+    let step = session.run.settle(won);
+    crate::run::apply_levels(&mut roster, &session, &data.rules);
+
+    if step.faith_gained > 0 {
+        let lv = session.run.level();
+        let mut line = format!(
+            "> 香火 +{} · 全队 Lv{lv} ×{:.2}",
+            step.faith_gained,
+            data.rules.level.mult(lv)
+        );
+        if step.leveled_up() {
+            line.push_str(&format!("（+{} 级）", step.level_after - step.level_before));
+        }
+        log.push(line);
+    }
+    if let Some(room) = step.room_cleared {
+        log.push(format!("> 房 {room} 清空"));
+    }
+
     // 控制台也打一行。截图里看得到战报，但无头环境（`TOG_AUTOBATTLE` +
     // `TOG_AUTO_EQUIP` 的对照实验）里没有眼睛，只有 stdout——
     // "穿了装备的那场血线更高"这个结论必须能被 diff 出来。
     println!(
-        "战斗结果：{} 房 {} · {how} · 血线 {hp:.0}% · 装备触发 {procs} 次",
+        "战斗结果：{} 第 {} 波 · {how} · 血线 {hp:.0}% · 装备触发 {procs} 次 · 香火 {} · 全队 Lv{}",
         if won { "[胜]" } else { "[败]" },
-        session.room
+        session.run.cleared_waves(),
+        session.run.faith(),
+        session.run.level()
     );
 
-    next.set(AppState::Reward);
+    // ── 输了但还有神火：烧一点，退回本房第一波重打 ──
+    //
+    // 这一支**不能**走 Reward：结算页的全部内容都是"这一波换来了什么"，
+    // 而输掉的这一波什么都换不来（香火 0、等级不动）。让玩家在读空战报的
+    // 结算页上按一次空格，等于多收一次过路费。
+    if step.retried {
+        let room = battle.room;
+        let left = step.flame_left;
+        log.push(format!(
+            "[败] 房 {room} · 神火 -1（剩 {left}）· 退回本房第 1 波"
+        ));
+
+        // 首次失败补满体力，每局一次。
+        //
+        // 这不是"安慰奖"，是**翻盘手段**：重打若只是重复挨同一顿打，
+        // 神火就只是把死亡延后了 3 次。补满的那一次让玩家能真的改阵容
+        // （多买 3 张、多合一次），"我上次输在哪"才有机会被推翻。
+        //
+        // 只给一次同样重要：给两次就变成"故意输换体力"的最优解——
+        // 输一波 = 少一波香火，但那一波本来也打不赢，于是刷体力永远划算。
+        let had_rally = session.rallied;
+        if !had_rally {
+            session.rallied = true;
+        }
+        let r = crate::cards::start_round(
+            &mut stamina,
+            &mut pilot,
+            &mut shop,
+            pool.cards(),
+            &roster,
+            &data.config,
+            !had_rally,
+        );
+
+        if r.refilled {
+            toast.warn(format!(
+                "背水：体力补满（本局仅此一次）· 神火 -1（剩 {left}）"
+            ));
+        } else if r.gained > 0 {
+            toast.warn(format!(
+                "神火 -1（剩 {left}）· 体力 +{} · 退回房 {room} 第 1 波",
+                r.gained
+            ));
+        } else {
+            toast.warn(format!("神火 -1（剩 {left}）· 退回房 {room} 第 1 波重打"));
+        }
+        println!(
+            "重打{}：房 {room} 第 1 波 · 神火剩 {left} · 体力 {} / {} · 香火 {} · 全队 Lv{}",
+            // 背水那一次必须标出来：自动跑时体力本来就常满，
+            // "12 / 12"在两次重打里长得一模一样，而"那一次是补满，之后只 +3"
+            // 正是这条规则的核心。不标，验证就只能靠读代码。
+            if r.refilled {
+                "（背水·体力补满）"
+            } else {
+                ""
+            },
+            stamina.current,
+            stamina.max,
+            session.run.faith(),
+            session.run.level()
+        );
+        next.set(AppState::Ready);
+        return;
+    }
+
+    match step.outcome {
+        Outcome::Playing => next.set(AppState::Reward),
+        Outcome::Cleared | Outcome::Defeated => {
+            log.push(match step.outcome {
+                Outcome::Cleared => "=== 通关：幕一全清 ===".to_string(),
+                _ => format!(
+                    "=== 止步：第 {} 波（房 {}）· 按 R 重开 ===",
+                    session.run.cleared_waves() + 1,
+                    battle.room
+                ),
+            });
+            println!(
+                "一局结束：{}",
+                match step.outcome {
+                    Outcome::Cleared => "通关",
+                    _ => "止步",
+                }
+            );
+            next.set(AppState::RunOver);
+        }
+    }
 }
 
 /// 战报里挑出最重的一击。返回 `(受击单位 id, 伤害)`。

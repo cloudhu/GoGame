@@ -278,6 +278,21 @@ impl GearPool {
         entry.wearer.take()
     }
 
+    /// 卸下全部装备，返回卸下的件数。
+    ///
+    /// 重开一局时用。**不能靠"重建 `GearPool`"来达到同样效果**：
+    /// 重建会把库存也重置成初始状态，而玩家这一局里已经打造的进度
+    /// （将来会有铸造）不该因为重开而被悄悄抹掉。卸下 ≠ 清空库存。
+    pub fn unequip_all(&mut self) -> usize {
+        let mut n = 0;
+        for entry in &mut self.entries {
+            if entry.wearer.take().is_some() {
+                n += 1;
+            }
+        }
+        n
+    }
+
     /// 把库存里前 `n` 件穿给阵容里前 `n` 尊。
     ///
     /// 供 `TOG_AUTO_EQUIP` 用：无头环境里按不了 `G` 键，而"穿了装备的战斗"
@@ -484,6 +499,10 @@ mod tests {
             },
             proto,
             level: 1,
+            merges: 0,
+            awake: false,
+            rank: 1,
+            art: tog_core::Art::Cleave,
             row: 0,
             col: u8::try_from(id).unwrap_or(0),
         }

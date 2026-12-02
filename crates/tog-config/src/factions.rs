@@ -31,6 +31,10 @@ pub struct FactionsFile {
     pub drop_pacing: DropPacingCfg,
     /// 阵营锁定参数。
     pub faction_lock: FactionLockCfg,
+    /// 阵营共鸣：同阵营凑够几尊给多少战力。
+    pub resonance: ResonanceCfg,
+    /// 战技的兑现率补偿。
+    pub arts: ArtsCfg,
 }
 
 impl FactionsFile {
@@ -123,8 +127,49 @@ pub struct GodCfg {
     ///
     /// 阶位决定**能不能刷到**，不决定强弱：价格一律 3 体力（`docs/16 §4.1`）。
     pub rank: u8,
+    /// 战技：这尊神"什么时候来一下"（`tog_core::Art`）。
+    ///
+    /// 也是**必填**，理由与 `proto` 相同。它进战斗，是"32 尊神只有 6 种打法"
+    /// 那个缺陷的补丁：没有它，同阶同原型的两尊神在战斗里逐位可互换。
+    ///
+    /// 配置里只写一个枚举名，触发条件与效果由 `tog_core::art` 的表给出；
+    /// 切出多少属性由 `Art::carve` 现场算——**不在这里写数字**，
+    /// 否则改一处触发参数就得记得改另一处切出量。
+    pub art: ArtCfg,
     /// 机制说明。
     pub note: String,
+}
+
+/// 战技的配置侧镜像（`tog-core` 不依赖 serde，所以枚举各写一份）。
+///
+/// 两侧的映射在 [`ArtCfg::to_art`] 里一次写死：`match` 是穷尽的，
+/// 加一门战技时两边都会编译报错，不会出现"配置认、运行时认不出来"的中间态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum ArtCfg {
+    /// 疾风。
+    Swift,
+    /// 破军。
+    Cleave,
+    /// 蓄势。
+    Charge,
+    /// 铁壁。
+    Bulwark,
+    /// 背水。
+    LastStand,
+}
+
+impl ArtCfg {
+    /// 折成规则层的战技。
+    #[must_use]
+    pub fn to_art(self) -> tog_core::Art {
+        match self {
+            Self::Swift => tog_core::Art::Swift,
+            Self::Cleave => tog_core::Art::Cleave,
+            Self::Charge => tog_core::Art::Charge,
+            Self::Bulwark => tog_core::Art::Bulwark,
+            Self::LastStand => tog_core::Art::LastStand,
+        }
+    }
 }
 
 /// 乘法维度。
@@ -400,4 +445,38 @@ pub struct FactionLockCfg {
     pub universal_tags: Vec<String>,
     /// 是否压制通用词条。
     pub lock_common: bool,
+}
+
+/// 战技的兑现率补偿。
+///
+/// 战技的收益是"从原型属性里切出来的一份"，切多少按 [`tog_core::gear::price`]
+/// 的等价折算——**那是无限次出手的等价**。一场波次战斗只打 5–10 下，
+/// 兑现率达不到 100%，所以实际只切 `carve_ratio × 等价量`。
+///
+/// 这个数**不能拍**：它由 `tog-sim run` 的【P0 三件套】一节反解，
+/// 判据是"加战技那一行的最低血线相对基线漂移 ≤ 5pp"。
+/// 改任何一门战技的触发参数（每 N 击、阈值、倍率），兑现率都会变，
+/// 那时必须重跑量具重解这个数——`check_factions` 只保证它在合理区间内。
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct ArtsCfg {
+    /// 切出量乘以这个比例。`1.0` = 不做补偿（账面严格为零）。
+    pub carve_ratio: f32,
+}
+
+/// 阵营共鸣：同一阵营凑够 `threshold` 尊，该阵营每尊神战力 ×`1 + pct`。
+///
+/// # 为什么是一条全局规则，不是每阵营一份
+///
+/// 每阵营一份会立刻撞上"属性分腿"的洞：法师的 `atk` 是 0、战士的 `crit_rate` 是 0，
+/// 把"儒 = 防御 +10%"写在配置里，落到法师身上就是一个乘 1.1 仍是 0 的空操作。
+/// 战力倍率没有这个洞（见 `tog_core::run::resonance_mult`）。
+///
+/// 八阵营的性格差异留给**流派与阵营机制**——那是另一层的事，
+/// 现在把性格写进共鸣，只会得到一个"看起来有性格、实际只有一条腿"的假差异。
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct ResonanceCfg {
+    /// 触发所需同阵营尊数。必须 ≥ 2：写 1 等于给全队加成。
+    pub threshold: u8,
+    /// 战力加成比例，`0.10` 表示 +10%。
+    pub pct: f32,
 }

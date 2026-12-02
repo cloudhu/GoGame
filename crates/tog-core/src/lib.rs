@@ -1,4 +1,4 @@
-//! 万神黄昏 · 核心规则层。
+//! 水浒108 · 核心规则层。
 //!
 //! # 分层原则
 //! 这个 crate **不依赖 Bevy，也不依赖任何外部 crate**。
@@ -26,19 +26,24 @@
 //! - [`pilot`]：棋手 1–6 级的经验与天赋抽取（不含数值，曲线由配置注入）
 //! - [`shop`]：商店抽取（阶位 → 类别 → 内容），随机源由调用方注入
 //! - [`gear`]：装备运行时（整场加成 + 条件触发），把"每 N 次攻击"变成引擎执行的东西
+//! - [`arts`]：战技（每尊神自带的一门条件触发），把"32 尊神只有 6 种打法"补上第三样东西
+//! - [`run`]：单局推进（房 → 波 → 香火 → 全队等级），把"再打一场"变成"打到下一房"
 
 #![forbid(unsafe_code)]
 // 模块与公开类型均有文档；字段级 missing_docs 在原型阶段只会淹没真实警告，
 // 故不开启。等 API 面稳定、准备对外复用时可重新打开。
 
+pub mod arts;
 pub mod combat;
 pub mod gear;
 pub mod level;
 pub mod pilot;
 pub mod power;
 pub mod rules;
+pub mod run;
 pub mod shop;
 
+pub use arts::Art;
 pub use combat::{
     Battle, BattleEvent, BattleResult, BattleRules, BoardPos, Crushing, DamageKind, Mitigation,
     Side, Stats, Unit,
@@ -50,4 +55,5 @@ pub use level::{
 pub use pilot::{Draft, LevelUp, MAX_LEVEL, PilotError, PilotProgress};
 pub use power::PowerModel;
 pub use rules::Rules;
+pub use run::{Outcome, RoomKind, Run, RunError, Step, WaveSpec, resonance_mult};
 pub use shop::{CardKind, Picked, PityCfg, PityStreak, Request, ShopTable, Source};

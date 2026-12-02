@@ -1,6 +1,6 @@
 @echo off
 rem ============================================================
-rem  Twilight of Pantheons - one-click dev launcher
+rem  Water Margin 108 - one-click dev launcher
 rem  All text is ASCII on purpose: cmd.exe decodes .bat with the
 rem  system code page (GBK on zh-CN), so non-ASCII text garbles.
 rem  Chinese documentation lives in README.md.
@@ -30,11 +30,13 @@ echo   [6]  Format check
 echo   [7]  Validate RON config (python)
 echo   [8]  Battle sim - 8 archetypes x 1000 runs
 echo   [9]  Open screenshots folder
+echo   [A]  Attribute snapshot (6 prototypes x level x party size)
+echo   [P]  Party dissection (same PV split across n units)
 echo   [0]  Exit
 echo  ============================================================
 echo.
 set "SEL="
-set /p "SEL=Select [0-9]: "
+set /p "SEL=Select [0-9 / A / P]: "
 
 :DISPATCH
 if "%SEL%"=="1" goto LAUNCH
@@ -46,6 +48,8 @@ if "%SEL%"=="6" goto FMT
 if "%SEL%"=="7" goto VALIDATE
 if "%SEL%"=="8" goto SIM
 if "%SEL%"=="9" goto FOLDER
+if /i "%SEL%"=="A" goto CURVE
+if /i "%SEL%"=="P" goto UNITS
 if "%SEL%"=="0" goto END
 echo  Invalid selection.
 timeout /t 2 >nul
@@ -60,6 +64,11 @@ set "TOG_AUTOBATTLE="
 set "TOG_AUTOFLOW="
 set "TOG_SHOP="
 set "TOG_DEMO_HAND="
+set "TOG_SIM_INPUT="
+set "TOG_AUTOPLAY="
+set "TOG_AUTO_DEPLOY="
+set "TOG_AUTO_DEPLOY_MAX="
+set "TOG_AUTO_RESTART="
 goto :eof
 
 :NEED_CARGO
@@ -108,11 +117,14 @@ echo   [3]  ui_hand8.png    8 cards, folded hand
 echo   [4]  ui_battle.png   crossing the river
 echo   [5]  ui_round2.png   auto flow into next round
 echo   [6]  deploy_start.png  fresh run: 3 gods, 2 cards
+echo   [7]  start_fresh.png   real start: empty board, 3 cards
+echo   [8]  start_battle.png  after clicking the Battle button
+echo   [9]  start_retry.png   lost a wave, retrying (flame 2/3)
 echo   [0]  Back
 echo  ------------------------------------------------------------
 echo.
 set "SEL="
-set /p "SEL=Select [0-5]: "
+set /p "SEL=Select [0-9]: "
 
 if "%SEL%"=="0" goto MENU
 if "%SEL%"=="1" goto CAP_READY
@@ -121,6 +133,9 @@ if "%SEL%"=="3" goto CAP_HAND8
 if "%SEL%"=="4" goto CAP_BATTLE
 if "%SEL%"=="5" goto CAP_ROUND2
 if "%SEL%"=="6" goto CAP_DEPLOY
+if "%SEL%"=="7" goto CAP_START
+if "%SEL%"=="8" goto CAP_START_BATTLE
+if "%SEL%"=="9" goto CAP_START_RETRY
 echo  Invalid selection.
 timeout /t 2 >nul
 goto CAPTURE_MENU
@@ -176,6 +191,37 @@ set "TOG_CAPTURE=screenshots/deploy_start.png"
 set "TOG_CAPTURE_DELAY=3.0"
 goto DO_CAPTURE
 
+rem Real starting state of the playable build: Lv1, 0 faith, empty board.
+:CAP_START
+call :CLEAR_ENV
+call :NEED_CARGO
+set "TOG_CAPTURE=screenshots/start_fresh.png"
+set "TOG_CAPTURE_DELAY=3.0"
+goto DO_CAPTURE
+
+rem The script plays 3 cards, merges, then clicks the Battle button.
+rem Delay 5.0s lands mid-fight; 8.0s onward is already the post-battle screen.
+:CAP_START_BATTLE
+call :CLEAR_ENV
+call :NEED_CARGO
+set "TOG_SIM_INPUT=battle"
+set "TOG_CAPTURE=screenshots/start_battle.png"
+set "TOG_CAPTURE_DELAY=5.0"
+goto DO_CAPTURE
+
+rem Deploy only ONE god so the BOSS wave is lost, then retry it.
+rem At 85s the retry fight is running: enemy 301 -> 255, flame 2/3.
+:CAP_START_RETRY
+call :CLEAR_ENV
+call :NEED_CARGO
+set "TOG_AUTO_DEPLOY=1"
+set "TOG_AUTO_DEPLOY_MAX=1"
+set "TOG_AUTOPLAY=1"
+set "TOG_AUTOFLOW=1"
+set "TOG_CAPTURE=screenshots/start_retry.png"
+set "TOG_CAPTURE_DELAY=85"
+goto DO_CAPTURE
+
 :DO_CAPTURE
 if not exist screenshots mkdir screenshots
 echo.
@@ -227,6 +273,28 @@ echo  verify_config exit code: !ERRORLEVEL!
 python tools/verify_factions.py
 echo.
 echo  verify_factions exit code: !ERRORLEVEL!.
+pause
+goto MENU
+
+:CURVE
+call :NEED_CARGO
+echo.
+echo  Attribute snapshot: are stats conserved when the same PV is split
+echo  across more units? Does any prototype hit the mitigation cap?
+cargo run --release -p tog-sim -- curve
+echo.
+echo  Sim exited with code !ERRORLEVEL!.
+pause
+goto MENU
+
+:UNITS
+call :NEED_CARGO
+echo.
+echo  Party dissection: three tables (same prototype x n / swap composition /
+echo  swap seating). Answers why "fewer units" could out-fight "more units".
+cargo run --release -p tog-sim -- units
+echo.
+echo  Sim exited with code !ERRORLEVEL!.
 pause
 goto MENU
 

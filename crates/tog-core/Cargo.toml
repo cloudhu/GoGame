@@ -3,7 +3,7 @@ name = "tog-core"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.97.1"
-description = "万神黄昏核心规则层：等级、战斗、房间。零外部依赖，可秒级单测。"
+description = "水浒108 核心规则层：等级、战斗、房间。零外部依赖，可秒级单测。"
 license = "MIT OR Apache-2.0"
 publish = false
 

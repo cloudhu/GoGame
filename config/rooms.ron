@@ -31,6 +31,23 @@
             why_choose: "打穿战力墙、拿质变件",
             miss_out: "缺质变件",
         ),
+        // BOSS 房：三幕的位次 5 都是它。
+        //
+        // 【这一条曾缺失】`acts` 的 slot 5 写着 `fixed: "boss"`，而 `room_types`
+        // 里根本没有 `boss` 这一项 —— 也就是说推进图引用了一个不存在的房型。
+        // 它一直没被发现，因为在这之前没有任何代码把 `acts` 真的展开成波次：
+        // 配置读得进来、校验也过，**只有装配时才会撞上**。
+        // 经济的 `faith.room_rewards.boss: 1500` 早就为它留了位置。
+        (
+            id: "boss",
+            name: "BOSS 房",
+            waves: 1,
+            decision_type: None,
+            grants: [],
+            reward: (faith: 1500, forge_stones: 0, essence_mult: 3.0),
+            why_choose: "必打的墙，跨过去才能进下一幕",
+            miss_out: "无（固定位次，没有不选的余地）",
+        ),
         (
             id: "event",
             name: "事件房",

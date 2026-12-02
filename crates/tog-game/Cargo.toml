@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "万神黄昏 · Bevy 表现层"
+description = "水浒108 · Bevy 表现层"
 
 [dependencies]
 # 两个默认关闭、但本项目必须开的特性：

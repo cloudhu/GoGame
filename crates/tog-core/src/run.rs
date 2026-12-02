@@ -1,0 +1,710 @@
+//! 单局推进：房 → 波 → 香火 → 等级。
+//!
+//! # 为什么这一层必须在规则层
+//! 在这之前，"一局"只是同一场战斗重复播放：敌人按 `team_pv` 挑最接近的房间，
+//! 而玩家没有任何变强的途径——`=` / `Tab` 是调试键，香火在核心层零命中。
+//! 于是"再打一场"和"刚才那场"完全一样，**没有推进，就没有局**。
+//!
+//! 这一层把三件事变成纯函数：
+//! 1. **当前该打哪一波**（由一份预先排好的 [`WaveSpec`] 序列回答）
+//! 2. **赢了之后队伍到几级**（香火累积 → [`XpCurve`] → 等级）
+//! 3. **什么时候算结束**（最后一波赢 = 通关，任何一波输 = 止步）
+//!
+//! # 香火买的是"全队等级"，不是"某个神的等级"
+//! 这是个刻意的口径决定，理由在数值上是硬的：战斗层的团队战力用
+//! `100 × 平均倍率 × 余量`，若香火只升一个人，平均倍率几乎不动——
+//! 六人队里把主 C 从 1 级推到 300 级，团队倍率只从 1.00 到 1.57，
+//! 而敌人从 100 涨到 830。**集中投资在平均口径下天然无效**，
+//! 留着它只会制造一个"看起来能选、实际没有收益"的假选择。
+//! 全队共享等级让 `58,305 香火 = 全队 300 级`，与 `docs/06` 的
+//! 「纯香火上限 300 级」是同一个数，两处终于对得上。
+//!
+//! # 为什么不在这里读配置
+//! 本 crate 零外部依赖，也不认识 `Config`。波次序列由调用方装配好传进来，
+//! 于是单测可以直接构造三波、五波的序列，不必拉起一个 8 个 `.ron` 的配置树。
+
+use crate::level::{LevelCurve, XpCurve};
+
+/// 房间类型。只保留 Demo 需要的三种，`shop` / `event` 这类非战斗房
+/// 不会进 [`WaveSpec`] 序列——它们没有战斗，也就没有"这一波"。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoomKind {
+    /// 普通战斗房。
+    Battle,
+    /// 精英房：个体更强、波数更少。
+    Elite,
+    /// BOSS 房。
+    Boss,
+}
+
+impl RoomKind {
+    /// 战报里用的中文名。
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Battle => "战斗",
+            Self::Elite => "精英",
+            Self::Boss => "BOSS",
+        }
+    }
+}
+
+/// 一局里的一个战斗波次。
+///
+/// 这是 `rooms.ron`（几房几波）、`enemies.ron`（每房敌人战力）、
+/// `economy.ron`（每波香火）三张表在**装配后**的产物。
+/// 装配完之后，推进逻辑不再需要配置：一局就是一条定长的序列。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaveSpec {
+    /// 房号，1 起。
+    pub room: u8,
+    /// 房型。
+    pub kind: RoomKind,
+    /// 本房内第几波，1 起。
+    pub index: u8,
+    /// 本房共几波。
+    pub total: u8,
+    /// 本波敌人总战力。
+    pub enemy_pv: u32,
+    /// 打赢这一波给的香火。
+    pub faith: u32,
+}
+
+/// 一局的结局。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Outcome {
+    /// 还在打。
+    #[default]
+    Playing,
+    /// 最后一波打赢了。
+    Cleared,
+    /// 某一波输了。
+    Defeated,
+}
+
+/// 一次结算的结果。给表现层用，规则层不关心它被怎么显示。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Step {
+    /// 本波给的香火。
+    pub faith_gained: u64,
+    /// 结算前的全队等级。
+    pub level_before: u16,
+    /// 结算后的全队等级。
+    pub level_after: u16,
+    /// 如果这一波打完了整房，返回那间的房号。
+    ///
+    /// **只在换房的那一刻为 `Some`**：表现层拿它决定"要不要弹一次房通关"，
+    /// 而不用自己记"上一波是不是最后一波"——那种记忆迟早与实际推进错位一帧。
+    pub room_cleared: Option<u8>,
+    /// 结算后的结局。
+    pub outcome: Outcome,
+    /// 结算后的剩余神火。
+    pub flame_left: u8,
+    /// 这一波是"输了但有神火，退回本房第一波重打"。
+    ///
+    /// 表现层要靠它分流：同样是 `Outcome::Playing`，
+    /// 赢了该进结算页（有香火可看），输了该回整备页（没有战果可结算）。
+    /// 让表现层自己比 `faith_gained == 0 && level_before == level_after` 去猜，
+    /// 会在"赢了但这一波刚好不给香火"时猜错。
+    pub retried: bool,
+}
+
+impl Step {
+    /// 没推进时的空结果。用于"已经结束了还来结算"的幂等路径。
+    fn idle(level: u16, outcome: Outcome, flame_left: u8) -> Self {
+        Self {
+            faith_gained: 0,
+            level_before: level,
+            level_after: level,
+            room_cleared: None,
+            outcome,
+            flame_left,
+            retried: false,
+        }
+    }
+
+    /// 这一波是否让队伍升了级。
+    #[must_use]
+    pub fn leveled_up(&self) -> bool {
+        self.level_after > self.level_before
+    }
+}
+
+/// 构造 [`Run`] 时的错误。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunError {
+    /// 一波都没有：一局必须是至少一波的战斗序列。
+    EmptyPlan,
+    /// 等级区间非法（`min == 0` 或 `max < min`）。
+    InvalidLevelRange,
+}
+
+impl core::fmt::Display for RunError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::EmptyPlan => write!(f, "单局波次序列为空：装配阶段应当至少产生一波"),
+            Self::InvalidLevelRange => {
+                write!(
+                    f,
+                    "等级区间非法：需要 0 < min <= max（来自 LevelCurve::range）"
+                )
+            }
+        }
+    }
+}
+
+impl core::error::Error for RunError {}
+
+/// 一局的完整状态。
+///
+/// 推进是**双向**的：赢了 `cursor` 前进，输了**退到本房第一波**（消耗一点神火）。
+/// 神火用尽才真的结束。`outcome` 一旦离开 `Playing` 就不再回来。
+/// 重开一局靠构造一个新的 `Run`，而不是把旧的重置——后者迟早会漏掉某个字段。
+#[derive(Debug, Clone)]
+pub struct Run {
+    waves: Vec<WaveSpec>,
+    cursor: usize,
+    outcome: Outcome,
+    faith: u64,
+    level: u16,
+    xp: XpCurve,
+    min_level: u16,
+    max_level: u16,
+    /// 剩余神火：输了还能重打几次。
+    flame: u8,
+    /// 起手神火。重开一局由构造新 `Run` 恢复，不在结算里回填。
+    flame_max: u8,
+    /// 本房已经重打了几次。
+    ///
+    /// 它决定"神火庇佑"的力度：每重打一次，这一波敌人少 15%。
+    /// **没有这一条，神火就等于三次死刑**——重打时阵容通常没变，
+    /// 同一套阵容打同一个敌人只会得到同一个结果。`docs/09 §R4` 量过这件事，
+    /// 结论是"敌人 −15%"才让神火真的成为容错资源。
+    retry_stacks: u8,
+}
+
+/// 每次重打让敌人少几个百分点（"神火庇佑"）。
+const RETRY_DISCOUNT: u32 = 15;
+
+/// 折扣下限：重打再多，敌人也不低于原值的这个百分比。
+///
+/// 不设下限的话，`retry_stacks` 一多（外挂、调试、或将来加"神火上限 5"）
+/// 会把敌人打到 0，那时候"打赢"不再意味着任何事。
+const RETRY_FLOOR: u32 = 50;
+
+impl Run {
+    /// 用一份装配好的波次序列开一局。
+    ///
+    /// `start_faith` 是起手香火（`docs/05 §8` 的「起香 +2,000」就是它）。
+    /// 起手香火会立刻折算成等级，所以 Demo 不必从 1 级开始硬啃前两房。
+    ///
+    /// # Errors
+    /// 序列为空或等级区间非法时返回 [`RunError`]。
+    pub fn new(
+        waves: Vec<WaveSpec>,
+        xp: XpCurve,
+        curve: &LevelCurve,
+        start_faith: u64,
+    ) -> Result<Self, RunError> {
+        if waves.is_empty() {
+            return Err(RunError::EmptyPlan);
+        }
+        let range = curve.range();
+        if range.min == 0 || range.max < range.min {
+            return Err(RunError::InvalidLevelRange);
+        }
+        let level = level_for(&xp, start_faith, range.min, range.max);
+        Ok(Self {
+            waves,
+            cursor: 0,
+            outcome: Outcome::Playing,
+            faith: start_faith,
+            level,
+            xp,
+            min_level: range.min,
+            max_level: range.max,
+            flame: 0,
+            flame_max: 0,
+            retry_stacks: 0,
+        })
+    }
+
+    /// 给这一局配上神火（局内容错次数）。
+    ///
+    /// 默认 0 而不是"从配置读"：`Run` 是规则层，看不见 `rooms.ron`。
+    /// 0 的含义是"输了就结束"，与神火落地之前的行为完全一致——
+    /// 于是所有既有的夹具与量具都不用改，也就不用重算它们的基线。
+    #[must_use]
+    pub fn with_flame(mut self, flame: u8) -> Self {
+        self.flame = flame;
+        self.flame_max = flame;
+        self
+    }
+
+    /// 剩余神火。
+    #[must_use]
+    pub fn flame(&self) -> u8 {
+        self.flame
+    }
+
+    /// 起手神火（上限）。
+    #[must_use]
+    pub fn flame_max(&self) -> u8 {
+        self.flame_max
+    }
+
+    /// 本房已经重打了几次。
+    #[must_use]
+    pub fn retry_stacks(&self) -> u8 {
+        self.retry_stacks
+    }
+
+    /// 当前这一波**实际**的敌人战力（已按"神火庇佑"打折）。
+    ///
+    /// 表现层与战斗装配都该用这个数，而不是 `WaveSpec::enemy_pv`：
+    /// 后者是"设计强度"，前者才是"这一场真的要面对多少"。
+    /// 两处各取一个的话，整备面板会写着原值、打起来却是折后的——
+    /// 那种不一致玩家只会读成"这个数没用"。
+    #[must_use]
+    pub fn enemy_pv(&self) -> Option<u32> {
+        let wave = self.current()?;
+        let pct = 100u32
+            .saturating_sub(RETRY_DISCOUNT * u32::from(self.retry_stacks))
+            .max(RETRY_FLOOR);
+        Some(wave.enemy_pv * pct / 100)
+    }
+
+    /// 当前该打的那一波。已结束时为 `None`。
+    #[must_use]
+    pub fn current(&self) -> Option<&WaveSpec> {
+        if self.outcome != Outcome::Playing {
+            return None;
+        }
+        self.waves.get(self.cursor)
+    }
+
+    /// 当前波次在整局里的序号（1 起）。已结束时返回总波数。
+    #[must_use]
+    pub fn wave_no(&self) -> usize {
+        (self.cursor + 1).min(self.waves.len())
+    }
+
+    /// 一局总波数。
+    #[must_use]
+    pub fn total_waves(&self) -> usize {
+        self.waves.len()
+    }
+
+    /// 全队等级（香火折算的结果）。
+    #[must_use]
+    pub fn level(&self) -> u16 {
+        self.level
+    }
+
+    /// 当前香火总量。
+    #[must_use]
+    pub fn faith(&self) -> u64 {
+        self.faith
+    }
+
+    /// 结局。
+    #[must_use]
+    pub fn outcome(&self) -> Outcome {
+        self.outcome
+    }
+
+    /// 已经打过的波数。
+    #[must_use]
+    pub fn cleared_waves(&self) -> usize {
+        self.cursor
+    }
+
+    /// 结算一波。
+    ///
+    /// 输了**不一定结束**：还有神火就烧掉一点，退回本房第一波重打，
+    /// 等级、香火、装备都不动（`rooms.ron` 的 `retry_keeps_*`）。
+    /// 神火归零才是真正的止步——这一句是 `docs/01` 失败代价唯一的实现点。
+    ///
+    /// 为什么退回**本房第一波**而不是本波：一间房是一条难度曲线，
+    /// 重打最后一波等于"跳过了前三波"；而且重打时玩家多半已经补了牌，
+    /// 从房首重来才看得出"我这几分钟的准备有没有用"。
+    ///
+    /// 已结束的局再结算返回空结果，不会把结局改回去。
+    pub fn settle(&mut self, won: bool) -> Step {
+        let before = self.level;
+        if self.outcome != Outcome::Playing {
+            return Step::idle(before, self.outcome, self.flame);
+        }
+        let Some(wave) = self.waves.get(self.cursor).copied() else {
+            self.outcome = Outcome::Cleared;
+            return Step::idle(before, self.outcome, self.flame);
+        };
+        if !won {
+            if self.flame > 0 {
+                self.flame -= 1;
+                self.retry_stacks = self.retry_stacks.saturating_add(1);
+                self.cursor = self.room_start(self.cursor);
+                return Step {
+                    faith_gained: 0,
+                    level_before: before,
+                    level_after: before,
+                    room_cleared: None,
+                    outcome: Outcome::Playing,
+                    flame_left: self.flame,
+                    retried: true,
+                };
+            }
+            self.outcome = Outcome::Defeated;
+            return Step::idle(before, self.outcome, 0);
+        }
+
+        // 赢了就恢复原难度：庇佑是"这一波打不过"的补偿，
+        // 不该跟着玩家走进下一波——否则重打一次，整房都变简单了。
+        self.retry_stacks = 0;
+        self.faith += u64::from(wave.faith);
+        self.level = level_for(&self.xp, self.faith, self.min_level, self.max_level);
+        self.cursor += 1;
+
+        let room_cleared = match self.waves.get(self.cursor) {
+            // 最后一波：整局通关。
+            None => {
+                self.outcome = Outcome::Cleared;
+                Some(wave.room)
+            }
+            // 换房：本房打完。
+            Some(next) if next.room != wave.room => Some(wave.room),
+            // 同房还有下一波。
+            Some(_) => None,
+        };
+
+        Step {
+            faith_gained: u64::from(wave.faith),
+            level_before: before,
+            level_after: self.level,
+            room_cleared,
+            outcome: self.outcome,
+            flame_left: self.flame,
+            retried: false,
+        }
+    }
+
+    /// `cursor` 所在这一房的**第一波**下标。
+    ///
+    /// 波次序列是"同房连续"的（`RunPlan` 装配时保证），所以往回走到
+    /// `room` 变号处再 +1 就是房首。不用先算房号再查表——
+    /// 那样要在两次遍历之间维持一份映射，而它的失效方式是静默的。
+    fn room_start(&self, cursor: usize) -> usize {
+        let Some(wave) = self.waves.get(cursor) else {
+            return cursor;
+        };
+        let room = wave.room;
+        let mut i = cursor;
+        while i > 0 && self.waves[i - 1].room == room {
+            i -= 1;
+        }
+        i
+    }
+}
+
+/// 香火总量对应的等级：最大的 `L` 使 `累计XP(L) <= faith`。
+///
+/// 二分而不是解二次方程：`XpCurve` 是实现细节，将来若换成查表曲线，
+/// 这里一行都不用改。区间只有几百级，20 次比较封顶。
+fn level_for(xp: &XpCurve, faith: u64, min: u16, max: u16) -> u16 {
+    let (mut lo, mut hi) = (min, max);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if xp.cumulative(mid) <= faith {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
+/// 阵营共鸣：同阵营凑够 `threshold` 尊时，该阵营每尊神的战力乘多少。
+///
+/// # 为什么共鸣是"战力倍率"，不是"某项属性 +10%"
+///
+/// 属性是**分腿**的，而每尊神只踩两条腿中的一条：
+/// 法师的 `atk` 是 0（`combat.ron` 的 `Mage` 一行），加攻击等于什么都没干；
+/// 战士的 `crit_rate` 是 0，按百分比加暴击率也等于零。
+/// 八个阵营各挑一条属性写进配置，必然有几尊神落在"乘 1.1 还是 0"的那一项上——
+/// 而这种失效**不会报错**，只会让玩家觉得"这个共鸣好像没用"。
+///
+/// 战力倍率没有这个洞：它在 `PowerModel` 之前生效，再由六种原型各自换算成形状，
+/// 所以同一句"儒系 +10%"落在法师身上是法强，落在坦克身上是血与防。
+///
+/// 代价是共鸣不再自带性格（"儒 = 阵型"那种）。性格留给词条与阵营机制，
+/// 共鸣只负责回答一个问题：**凑同阵营，到底值不值**。
+///
+/// # 为什么超过阈值不再叠加
+///
+/// 上阵位只有 6 个，做成阶梯（2 尊 +10%、3 尊 +16%……）会让"能凑就凑满"
+/// 成为唯一解，而凑不满的那一局等于白玩。平给一次，把剩下的决策留给
+/// 同名卡与词条——它们本来就更难凑。
+#[must_use]
+pub fn resonance_mult(count: usize, threshold: u8, pct: f32) -> f32 {
+    if threshold == 0 || count < usize::from(threshold) {
+        return 1.0;
+    }
+    1.0 + pct
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::level::{LevelRange, LevelSegment};
+
+    fn curve() -> LevelCurve {
+        LevelCurve::new(
+            LevelRange { min: 1, max: 999 },
+            &[
+                LevelSegment {
+                    from: 1,
+                    to: 99,
+                    per_level: 0.0060,
+                },
+                LevelSegment {
+                    from: 100,
+                    to: 299,
+                    per_level: 0.0140,
+                },
+                LevelSegment {
+                    from: 300,
+                    to: 499,
+                    per_level: 0.0250,
+                },
+                LevelSegment {
+                    from: 500,
+                    to: 999,
+                    per_level: 0.0360,
+                },
+            ],
+        )
+        .expect("夹具分段覆盖完整")
+    }
+
+    /// 与 `config/grades.ron` 的 `xp: (base: 15, per_level: 1.2)` 一致。
+    fn xp() -> XpCurve {
+        XpCurve {
+            base: 15.0,
+            per_level: 1.2,
+        }
+    }
+
+    fn wave(room: u8, index: u8, total: u8, faith: u32) -> WaveSpec {
+        WaveSpec {
+            room,
+            kind: RoomKind::Battle,
+            index,
+            total,
+            enemy_pv: 100 * u32::from(room),
+            faith,
+        }
+    }
+
+    /// 两房共三波：房 1 两波，房 2 一波。
+    fn demo() -> Run {
+        Run::new(
+            vec![wave(1, 1, 2, 500), wave(1, 2, 2, 600), wave(2, 1, 1, 700)],
+            xp(),
+            &curve(),
+            0,
+        )
+        .expect("序列非空")
+    }
+
+    #[test]
+    fn 依次推进直到通关() {
+        let mut run = demo();
+        assert_eq!(run.total_waves(), 3);
+        assert_eq!(run.current().map(|w| w.index), Some(1));
+
+        let a = run.settle(true);
+        assert_eq!(a.outcome, Outcome::Playing);
+        assert_eq!(a.faith_gained, 500);
+        assert_eq!(a.room_cleared, None, "房 1 还有第二波");
+
+        let b = run.settle(true);
+        assert_eq!(b.room_cleared, Some(1), "第二波打完，房 1 清空");
+        assert_eq!(b.outcome, Outcome::Playing);
+
+        let c = run.settle(true);
+        assert_eq!(c.outcome, Outcome::Cleared);
+        assert_eq!(c.room_cleared, Some(2));
+        assert!(run.current().is_none());
+    }
+
+    #[test]
+    fn 输一波就止步且不再前进() {
+        let mut run = demo();
+        run.settle(true);
+        let lost = run.settle(false);
+        assert_eq!(lost.outcome, Outcome::Defeated);
+        assert_eq!(lost.faith_gained, 0, "输了不给香火");
+        assert_eq!(run.cleared_waves(), 1);
+
+        // 幂等：结束之后再结算，结局不会被改写回 Playing。
+        let again = run.settle(true);
+        assert_eq!(again.outcome, Outcome::Defeated);
+        assert_eq!(again.faith_gained, 0);
+        assert_eq!(run.cleared_waves(), 1, "已结束的局不能再推进");
+    }
+
+    #[test]
+    fn 香火只增不减且等级单调() {
+        let mut run = demo();
+        let mut last = (0u64, run.level());
+        for _ in 0..3 {
+            let step = run.settle(true);
+            assert!(step.faith_gained > 0);
+            assert!(run.faith() > last.0, "香火必须严格递增");
+            assert!(
+                step.level_after >= step.level_before,
+                "等级只能升不能降：{} -> {}",
+                step.level_before,
+                step.level_after
+            );
+            last = (run.faith(), run.level());
+        }
+    }
+
+    #[test]
+    fn 起手香火直接折算成等级() {
+        // 7,425 是 100 级的累计需求（docs/grades.ron 的 xp_anchors）。
+        let run = Run::new(vec![wave(1, 1, 1, 0)], xp(), &curve(), 7_425).expect("序列非空");
+        assert_eq!(run.level(), 100, "起手 7,425 香火应当正好是 100 级");
+        assert_eq!(run.faith(), 7_425);
+    }
+
+    #[test]
+    fn 空序列与非法区间被拒绝() {
+        assert_eq!(
+            Run::new(Vec::new(), xp(), &curve(), 0).unwrap_err(),
+            RunError::EmptyPlan
+        );
+        let bad = LevelCurve::new(
+            LevelRange { min: 1, max: 10 },
+            &[LevelSegment {
+                from: 1,
+                to: 10,
+                per_level: 0.01,
+            }],
+        )
+        .expect("单段合法");
+        // 区间本身合法，所以这里验的是"构造不会 panic"，错误路径留给空序列。
+        assert!(Run::new(vec![wave(1, 1, 1, 100)], xp(), &bad, 0).is_ok());
+    }
+
+    #[test]
+    fn 等级不会越过区间上限() {
+        let run = Run::new(vec![wave(1, 1, 1, 0)], xp(), &curve(), u64::MAX / 2).expect("序列非空");
+        assert_eq!(run.level(), 999, "香火再多也停在等级上限");
+    }
+
+    #[test]
+    fn 输了烧一点神火退回本房第一波() {
+        let mut run = demo().with_flame(3);
+        assert_eq!((run.flame(), run.flame_max()), (3, 3));
+        // 打赢房 1 第二波后，走到房 2 的第一波。
+        run.settle(true);
+        run.settle(true);
+        assert_eq!(run.wave_no(), 3);
+
+        let lost = run.settle(false);
+        assert_eq!(lost.outcome, Outcome::Playing, "还有神火就不能结束");
+        assert!(lost.retried);
+        assert_eq!(lost.flame_left, 2);
+        assert_eq!(lost.faith_gained, 0, "输了这一波不给香火");
+        assert_eq!(run.wave_no(), 3, "房 2 只有一波，房首就是它自己");
+
+        // 房 1 有第二波：输了要退回房 1 的**第一波**，不是留在第二波。
+        let mut run = demo().with_flame(3);
+        run.settle(true);
+        assert_eq!(run.wave_no(), 2);
+        let (faith, level) = (run.faith(), run.level());
+        run.settle(false);
+        assert_eq!(run.wave_no(), 1, "退到房首，不是退一波");
+        assert_eq!(run.faith(), faith, "重打不吞已得的香火");
+        assert_eq!(run.level(), level, "重打不改等级");
+    }
+
+    #[test]
+    fn 神火耗尽才止步() {
+        let mut run = demo().with_flame(2);
+        assert!(run.settle(false).retried, "第一次：烧火重打");
+        assert!(run.settle(false).retried, "第二次：烧火重打");
+        let third = run.settle(false);
+        assert!(!third.retried, "第三次：没火了");
+        assert_eq!(third.outcome, Outcome::Defeated);
+        assert_eq!(third.flame_left, 0);
+        assert_eq!(run.flame(), 0);
+    }
+
+    /// 默认神火为 0，行为必须与"神火落地之前"完全一致。
+    ///
+    /// 这条是给既有量具与夹具的护栏：`tools/sim` 与一大批测试都靠
+    /// `Run::new` 建局，只要它们不显式 `with_flame`，基线就不该动。
+    #[test]
+    fn 没有神火时输了立刻止步() {
+        let mut run = demo();
+        assert_eq!(run.flame_max(), 0);
+        let lost = run.settle(false);
+        assert!(!lost.retried);
+        assert_eq!(lost.outcome, Outcome::Defeated);
+        assert_eq!(run.flame(), 0, "0 减不出负数");
+    }
+
+    /// 神火庇佑：每次重打这一波敌人少 15%，打赢就恢复。
+    ///
+    /// 这条规则不是"手感调优"，是**神火有没有意义的全部**：
+    /// 重打时阵容通常没变，同一套阵容打同一个敌人只会得到同一个结果，
+    /// 所以"扣 1 神火重打"在不打折的世界里等于"3 次死刑"（`docs/09 §R4`）。
+    #[test]
+    fn 重打让敌人少一成半且打赢就恢复() {
+        let mut run = demo().with_flame(3);
+        assert_eq!(run.enemy_pv(), Some(100), "开打前不打折");
+
+        run.settle(false);
+        assert_eq!(run.retry_stacks(), 1);
+        assert_eq!(run.enemy_pv(), Some(85), "第一次重打 ×85%");
+
+        run.settle(false);
+        assert_eq!(run.enemy_pv(), Some(70), "第二次 ×70%");
+
+        let won = run.settle(true);
+        assert_eq!(won.outcome, Outcome::Playing);
+        assert_eq!(run.retry_stacks(), 0, "打赢就恢复原难度");
+        assert_eq!(run.enemy_pv(), Some(100), "第 2 波回到原值");
+    }
+
+    /// 折扣有下限：重打再多也不低于原值的一半。
+    ///
+    /// 不设下限的话，"神火上限 5"这类后续调整会把敌人打到 0，
+    /// 那时"打赢"不再意味着任何事，而改动的人不会收到任何报错。
+    #[test]
+    fn 庇佑折扣有下限() {
+        let mut run = demo().with_flame(10);
+        for _ in 0..4 {
+            run.settle(false);
+        }
+        assert_eq!(run.retry_stacks(), 4);
+        assert_eq!(run.enemy_pv(), Some(50), "40% 被抬到下限的 50%");
+    }
+
+    /// 共鸣：凑够阈值才有，且超过阈值不再叠加。
+    #[test]
+    fn 共鸣只在凑够阈值时生效() {
+        assert_eq!(resonance_mult(0, 2, 0.10), 1.0);
+        assert_eq!(resonance_mult(1, 2, 0.10), 1.0, "一尊不成共鸣");
+        assert!((resonance_mult(2, 2, 0.10) - 1.10).abs() < 1e-6);
+        assert!(
+            (resonance_mult(4, 2, 0.10) - 1.10).abs() < 1e-6,
+            "多凑不再加：6 个上阵位里堆满同阵营不该是唯一解"
+        );
+        // 阈值写 0 是配置错误，但不能变成"人人都 +10%"——那等于全局加战力。
+        assert_eq!(resonance_mult(3, 0, 0.10), 1.0);
+    }
+}

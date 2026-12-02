@@ -1,5 +1,5 @@
 // tools/sim/src/main.rs
-// 万神黄昏 · 八流派千局模拟器（v2 · 战斗层）
+// 水浒108 · 八流派千局模拟器（v2 · 战斗层）
 //
 // 用途：回答一个只有战斗层能回答的问题——
 //   「成型最难的流派，通关率是不是也最低？」
@@ -868,7 +868,7 @@ fn enemy_split(kind: RoomType, act: u8, total: f64) -> Vec<f64> {
 
 /// 打一场真实战斗，返回胜负与战后血线。
 fn resolve_battle(c: &Combatants) -> BattleOutcome {
-    let model = PowerModel::new(rules().base_stats);
+    let model = PowerModel::from_rules(rules());
     let mut units = Vec::with_capacity(6 + c.enemy_pv.len());
 
     for (i, pv) in c.player_pv.iter().enumerate() {
@@ -2608,6 +2608,192 @@ fn run_shop_scan(runs: u32) {
     println!("\n{}", "═".repeat(104));
 }
 
+// ─────────────────────────────────────────────────────────────
+// 属性快照：六原型 × 等级 × 人数
+// ─────────────────────────────────────────────────────────────
+
+/// 一个原型在"这一级、这一队人数"下单兵的属性与派生量。
+struct Snap {
+    hp: f32,
+    off: f32,
+    def: f32,
+    res: f32,
+    mit_d: f32,
+    mit_r: f32,
+    ehp: f32,
+    dps: f32,
+}
+
+/// 按与 `run::god_pv` **同一条口径**算单兵属性：
+/// 单人 PV = 基准 × 余量 × 倍率 ÷ 人数。
+fn snap_of(
+    cfg: &Config,
+    rules: &Rules,
+    key: tog_config::combat::ProtoKeyCfg,
+    level: u16,
+    n: f32,
+) -> Snap {
+    let anchor = rules.base_stats.atk;
+    let margin = f64::from(cfg.enemies.curve.player_headroom) as f32;
+    let model = cfg
+        .combat
+        .prototype_model(key)
+        .expect("combat.ron 的六原型不应缺")
+        // 指数以 `rules`（也就是敌人那一路用的那个包）为准，而不是以配置文件为准：
+        // `SIM_DEF_GROWTH` 改的是 `rules`，两处各读一份会让 A/B 静默失效——
+        // 第一版就是这么做的，两次跑出来逐位相同。
+        .with_def_growth(rules.battle.def_growth);
+    let pv = anchor * margin * rules.level.mult(level) / n;
+    let st = model.stats(pv);
+    let mit_d = tog_core::combat::mitigation(st.def, st.pen, &rules.battle);
+    let mit_r = tog_core::combat::mitigation(st.res, st.pen, &rules.battle);
+    // 双防取几何平均：一局里既会被物理打也会被法术打（`power.rs` 同口径）。
+    let ehp = st.max_hp / ((1.0 - mit_d) * (1.0 - mit_r)).sqrt();
+    let off = if st.mag > st.atk { st.mag } else { st.atk };
+    let dps = st.atk_speed * off * (1.0 + st.crit_rate / 100.0 * (st.crit_dmg - 1.0));
+    Snap {
+        hp: st.max_hp,
+        off,
+        def: st.def,
+        res: st.res,
+        mit_d,
+        mit_r,
+        ehp,
+        dps,
+    }
+}
+
+/// 属性快照量具。
+///
+/// # 它补的是什么
+///
+/// 对标参考表（`docs/王者万象棋英雄属性数值表.xlsx`）的「等级快照速查」页——
+/// 那张表能回答"六档等级下每个定位长什么样"，我们此前只能靠 `tog-sim run`
+/// 看**最终血线**这一个数。血线是结论，不是数值：它变了你也说不清是攻、是血、
+/// 还是减伤变的。
+///
+/// 这个量具把中间量全部摊开：HP / 攻 / 防 / 减伤 / 有效血量 / DPS / TTK。
+/// 三条验收项靠它判：
+/// ① **人数守恒**：同一级、同一份总 PV 摊给 n 个人，总 EHP 与总 DPS 该不随 n 变；
+/// ② **后期不触顶**：六原型的减伤率在 999 级仍要互不相同（不许全撞 `cap`）；
+/// ③ **TTK 趋势**：等级升高时 TTK 的漂移幅度，决定"后期是不是每场都在超时判负"。
+fn run_curve() {
+    let cfg = config();
+    let mut bag = rules().clone();
+    // `SIM_DEF_GROWTH=x`：覆盖防御缩放指数，用来做 A/B。
+    // 这个数只影响 `k != 1` 的局面，所以"改前改后各跑一次 run"看不出差别——
+    // 必须在这里并排看 1 尊与 6 尊的 EHP 才认得出它到底改了什么。
+    if let Ok(v) = std::env::var("SIM_DEF_GROWTH")
+        && let Ok(v) = v.trim().parse::<f32>()
+    {
+        bag.battle.def_growth = v.clamp(0.0, 1.0);
+    }
+    let rules = &bag;
+    let margin = f64::from(cfg.enemies.curve.player_headroom) as f32;
+    use tog_config::combat::ProtoKeyCfg;
+
+    println!();
+    println!("════════════════════════════════════════════════════════════════════════════");
+    println!("属性快照 · 六原型 × 等级 × 人数");
+    println!(
+        "  单人 PV = 基准 {:.0} × 余量 {margin:.2} × 等级倍率 ÷ 人数（与 run::god_pv 同源）",
+        rules.base_stats.atk
+    );
+    println!(
+        "  防御缩放指数 def_growth = {:.2}（0 = 绝对值；1 = 与生命/攻击同比例）",
+        rules.battle.def_growth
+    );
+    println!("════════════════════════════════════════════════════════════════════════════");
+
+    // 一局实际会经过的等级：1 起手、19/51/84 中段、108 终局；再加 200/999 看长线。
+    for (level, n) in [
+        (1u16, 3.0f32),
+        (51, 3.0),
+        (108, 3.0),
+        (108, 6.0),
+        (999, 6.0),
+        // 999 级必须同时看 3 尊与 1 尊：`cap` 是按**单兵**DEF 判的，
+        // 而单兵 DEF 含"÷人数"。只看 6 尊会得出"离上限还很远"的错误结论——
+        // 6 尊时坦克 61.7%，1 尊时直接撞 75%（`DEF = 92×31.5 = 2898`）。
+        (999, 3.0),
+        (999, 1.0),
+    ] {
+        println!();
+        println!("【Lv{level} · {n:.0} 尊 · 单兵】");
+        println!(
+            "  {:<6}{:>9}{:>9}{:>8}{:>8}{:>9}{:>9}{:>10}{:>8}",
+            "原型", "HP", "攻/法", "物防", "抗性", "减伤", "EHP", "DPS", "TTK(s)"
+        );
+        for key in ProtoKeyCfg::ALL {
+            let s = snap_of(cfg, rules, key, level, n);
+            println!(
+                "  {:<6}{:>9.0}{:>9.0}{:>8.0}{:>8.0}{:>9.1}{:>9.0}{:>10.1}{:>8.1}",
+                key.name(),
+                s.hp,
+                s.off,
+                s.def,
+                s.res,
+                s.mit_d * 100.0,
+                s.ehp,
+                s.dps,
+                s.ehp / s.dps.max(1e-6)
+            );
+        }
+        // 减伤率是否撞上硬上限：撞了就等于六原型在这一项上没有区别。
+        //
+        // 两条腿都要看。`cap` 是 `mitigation()` 的最后一步，物理与法术共用同一条
+        // 上限；只查物防会漏掉"法师抗性先撞顶"那一半——而法师的 `res` 恰好是
+        // 六原型里最高的，它才是先撞的那一个。
+        let cap = rules.battle.mitigation.cap;
+        let hit = |s: &Snap| (s.mit_d - cap).abs() < 1e-6 || (s.mit_r - cap).abs() < 1e-6;
+        let capped = ProtoKeyCfg::ALL
+            .iter()
+            .filter(|k| hit(&snap_of(cfg, rules, **k, level, n)))
+            .count();
+        if capped > 0 {
+            println!(
+                "    ⚠ {capped} 个原型的减伤已撞上限 {:.0}%：这些原型在这一项上已经没有区别",
+                cap * 100.0
+            );
+        }
+    }
+
+    // ── 人数守恒 ──
+    //
+    // 全队总 PV 恒等于 `基准 × 余量 × 倍率`，与人数无关。这是设计意图（摊薄），
+    // 所以**总 EHP 与总 DPS 都该不随人数变**。若 EHP 随人数掉，上阵就是负收益。
+    println!();
+    println!("【人数守恒 · Lv108 · 同一份总 PV 摊给 n 尊】");
+    println!(
+        "  {:<4}{:>10}{:>11}{:>10}{:>12}{:>12}",
+        "n", "单兵HP", "单兵减伤", "总HP", "总EHP", "总DPS"
+    );
+    let base_ehp = snap_of(cfg, rules, ProtoKeyCfg::Tank, 108, 1.0).ehp;
+    let base_dps = snap_of(cfg, rules, ProtoKeyCfg::Tank, 108, 1.0).dps;
+    for n in [1u32, 2, 3, 4, 6] {
+        let s = snap_of(cfg, rules, ProtoKeyCfg::Tank, 108, n as f32);
+        println!(
+            "  {:<4}{:>10.0}{:>11.1}{:>10.0}{:>12.0}{:>12.1}",
+            n,
+            s.hp,
+            s.mit_d * 100.0,
+            s.hp * n as f32,
+            s.ehp * n as f32,
+            s.dps * n as f32
+        );
+        let drift = (s.ehp * n as f32 / base_ehp - 1.0) * 100.0;
+        if n > 1 && drift.abs() > 2.0 {
+            println!(
+                "      ⚠ 总 EHP 相对 n=1 漂移 {drift:+.1}%：摊薄没有守恒，                 总 DPS 漂移 {:.1}%",
+                (s.dps * n as f32 / base_dps - 1.0) * 100.0
+            );
+        }
+    }
+    println!("  · 读法：总 DPS 一列必须平；总 EHP 一列不平就说明「属性减半」");
+    println!("    被凹函数放大成了「有效血量掉更多」——那时上阵就是负收益。");
+    println!();
+}
+
 fn main() {
     if let Err(e) = init_config() {
         eprintln!("✖ 配置加载失败：{e}");
@@ -2657,6 +2843,27 @@ fn main() {
         run_gear_pick();
         return;
     }
+    // 单局推进：幕一能不能玩，以及 k=1.0 是松是紧。
+    if let Some(arg) = std::env::args().nth(1)
+        && (arg == "run" || arg == "run-sim")
+    {
+        run_run();
+        return;
+    }
+    // 属性快照：六原型 × 等级 × 人数的中间量，对标参考表「等级快照速查」。
+    if let Some(arg) = std::env::args().nth(1)
+        && (arg == "curve" || arg == "snapshot")
+    {
+        run_curve();
+        return;
+    }
+    // 人数解剖：把「少上一个人更强」拆到属性层 / 几何层。
+    if let Some(arg) = std::env::args().nth(1)
+        && (arg == "units" || arg == "party")
+    {
+        run_units();
+        return;
+    }
     // 棋手层：只跑体力分配，不跑战斗，也不跑 ⓪–⑧ 流水线。
     if let Some(arg) = std::env::args().nth(1)
         && (arg == "pilot" || arg == "pilot-sim")
@@ -2668,7 +2875,7 @@ fn main() {
         "╔══════════════════════════════════════════════════════════════════════════════════════════════════════════╗"
     );
     println!(
-        "║  万神黄昏 · 八流派千局模拟（战斗层 v2）                                                                  ║"
+        "║  水浒108 · 八流派千局模拟（战斗层 v2）                                                                   ║"
     );
     println!(
         "║  每流派 {} 局 · 11 词条 / 8 引擎 · 数值来自 config/*.ron，战斗调用 tog-core::Battle                     ║",
@@ -3089,48 +3296,6 @@ fn main() {
 
     println!("\n{}", "═".repeat(126));
     println!("判定标准由 docs/10 §9 与 docs/11 §6 共同定义。模型局限见 docs/12 §7。");
-}
-
-#[cfg(test)]
-mod gap_tests {
-    use super::*;
-
-    fn gods(lvs: [u16; 6]) -> [GodState; 6] {
-        let mut out = [GodState { lv: 1, xp: 0.0 }; 6];
-        for (slot, &lv) in out.iter_mut().zip(lvs.iter()) {
-            slot.lv = lv;
-        }
-        out
-    }
-
-    /// 旋钮关掉时必须恒等——否则全部历史数字（docs/09、12、14）都失去可比性。
-    #[test]
-    fn 不限时与原始等级相同() {
-        let g = gods([60, 8, 8, 8, 8, 8]);
-        assert_eq!(effective_levels(&g, f64::INFINITY), [60, 8, 8, 8, 8, 8]);
-    }
-
-    /// 只压超出的那一个，其余不动。均级 60/6=10，1.5 倍即 15。
-    #[test]
-    fn 只压超出均级倍数的单位() {
-        let g = gods([20, 8, 8, 8, 8, 8]);
-        assert_eq!(effective_levels(&g, 1.5), [15, 8, 8, 8, 8, 8]);
-    }
-
-    /// 均级取**原始**等级：85/6×2 = 28.33 → 28。
-    /// 若改用折算后的均级，函数会自指收敛，这条断言就是那个 bug 的探针。
-    #[test]
-    fn 均级按原始等级算() {
-        let g = gods([60, 5, 5, 5, 5, 5]);
-        assert_eq!(effective_levels(&g, 2.0)[0], 28);
-    }
-
-    /// 全员同等级时上限不该生效：人人 1 级、k=1.0 也不能把人压到 0 级。
-    #[test]
-    fn 全员同级时不上限也不归零() {
-        let g = gods([1, 1, 1, 1, 1, 1]);
-        assert_eq!(effective_levels(&g, 1.0), [1, 1, 1, 1, 1, 1]);
-    }
 }
 
 /// 装备对账：把 20 件 T1 逐件重算一遍，回答两个问题。
@@ -3847,4 +4012,1150 @@ fn run_gear_pick() {
     println!("  · 三个场景要横向看：只在某一个场景里为负的件，是场景偏置；");
     println!("    三个场景都为负，才是真的没人要。");
     println!("{}", "═".repeat(108));
+}
+
+/// 单局推进量具：幕一到底"能不能玩"。
+///
+/// # 它回答的问题
+/// 上一轮把装备接进游戏层之后，`docs/18 §6.6` 留下一条结论：**"20 件各有其用"是假的**。
+/// 那次的教训是不是"数值写错了"，而是"量的是单场、不是一局"。单场里
+/// 谁能在一波之内把对方打光，谁就是最强；一局里还要回答另一个问题——
+/// **你的成长追不追得上敌人的曲线**。
+///
+/// 所以这个量具不量"哪件装备好"，它量一条线：
+/// 起手 Lv47（2,000 香火）打到幕一 BOSS，中间的等级、香火、双方战力、
+/// 每一波的血线。曲线在哪一波开始恶化，就是配平真正要动的地方。
+///
+/// # 为什么要扫难度系数 k
+/// 跑一次 k=1.0 只能得到一个点。而"这一局太难/太简单"是**相对**判断：
+/// 玩家血线 80% 通关，说明 k=1.0 太松，但松多少要扫出来。
+/// k 是敌人 PV 的乘数，扫 0.8–2.0 就能看到"从哪一档开始崩"，
+/// 那个拐点才是应该瞄准的难度。
+///
+/// # 已知近似
+/// 阵容取三系 Core（与 `Roster::from_config` 同源），但不含同名卡、
+/// 不含人口扩张、不含装备。所以它量出来的是**下界**：真实玩家只会更强。
+/// 结论只能用来判断"会不会太简单"，不能用来判断"会不会打不过"。
+/// 量具里的一尊上场单位：参战所需的最小身份。
+///
+/// 比 `GodEntry` 少得多（没有 id / 阵位 / 合成进度），但**该有的一样不少**：
+/// 阵营决定共鸣，战技决定节奏。少一样，量具就答不了"那条补丁动了多少"。
+struct Starter {
+    /// 阵营 id（共鸣判定的输入）。
+    pantheon: String,
+    /// 神名（只用于打印与断言）。
+    name: String,
+    /// 原型。
+    proto: tog_config::combat::ProtoKeyCfg,
+    /// 战技。
+    art: tog_core::Art,
+}
+
+fn run_run() {
+    use tog_config::combat::ProtoKeyCfg;
+    use tog_core::gear::{Standing, apply_standing};
+    use tog_core::run::{Outcome, Run};
+
+    let cfg = CONFIG.get().expect("配置已初始化");
+    let rules = rules();
+    // 装配哪一段：默认幕一（Demo 的范围），`run full` 装三幕。
+    //
+    // 为什么需要 `full`：**"为什么只做幕一"这句话必须能被量出来**，
+    // 否则它就只是一句工期解释。装出完整 15 房跑一遍，止步在第几房
+    // 就是这条判断的证据——而不是靠一次手算。
+    let full = std::env::args()
+        .nth(2)
+        .is_some_and(|a| a == "full" || a == "15");
+    let plan = if full {
+        cfg.full_run()
+            .expect("三幕应当能装配（见 config/rooms.ron）")
+    } else {
+        cfg.run_plan(1)
+            .expect("幕一应当能装配（见 config/rooms.ron）")
+    };
+    let scope = if full {
+        format!("整局 {} 房 {} 波", plan.rooms().len(), plan.len())
+    } else {
+        format!("幕一（{} 房 {} 波）", plan.rooms().len(), plan.len())
+    };
+
+    // 起手阵容：与游戏层 `Roster::from_config` 同一个来源（三系 Core）。
+    // 量具另编一套阵容，量出来的就不是那个游戏了。
+    //
+    // 2026-12-02：阵容从 `(名字, 原型)` 扩成 [`Starter`]，多带**阵营**与**战技**。
+    // 阵营是共鸣判定的输入，战技是"32 尊神只有 6 种打法"那个补丁的输入——
+    // 量具不认识这两样，就没法回答"这两条补丁到底动了多少"。
+    let mut starters: Vec<Starter> = ["Confucian", "Buddhist", "Daoist"]
+        .iter()
+        .map(|id| {
+            let p = cfg
+                .factions
+                .pantheons
+                .iter()
+                .find(|p| p.id == *id)
+                .unwrap_or_else(|| panic!("配置缺少阵营 {id}"));
+            let g = p
+                .god_by_role("Core")
+                .expect("每阵营都有 Core（check_factions 已验）");
+            Starter {
+                pantheon: p.id.clone(),
+                name: g.name.clone(),
+                proto: g.proto,
+                art: g.art.to_art(),
+            }
+        })
+        .collect();
+    assert_eq!(starters.len(), 3, "三系各要一个 Core 神祇");
+    // `SIM_UNITS=n`：量「只带 n 尊上场」的后果。
+    // 起手空盘时玩家可能只布了 2 尊就开战，而团队 PV 是固定的——
+    // 少一个人不是"少一份战力"，是"同样的战力摊得更薄"，必须量出来。
+    //
+    // 【2026-12-02 更正：这个开关量的是"换阵容"，不是"换人数"】
+    // 它是**截断**起手阵容，而三系 Core 分别是辅助（孔子）、坦克（地藏）、法师（老子）。
+    // 截到 2 尊时同时发生了两件事：人数 3→2，以及构成（辅+坦+法）→（辅+坦）。
+    // 三个原型的"每 100 PV 换多少血"不同（辅助 934 / 坦克 1560 / 法师 787），
+    // 所以第二件事会让总血量从 2156 涨到 2458（+14%）、总 DPS 从 152 掉到 129。
+    // 想单独量人数，用 `tog-sim units`（同原型 × n 扫）；这里只保留它原本的用途：
+    // "只布了 n 尊就开战"这个**局面**会怎样。
+    let mut units_note = String::new();
+    if let Ok(n) = std::env::var("SIM_UNITS")
+        && let Ok(n) = n.trim().parse::<usize>()
+    {
+        starters.truncate(n.clamp(1, 3));
+        units_note = format!(
+            " · 只带 {} 尊（截断，含构成变化：见 tog-sim units）",
+            starters.len()
+        );
+    }
+    // `SIM_SHAPE=Confucian:Core,Confucian:Support,Buddhist:Core`：换一套阵容形状。
+    //
+    // 用来量**阵营共鸣**：默认的三系 Core 是"1+1+1"，永远凑不出共鸣，
+    // 于是"同阵营 +10% 到底值不值"在默认量具里量不出来。
+    // 写成 `阵营:角色位` 而不是写神名：改名、换阵容时它不会静默失效。
+    let shape_note = if let Ok(shape) = std::env::var("SIM_SHAPE") {
+        let mut out = Vec::new();
+        for part in shape.split(',') {
+            let (pid, role) = part
+                .split_once(':')
+                .unwrap_or_else(|| panic!("SIM_SHAPE 的每一项应写成 阵营:角色位，收到 {part}"));
+            let p = cfg
+                .factions
+                .pantheons
+                .iter()
+                .find(|p| p.id == pid)
+                .unwrap_or_else(|| panic!("SIM_SHAPE 引用了不存在的阵营 {pid}"));
+            let g = p
+                .god_by_role(role)
+                .unwrap_or_else(|| panic!("{pid} 没有角色位 {role}"));
+            out.push(Starter {
+                pantheon: p.id.clone(),
+                name: g.name.clone(),
+                proto: g.proto,
+                art: g.art.to_art(),
+            });
+        }
+        starters = out;
+        format!("阵容形状来自 SIM_SHAPE（{} 尊）", starters.len())
+    } else {
+        format!("阵容 = 三系 Core{units_note}")
+    };
+
+    // 每尊神一件装备——**这一步是在复现游戏，不是在给量具加特权**。
+    //
+    // 第一版没做这一步，量出来 k=1.0 第 7 波全灭；而同一个 k 在游戏里
+    // 是血线 68% 通关。差的就是 `TOG_AUTO_EQUIP=3` 穿上的那三件。
+    // 量具与被测对象差一个变量，结论就是错的——哪怕每个数都算得对。
+    //
+    // 分配规则与 `GearPool::auto_equip` 一致：按 `target_proto` 匹配，
+    // 一件只能穿一次。
+    let gear_pool: Vec<(ProtoKeyCfg, Vec<Standing>)> = cfg
+        .equipment
+        .gear
+        .iter()
+        .filter_map(|g| {
+            let kind = cfg.combat.prototype(g.target_proto)?.damage.to_kind();
+            Some((
+                g.target_proto,
+                g.standing_pool(kind).expect("check_equipment 已验可定价"),
+            ))
+        })
+        .collect();
+    let mut used = vec![false; gear_pool.len()];
+    let mut worn: Vec<Vec<Standing>> = Vec::with_capacity(starters.len());
+    for s in &starters {
+        let proto = s.proto;
+        let pick = gear_pool
+            .iter()
+            .enumerate()
+            .position(|(i, (p, _))| !used[i] && *p == proto);
+        match pick {
+            Some(i) => {
+                used[i] = true;
+                worn.push(gear_pool[i].1.clone());
+            }
+            None => worn.push(Vec::new()),
+        }
+    }
+
+    /// 一波的记录。
+    struct Row {
+        room: u8,
+        index: u8,
+        total: u8,
+        level: u16,
+        faith: u64,
+        mine: f32,
+        foe: f32,
+        won: bool,
+        hp: f32,
+        /// 这一波里**每位己方单位**的战技触发次数（下标 0 的触发器）。
+        ///
+        /// 单独记它而不读战报：战报在模拟器里是关掉的（几十万场，`Vec<BattleEvent>`
+        /// 纯浪费），而"每门战技一局至少触发 1 次"是个必须能量出来的验收项——
+        /// 触发不了的战技等于卡面上写着一条不存在的规则。
+        procs: Vec<u32>,
+    }
+
+    // 量具开关：量「最原始起手」时要能剥掉装备。
+    //
+    // 不剥的话，Lv1 起手也能靠三件装备撑过第一波，量出来的
+    // 「裸装能不能打」是假的——这条与 `docs/18 §6.3` 的「先怀疑量具」同源。
+    /// 胜场里的最低血线，返回 `(血线, 行号)`；一场没赢时返回 `(0.0, 0)`。
+    ///
+    /// 败仗的血线恒为 -0%（己方全灭），把它算进"最低血线"会让
+    /// "通关"那一行长成"通关 · 最低血线 -0%"，读起来像自相矛盾。
+    fn lowest_win(rows: &[&Row]) -> (f32, usize) {
+        let wins: Vec<(usize, &Row)> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.won)
+            .map(|(i, r)| (i, *r))
+            .collect();
+        if wins.is_empty() {
+            return (0.0, 0);
+        }
+        let lo = wins.iter().map(|(_, r)| r.hp).fold(f32::MAX, f32::min);
+        // 行号是"这一局里的第几行"，与表里的 波 列一致。
+        let at = wins
+            .iter()
+            .find(|(_, r)| r.hp == lo)
+            .map_or(0, |(i, _)| i + 1);
+        (lo, at)
+    }
+
+    let no_gear = std::env::var("SIM_NO_GEAR").is_ok();
+
+    // `SIM_NO_ARTS=1`：把战技整个关掉（不切出、不挂触发器）。
+    //
+    // 存在的唯一理由是**A/B**：战技的账面 PV 是零（切出量由 `Art::carve` 反算），
+    // 但实战里有 floor 效应——"每 4 击 ×1.8"在一场只打 6 下的战斗里只兑现一次。
+    // 那份差额只能量，不能算。没有这个开关，量出来的永远是"基线 + 战技"的混合值，
+    // 而混合值无法归因（`docs/18 §6.11` 的教训：先分开量，再合并说）。
+    let no_arts = std::env::var("SIM_NO_ARTS").is_ok();
+
+    // `SIM_RESONANCE=pct`：覆盖阵营共鸣的加成（0 = 关掉）。
+    // 与 `SIM_NO_ARTS` 同一个用途：把一条补丁单独拎出来量。
+    let res_pct = std::env::var("SIM_RESONANCE")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .unwrap_or_else(|| f64::from(cfg.factions.resonance.pct) as f32);
+    let res_threshold = cfg.factions.resonance.threshold;
+    // `SIM_ART_CARVE=f`：覆盖战技的兑现率补偿，用来反解这个数本身。
+    // 反解口径：扫 f，取"加战技那一行的最低血线回到基线 ±5pp"的那一档。
+    let carve_ratio = std::env::var("SIM_ART_CARVE")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .unwrap_or(cfg.factions.arts.carve_ratio);
+    // 与游戏层同一个余量来源（`enemies.ron` 的 `player_headroom`），不再手抄 1.15。
+    let margin = cfg.enemies.curve.player_headroom as f32;
+
+    // `SIM_FLAME=n`：量「容错几次」的影响。默认走配置原值（`rooms.ron` 的
+    // `flame.initial`）。设 0 就回到"输了即止步"的旧口径，用于和旧基线对账。
+    let flame = std::env::var("SIM_FLAME")
+        .ok()
+        .and_then(|s| s.trim().parse::<u8>().ok())
+        .unwrap_or(plan.flame);
+
+    // 跑一整局，返回逐波记录。`k` 是敌人 PV 的整体乘数。
+    let sim = |k: f32, start: u64, arts: bool, res: f32| -> (Vec<Row>, Outcome, u32) {
+        let mut run = Run::new(plan.waves.clone(), rules.xp, &rules.level, start)
+            .expect("波次非空")
+            // 神火也进量具：不然"输了会重打"这条规则在量具里等于不存在，
+            // 而它恰恰会改变止步波——一个不重打的量具会把"第 9 波止步"
+            // 报成一个比真实更难的结论。
+            .with_flame(flame);
+        let mut rows = Vec::new();
+        let mut retries = 0u32;
+        while let Some(w) = run.current().copied() {
+            let lv = run.level();
+            let mult = rules.level.mult(lv);
+            let n = starters.len();
+            // 与 `state.rs::begin_battle` 同一条口径（`run::god_pv`）：
+            // 逐人 PV = `基准 × 余量 × 倍率 × 共鸣 / 人数`，团队 PV 是逐人之和。
+            //
+            // 共鸣在这里**必须**与游戏层同一个函数（`tog_core::resonance_mult`），
+            // 否则"面板 +10%、实战 +7%"这种漂移会永远只出现在一处。
+            let counts: Vec<(&str, usize)> = {
+                let mut v: Vec<(&str, usize)> = Vec::new();
+                for st in &starters {
+                    match v.iter_mut().find(|(id, _)| *id == st.pantheon) {
+                        Some((_, c)) => *c += 1,
+                        None => v.push((st.pantheon.as_str(), 1)),
+                    }
+                }
+                v
+            };
+            let pvs: Vec<f32> = starters
+                .iter()
+                .map(|st| {
+                    let c = counts
+                        .iter()
+                        .find(|(id, _)| *id == st.pantheon)
+                        .map_or(0, |(_, c)| *c);
+                    rules.base_stats.atk
+                        * margin
+                        * mult
+                        * tog_core::resonance_mult(c, res_threshold, res)
+                        / n as f32
+                })
+                .collect();
+            let team_pv: f32 = pvs.iter().sum();
+
+            let mut units = Vec::with_capacity(n + 3);
+            for (i, st) in starters.iter().enumerate() {
+                let m = cfg.combat.prototype_model(st.proto).expect("原型存在");
+                let (row, col) = PLAYER_POS[i.min(PLAYER_POS.len() - 1)];
+                // 装备一次性写进属性，与 `begin_battle` 同一条口径：
+                // 整场不变的东西不进战斗循环。
+                // `SIM_NO_GEAR=1`：量「最原始起手」（裸装）用。
+                // 默认仍穿装备，因为那才对标游戏里的 `TOG_AUTO_EQUIP=3`。
+                //
+                // 战技与装备**刻意不对称**：装备在这里是"定价后的整场加成"
+                // （`standing_pool` 已经把条件折成等效属性），战技则切出真的一份、
+                // 挂上真触发器。理由是这个量具要量的正是战技的**兑现率**——
+                // 把它的收益也折成 standing，等于把要量的问题假设成答案。
+                let stats = m.stats(pvs[i]);
+                let stats = if !arts {
+                    stats
+                } else {
+                    match st.art.carve(m.kind(), carve_ratio) {
+                        Some(cut) => cut.apply(stats),
+                        None => panic!("{} 的战技不可定价（check_factions 应已拦住）", st.name),
+                    }
+                };
+                let stats = if no_gear {
+                    stats
+                } else {
+                    apply_standing(stats, &worn[i])
+                };
+                let unit = Unit::new(
+                    u32::try_from(i).unwrap_or(0) + 1,
+                    Side::Player,
+                    lv,
+                    stats,
+                    BoardPos::new(row, col),
+                )
+                .with_damage_kind(m.kind());
+                // 战技的触发器下标恒为 0（见 `state.rs::begin_battle` 的同款注释）。
+                let unit = if arts {
+                    unit.with_gear(vec![st.art.trigger()])
+                } else {
+                    unit
+                };
+                units.push(unit);
+            }
+
+            // 与游戏层同源：重打时敌人打折（神火庇佑）。
+            // 量具若仍用 `WaveSpec::enemy_pv`，就永远量不出"重打能不能赢"。
+            let foe_total = run.enemy_pv().unwrap_or(w.enemy_pv) as f32 * k;
+            let foe_each = foe_total / 3.0;
+            // 敌人**必须**用基准向量，不能用某个原型。
+            //
+            // 这是这个量具的第一版犯过的错：拿 `Warrior` 造敌人，量出来
+            // k=1.0 第 7 波就全灭；而同一个 k 在游戏里是血线 68% 通关。
+            // 原因很实在——战士原型的血厚防高、出手慢，同样 PV 下比基准向量
+            // 耐打得多。`state.rs::begin_battle` 用的是
+            // `PowerModel::new(rules.base_stats)`，因为"敌人没有原型这个概念，
+            // 给它套原型等于凭空给它性格"。
+            //
+            // 教训与 `docs/18 §6.3` 同一条：**偏差全部同向、幅度稳定时，先怀疑量具。**
+            let model = PowerModel::from_rules(rules);
+            let foe_lv = rules
+                .level
+                .level_for_mult(foe_each / rules.base_stats.atk.max(1.0));
+            for j in 0..3usize {
+                let (row, col) = enemy_pos(j);
+                units.push(Unit::new(
+                    u32::try_from(j).unwrap_or(0) + 100,
+                    Side::Enemy,
+                    foe_lv,
+                    model.stats(foe_each),
+                    BoardPos::new(row, col),
+                ));
+            }
+
+            let mut battle = Battle::new(units, rules.battle);
+            battle.run_to_end();
+            let won = battle.player_won();
+            let hp = battle.hp_ratio(Side::Player) * 100.0;
+            // 己方单位的 id 是 1..=n，敌方从 100 起（见上面的构造）。
+            let procs: Vec<u32> = battle
+                .units
+                .iter()
+                .filter(|u| u.id < 100)
+                .map(|u| u.gear.fired(0))
+                .collect();
+            rows.push(Row {
+                room: w.room,
+                index: w.index,
+                total: w.total,
+                level: lv,
+                faith: run.faith(),
+                mine: team_pv,
+                foe: foe_total,
+                won,
+                hp,
+                procs,
+            });
+            let step = run.settle(won);
+            if !won {
+                if step.retried {
+                    // 还有神火：退回本房第一波重打。`continue` 而不是 `break`——
+                    // 这一条正是"神火让一局多活一次"在量具里的样子。
+                    //
+                    // 这里**不打印**：`sim` 会被扫描循环调用十几次，
+                    // 中途 println 会把攒起来的表格冲散，读起来像输出错乱。
+                    // 次数随返回值上报，由调用方在表格那一行里说明。
+                    retries += 1;
+                    continue;
+                }
+                break;
+            }
+        }
+        (rows, run.outcome(), retries)
+    };
+
+    println!();
+    println!("{}", "═".repeat(96));
+    println!("单局推进 · {scope} · {shape_note} + 每神 1 件装备（对标 TOG_AUTO_EQUIP=3）");
+    println!(
+        "  起手香火 {}（economy.ron 的 faith.start_faith）· 敌人曲线来自 enemies.ron",
+        plan.start_faith
+    );
+    println!("{}", "═".repeat(96));
+
+    // `SIM_START_FAITH=n`：从指定香火起手，用来量「起手香火到底值不值得」
+    // 以及「0 香火（全队 Lv1）能不能打过第 1 波」。默认走配置原值。
+    let start_faith = std::env::var("SIM_START_FAITH")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(plan.start_faith);
+    println!(
+        "  量具开关：起手香火 {} · 神火 {flame} · 装备 {} · 战技 {} · 共鸣 +{:.0}%",
+        start_faith,
+        if no_gear {
+            "全卸（裸装）"
+        } else {
+            "每神 1 件"
+        },
+        if no_arts { "全关" } else { "开" },
+        f64::from(res_pct) * 100.0
+    );
+
+    // ── ① 逐波明细（k = 1.0，配置原值）──
+    let (base, outcome, retries) = sim(1.0, start_faith, !no_arts, res_pct);
+    println!();
+    println!("【k = 1.00 · 配置原值】");
+    println!(
+        "  {:>2}  {:<8}{:>5}{:>7}{:>7}{:>7}{:>7}",
+        "波", "房/波", "Lv", "香火", "我PV", "敌PV", "血线"
+    );
+    for (i, r) in base.iter().enumerate() {
+        println!(
+            "  {:>2}  {:<8}{:>5}{:>7}{:>7}{:>7}{:>7}",
+            i + 1,
+            format!("{}-{}/{}", r.room, r.index, r.total),
+            r.level,
+            r.faith,
+            format!("{:.0}", r.mine),
+            format!("{:.0}", r.foe),
+            format!("{}{:.0}%", if r.won { "" } else { "败 " }, r.hp)
+        );
+    }
+    // 最低血线只统计**赢的那些波**。
+    //
+    // 输掉的那一次血线必然是 -0%（己方全灭），把它算进来会让"通关"这一行
+    // 长成"通关 · 最低血线 -0%"，读起来像自相矛盾。败仗本身由"重打 n 次"说明，
+    // 它要说的是"有一次没打过"，不是"有一次打到 -0%"。
+    let (lowest, lowest_at) = lowest_win(&base.iter().collect::<Vec<_>>());
+    println!(
+        "  → {} · 最低血线 {:.0}%（第 {} 波）· 终局 Lv{} · 香火 {}{}",
+        match outcome {
+            Outcome::Cleared => "通关",
+            _ => "止步",
+        },
+        lowest,
+        lowest_at,
+        base.last().map_or(0, |r| r.level),
+        base.last().map_or(0, |r| r.faith),
+        // 重打次数必须进这一行：表里同样的"败 -0%"重复三行，
+        // 不标注的话读起来像量具把同一个波记了三次。
+        // 只说"重打了几次"。不写"神火用尽"：那是猜的——
+        // 通关的那一局往往只用掉 1 次，而止步的那一局才刚好用尽。
+        if retries > 0 {
+            format!(" · 重打 {retries} 次")
+        } else {
+            String::new()
+        }
+    );
+
+    // ── ② 难度扫描 ──
+    println!();
+    println!("【难度扫描】k = 敌人 PV 的整体乘数");
+    println!(
+        "  {:>5}  {:<10}{:>5}{:>14}{:>8}",
+        "k", "结果", "波数", "最低血线", "终局Lv"
+    );
+    let mut first_fail: Option<f32> = None;
+    let mut sweet: Vec<f32> = Vec::new();
+    let mut k = 0.8f32;
+    while k <= 2.001 {
+        let (rows, out, retried) = sim(k, plan.start_faith, !no_arts, res_pct);
+        // 只统计胜场：败仗的血线恒为 -0%，混进来会让"通关"那一格长出 -0%。
+        let (low, at) = lowest_win(&rows.iter().collect::<Vec<_>>());
+        let won = out == Outcome::Cleared;
+        if !won && first_fail.is_none() {
+            first_fail = Some(k);
+        }
+        // "好难度"的判据：**打得完，但有一波血线掉到 60% 以下**。
+        // 全程 80% 通关说明玩家没感到压力；早早全灭说明曲线断了。
+        if won && low < 60.0 {
+            sweet.push(k);
+        }
+        let verdict = if won {
+            "通关".to_string()
+        } else if retried > 0 {
+            format!("止步·重{retried}")
+        } else {
+            "止步".to_string()
+        };
+        println!(
+            "  {:>5}  {:<10}{:>5}{:>14}{:>8}",
+            format!("{k:.1}"),
+            verdict,
+            rows.len(),
+            format!("{low:.0}%（第 {at} 波）"),
+            rows.last().map_or(0, |r| r.level)
+        );
+        k += 0.1;
+    }
+    println!();
+    println!("  读法：");
+    // 三档分开说。原来只有"通关 ⇒ 偏松"一档，而神火落地之后
+    // "通关"不再等于"轻松"——烧掉 2 点神火通关的一局，难度其实正好。
+    match (outcome, retries) {
+        (Outcome::Cleared, 0) => {
+            println!("  · k=1.0 一次没输就通关（最低血线 {lowest:.0}%）⇒ **配置原值偏松**：");
+            println!("    三系 Core 裸装都能过 BOSS，幕一这一段没有咬合力。");
+        }
+        (Outcome::Cleared, n) => {
+            println!(
+                "  · k=1.0 通关，但烧了 {n} 点神火（最低血线 {lowest:.0}%）⇒ **曲线咬住了**："
+            );
+            println!("    容错刚好够用，再来一次未必过——这是这个版本想要的难度。");
+        }
+        (_, n) => {
+            println!("  · k=1.0 止步（重打 {n} 次仍打不过）⇒ **配置原值偏紧**：");
+            println!("    神火用完都没翻盘，说明这一段的差距超出了容错预算。");
+        }
+    }
+    match (sweet.first(), sweet.last()) {
+        (Some(a), Some(b)) => {
+            println!("  · 有压力的区间：k ∈ [{a:.1}, {b:.1}]（通关但有一波低于 60%）")
+        }
+        _ => println!("  · **没有找到有压力的区间**：要么全程轻松，要么一崩到底，中间没有过渡"),
+    }
+    if let Some(k) = first_fail {
+        println!("  · 首次打出 GG 的档位：k = {k:.1}");
+    }
+
+    // ── ③ 起手香火扫描 ──
+    //
+    // 这是**唯一不动 `enemies.ron` 的调参旋钮**：改敌人曲线会动 `docs/14` 的
+    // 八流派基线，而起手香火只影响这一局的起点。上面那张表暴露的问题是
+    // "前 6 波没压力、BOSS 是硬墙"，那多半是起点太高把前半段跳过去了。
+    // 扫一遍就能知道降到多少才让第 3–6 波也有咬合。
+    // ── ③ P0 三件套的实测量 ──
+    //
+    // 一次只放一个变量：基线 → 加战技 → 再加共鸣。三条补丁里
+    // "2 阶补厚"不动战力（只改可达性），所以这里不出现它。
+    //
+    // 账面 PV 上战技是零收益（`Art::carve` 反算切出量），共鸣是 +10%。
+    // 但**账面不是实战**：战技的收益靠"打够节拍"兑现，一场只打 5 下的战斗里
+    // "每 4 击 ×1.8"只兑现一次、而切出是按无限场算的。
+    // 那个差额就是这张表要量的东西。
+    println!();
+    println!("【P0 三件套的实测量】k = 1.0 · 同一套阵容，一次放一个变量");
+    println!(
+        "  {:<20}{:<8}{:>5}{:>18}{:>10}",
+        "组别", "结局", "波数", "最低血线", "战技触发"
+    );
+    let groups: [(&str, bool, f32); 3] = [
+        ("基线（无战技/无共鸣）", false, 0.0),
+        ("+ 战技", true, 0.0),
+        ("+ 战技 + 共鸣", true, res_pct),
+    ];
+    let mut arts_rows: Option<Vec<Row>> = None;
+    for (label, arts, res) in groups {
+        let (rows, out, retried) = sim(1.0, start_faith, arts, res);
+        let (low, at) = lowest_win(&rows.iter().collect::<Vec<_>>());
+        let hits: u32 = rows.iter().flat_map(|r| r.procs.iter().copied()).sum();
+        let verdict = if out == Outcome::Cleared {
+            if retried > 0 {
+                format!("通关·重{retried}")
+            } else {
+                "通关".to_string()
+            }
+        } else if retried > 0 {
+            format!("止步·重{retried}")
+        } else {
+            "止步".to_string()
+        };
+        println!(
+            "  {:<20}{:<8}{:>5}{:>18}{:>10}",
+            label,
+            verdict,
+            rows.len(),
+            format!("{low:.0}%（第 {at} 波）"),
+            if arts {
+                hits.to_string()
+            } else {
+                "—".to_string()
+            }
+        );
+        if arts && arts_rows.is_none() {
+            arts_rows = Some(rows);
+        }
+    }
+    // 逐人触发计数：一局里"每门战技至少触发 1 次"是验收项，
+    // 触发不了的战技等于卡面上写着一条不存在的规则。
+    if let Some(rows) = &arts_rows {
+        let mut parts: Vec<String> = Vec::new();
+        for (i, st) in starters.iter().enumerate() {
+            let n: u32 = rows
+                .iter()
+                .map(|r| r.procs.get(i).copied().unwrap_or(0))
+                .sum();
+            parts.push(format!("{}({}) {n} 次", st.name, st.art.name()));
+        }
+        println!("  · 逐人触发（战技那一组）：{}", parts.join(" · "));
+    }
+    let stacked: Vec<&str> = {
+        let mut v: Vec<(&str, usize)> = Vec::new();
+        for st in &starters {
+            match v.iter_mut().find(|(id, _)| *id == st.pantheon) {
+                Some((_, c)) => *c += 1,
+                None => v.push((st.pantheon.as_str(), 1)),
+            }
+        }
+        v.into_iter()
+            .filter(|(_, c)| *c >= usize::from(res_threshold))
+            .map(|(id, _)| id)
+            .collect()
+    };
+    println!(
+        "  · 共鸣：{}",
+        if stacked.is_empty() {
+            format!("这套阵容凑不出（需要同阵营 ≥{res_threshold} 尊），第三行与第二行只差一个开关")
+        } else {
+            format!(
+                "{} +{:.0}%（该阵营每尊神战力）· 超过 {} 尊不再叠",
+                stacked.join(" "),
+                f64::from(res_pct) * 100.0,
+                res_threshold
+            )
+        }
+    );
+    println!("  · 读法：战技那两行的差额是**兑现率**（账面零收益，实战有正有负）；");
+    println!("    第二行与第三行的差额才是共鸣本身。两个数不要混着说。");
+
+    println!();
+    println!("【起手香火扫描】k = 1.0 固定");
+    println!(
+        "  {:>10}  {:>5}{:>5}{:>14}{:>8}",
+        "起手香火", "起点", "波数", "最低血线（除 BOSS）", "终局Lv"
+    );
+    for start in [0u64, 500, 1000, 1500, 2000, 3000] {
+        let (rows, out, retried) = sim(1.0, start, !no_arts, res_pct);
+        // 单独看 BOSS 以外的最低血线：整局最低永远是 BOSS，
+        // 混在一起就看不见"前半段到底有没有压力"。
+        let picked: Vec<&Row> = rows.iter().filter(|r| r.room % 5 != 0).collect();
+        let (non_boss, at) = lowest_win(&picked);
+        println!(
+            "  {:>10}  {:>5}{:>5}{:>14}{:>8}",
+            start,
+            rows.first().map_or(0, |r| r.level),
+            rows.len(),
+            format!(
+                "{:.0}%（第 {at} 波）{}",
+                non_boss,
+                if out == Outcome::Cleared {
+                    " 通关".to_string()
+                } else if retried > 0 {
+                    format!(" 止步·重{retried}")
+                } else {
+                    " 止步".to_string()
+                }
+            ),
+            rows.last().map_or(0, |r| r.level)
+        );
+    }
+    println!("  · 「最低血线（除 BOSS）」才是前半段的压力。全篇最低永远是 BOSS，");
+    println!("    把它算进去，前 6 波是 85% 还是 50% 在表上看不出区别。");
+    println!("  · 量具已穿装备但**不含同名卡与人口扩张**：真实玩家只会更强，所以这是下界。");
+    println!("{}", "═".repeat(96));
+}
+
+// ─────────────────────────────────────────────────────────────
+// 人数解剖：把「少上一个人更强」拆到层
+// ─────────────────────────────────────────────────────────────
+
+/// 一场战斗的解剖结果。
+///
+/// # 为什么不只看血线
+/// `docs/18 §6.13` 的 ② 留了一句"`SIM_UNITS=2` 比 `=3` 稳一点"，并顺手给了
+/// 一个解释（集火与减员后的 DPS 衰减）。**那个解释是猜的**——血线只说"结果不同"，
+/// 说不出是站位、溢出、减员时序还是判定方式造成的。这个结构把这几样摊开：
+/// 溢出多少、谁先死、打到全灭还是拖到 45 秒按血量比判。
+///
+/// # 溢出为什么能精确算
+/// 本量具**关战技、关装备**（见 [`run_units`]），所以战场上没有任何治疗源，
+/// 目标血量单调下降，`hp_before` 就是上一次命中后的血量，逐击相减即精确。
+/// 实机开着战技时这条会偏高：战报里的 `target_hp_left` 是**触发之前**取的，
+/// 事后回血看不见。
+struct Dissect {
+    /// 玩家是否获胜。
+    won: bool,
+    /// 是否拖到 45 秒按血量比例判（而不是一方被打空）。
+    timed_out: bool,
+    /// 战斗实际时长（秒）。
+    elapsed: f32,
+    /// 我方血线（%）。
+    hp: f32,
+    /// 敌方血线（%）。
+    foe_hp: f32,
+    /// 我方打出的总伤害。
+    dealt: f32,
+    /// 其中"目标血不够吃"的那部分（溢出）。
+    wasted: f32,
+    /// 我方出手次数。
+    hits: u32,
+    /// 我方首次减员的时刻（秒）。
+    first_death: Option<f32>,
+    /// 敌方首个阵亡的时刻（秒）。
+    ///
+    /// 它是"集火"的直接读数：三尊集火同一个目标，首杀应该快 3 倍；
+    /// 三尊各打一列，首杀会被拖到最后（三个目标同时见底）。
+    foe_first_death: Option<f32>,
+    /// 我方阵亡人数。
+    lost: usize,
+    /// 我方击杀数。
+    killed: usize,
+}
+
+impl Dissect {
+    /// 溢出占我方总输出的比例。
+    fn waste_pct(&self) -> f32 {
+        if self.dealt <= 0.0 {
+            0.0
+        } else {
+            self.wasted / self.dealt * 100.0
+        }
+    }
+
+    /// 每击平均伤害。它是溢出的直接驱动量——`n` 越大单兵越薄，每击越小。
+    fn avg_hit(&self) -> f32 {
+        if self.hits == 0 {
+            0.0
+        } else {
+            self.dealt / self.hits as f32
+        }
+    }
+
+    /// 一行结局：`胜 54%` / `败 0%` / `超时胜 61%`。
+    fn verdict(&self) -> String {
+        let tag = if self.timed_out { "超时" } else { "" };
+        format!(
+            "{}{} {:.0}%",
+            tag,
+            if self.won { "胜" } else { "败" },
+            self.hp
+        )
+    }
+}
+
+/// 打一场并解剖。
+fn dissect(units: Vec<Unit>, rules: BattleRules) -> Dissect {
+    // 初始血量上限需要在移动进 `Battle` 之前抄下来：`Battle::new` 会排序并接管所有权。
+    let mut hp_of: std::collections::HashMap<u32, f32> =
+        units.iter().map(|u| (u.id, u.stats.max_hp)).collect();
+    let mut battle = Battle::new(units, rules);
+    battle.run_to_end();
+    let tz = battle.rules().tick_hz.max(1.0);
+
+    let mut dealt = 0.0f32;
+    let mut wasted = 0.0f32;
+    let mut hits = 0u32;
+    let mut first_death: Option<f32> = None;
+    let mut foe_first_death: Option<f32> = None;
+    let mut lost = 0usize;
+    let mut killed = 0usize;
+    for ev in &battle.log {
+        match ev {
+            tog_core::combat::BattleEvent::Attack {
+                tick,
+                attacker,
+                target,
+                damage,
+                target_hp_left,
+                ..
+            } => {
+                let hp_before = hp_of.get(target).copied().unwrap_or(0.0);
+                // 只统计己方输出（敌方 id 从 100 起，见 `probe_battle`）。
+                if *attacker < 100 {
+                    dealt += *damage;
+                    hits += 1;
+                    if *damage > hp_before {
+                        wasted += *damage - hp_before;
+                    }
+                }
+                hp_of.insert(*target, *target_hp_left);
+                let _ = tick;
+            }
+            tog_core::combat::BattleEvent::Death { tick, side, .. } => match side {
+                Side::Player => {
+                    lost += 1;
+                    if first_death.is_none() {
+                        first_death = Some(*tick as f32 / tz);
+                    }
+                }
+                Side::Enemy => {
+                    killed += 1;
+                    if foe_first_death.is_none() {
+                        foe_first_death = Some(*tick as f32 / tz);
+                    }
+                }
+            },
+            tog_core::combat::BattleEvent::Timeout { .. } => {}
+        }
+    }
+
+    Dissect {
+        won: battle.player_won(),
+        timed_out: matches!(
+            battle.result,
+            Some(tog_core::combat::BattleResult::Timeout(_))
+        ),
+        elapsed: battle.elapsed,
+        hp: battle.hp_ratio(Side::Player) * 100.0,
+        foe_hp: battle.hp_ratio(Side::Enemy) * 100.0,
+        dealt,
+        wasted,
+        hits,
+        first_death,
+        foe_first_death,
+        lost,
+        killed,
+    }
+}
+
+/// 按"每尊一个 (原型, PV)"造玩家队，按"三个基础向量单位"造敌人，打一场。
+///
+/// 敌人恒为 3 尊基础向量——这不是为了公平，是**游戏里就是这样**
+/// （`state.rs::begin_battle` 用 `PowerModel::from_rules`，敌人没有原型的性格）。
+/// 量具若把敌人也改成随人数分，量的就不是这个游戏了。
+fn probe_battle(
+    party: &[(tog_config::combat::ProtoKeyCfg, f32)],
+    seats: &[(u8, u8)],
+    foe_total: f32,
+    level: u16,
+) -> Dissect {
+    let cfg = config();
+    let rules = rules();
+    let mut units = Vec::with_capacity(party.len() + 3);
+    for (i, (proto, pv)) in party.iter().enumerate() {
+        let m = cfg.combat.prototype_model(*proto).expect("原型存在");
+        let (row, col) = seats[i];
+        units.push(
+            Unit::new(
+                u32::try_from(i).unwrap_or(0) + 1,
+                Side::Player,
+                level,
+                m.stats(*pv),
+                BoardPos::new(row, col),
+            )
+            .with_damage_kind(m.kind()),
+        );
+    }
+    let foe_each = foe_total / 3.0;
+    let model = PowerModel::from_rules(rules);
+    let foe_lv = rules
+        .level
+        .level_for_mult(foe_each / rules.base_stats.atk.max(1.0));
+    for j in 0..3usize {
+        let (row, col) = enemy_pos(j);
+        units.push(Unit::new(
+            u32::try_from(j).unwrap_or(0) + 100,
+            Side::Enemy,
+            foe_lv,
+            model.stats(foe_each),
+            BoardPos::new(row, col),
+        ));
+    }
+    let mut br = rules.battle;
+    // 解剖要读战报；模拟器默认关掉它是因为几十万场不读，这里只打几十场。
+    br.capture_log = true;
+    dissect(units, br)
+}
+
+/// 人数解剖量具。
+///
+/// # 它回答的问题
+/// `docs/18 §6.13` 修完 `def_growth` 之后留了一句：**"2 尊仍比 3 尊稳一点"**，
+/// 那是全轮唯一没收干净的东西。但 `SIM_UNITS=n` 那个开关**截断的是起手阵容**，
+/// 而三系 Core 分别是辅助（孔子）、坦克（地藏）、法师（老子）——
+/// 截到 2 尊，同时发生了两件事：
+///
+/// 1. 人数 3 → 2（同一份总 PV 摊给更少的人）
+/// 2. 构成（辅助+坦克+法师）→（辅助+坦克），法师那份 PV 被分给了辅助与坦克
+///
+/// 而三个原型的「每 100 PV 换多少血」并不相同（辅助 934 / 坦克 1560 / 法师 787），
+/// 所以第 2 件事会让**总血量**从 2155 涨到 2457（+14%），同时总 DPS 从 152 掉到 129。
+/// 一句话：那个开关量的是"换阵容"，不是"换人数"。
+///
+/// 于是这个量具分成两张表：
+/// - **A 表（纯几何）**：同一个原型 × n = 1..6，战技与装备全关。
+///   总 PV 不变、构成不变、只有人数变。人数若真有代价，这张表会单调地掉。
+/// - **B 表（复现残差）**：固定人数、换原型构成，直接看"把法师换成坦克"能不能
+///   把 2 尊那一档的稳定性搬到 3 尊身上。
+fn run_units() {
+    use tog_config::combat::ProtoKeyCfg;
+    let cfg = config();
+    let rules = rules();
+    let margin = f64::from(cfg.enemies.curve.player_headroom) as f32;
+    let level = 108u16;
+    let team_pv = rules.base_stats.atk * margin * rules.level.mult(level);
+    // 敌人总 PV 相对我方的倍数。1.0 = 势均力敌；1.53 是幕一 BOSS 的实际比值
+    // （301 / 197，见 `tog-sim run` 的第 9 波）。
+    let foe_ratio = std::env::var("SIM_FOE")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .unwrap_or(1.0);
+
+    println!();
+    println!("{}", "═".repeat(104));
+    println!("人数解剖 · 同一份总 PV（{team_pv:.0}）摊给 n 尊 · Lv{level}");
+    println!("  敌人恒为 3 尊基础向量，总 PV = 我方 × {foe_ratio:.2}（SIM_FOE 可改）");
+    println!("  战技 / 装备全部关闭：这一层只回答「人数本身有没有代价」，不掺触发与固定加成");
+    println!("{}", "═".repeat(104));
+
+    // ── A 表：同原型 × 人数 ──
+    //
+    // 三个解析列（总HP / 总EHP / 总DPS）必须**平**，它们是"守恒"的直接读数；
+    // 后四列才是战斗层的真实结果。解析列若不平，问题在属性层；
+    // 解析列平而结果不平，问题一定在几何层（站位 / 溢出 / 减员时序 / 判定方式）。
+    println!();
+    println!("【A · 同原型 n 扫】人数是唯一变量");
+    println!(
+        "  {:<8}{:>3}{:>8}{:>9}{:>9}{:>13}{:>8}{:>7}{:>7}{:>6}",
+        "原型", "n", "总HP", "总EHP", "总DPS", "结局", "溢出", "每击", "首减", "阵亡"
+    );
+    for key in ProtoKeyCfg::ALL {
+        let m = cfg.combat.prototype_model(key).expect("原型存在");
+        let hp_base = m.stats(100.0).max_hp;
+        let dps_base = {
+            let s = m.stats(100.0);
+            let off = if s.mag > s.atk { s.mag } else { s.atk };
+            s.atk_speed * off * (1.0 + s.crit_rate / 100.0 * (s.crit_dmg - 1.0))
+        };
+        for n in 1..=6usize {
+            let each = team_pv / n as f32;
+            let s = m.stats(each);
+            let md = tog_core::combat::mitigation(s.def, s.pen, &rules.battle);
+            let mr = tog_core::combat::mitigation(s.res, s.pen, &rules.battle);
+            let ehp = s.max_hp / ((1.0 - md) * (1.0 - mr)).sqrt();
+            let party: Vec<(ProtoKeyCfg, f32)> = (0..n).map(|_| (key, each)).collect();
+            let d = probe_battle(&party, &PLAYER_POS, team_pv * foe_ratio, level);
+            println!(
+                "  {:<8}{:>3}{:>8.0}{:>9.0}{:>9.1}{:>13}{:>7.1}{:>7.0}{:>7}{:>6}",
+                if n == 1 { key.name() } else { "" },
+                n,
+                s.max_hp * n as f32,
+                ehp * n as f32,
+                dps_base * each / 100.0 * n as f32,
+                d.verdict(),
+                d.waste_pct(),
+                d.avg_hit(),
+                d.first_death
+                    .map_or_else(|| "—".to_string(), |t| format!("{t:.1}s")),
+                format!("{}/{}", d.lost, n)
+            );
+        }
+        let _ = hp_base;
+        println!();
+    }
+
+    // ── B 表：固定人数、换构成 ──
+    //
+    // 这一张是给 `SIM_UNITS` 那个混淆做对照的。三系 Core 是"辅助+坦克+法师"，
+    // 如果把法师位换成第二个坦克，人数仍然是 3，但血量结构变了——
+    // 两者一对照就能分清"2 尊更稳"到底是人数还是构成。
+    let shapes: [(&str, Vec<ProtoKeyCfg>); 6] = [
+        (
+            "三系Core",
+            vec![ProtoKeyCfg::Support, ProtoKeyCfg::Tank, ProtoKeyCfg::Mage],
+        ),
+        ("辅+坦", vec![ProtoKeyCfg::Support, ProtoKeyCfg::Tank]),
+        (
+            "辅+坦+坦",
+            vec![ProtoKeyCfg::Support, ProtoKeyCfg::Tank, ProtoKeyCfg::Tank],
+        ),
+        (
+            "坦×3",
+            vec![ProtoKeyCfg::Tank, ProtoKeyCfg::Tank, ProtoKeyCfg::Tank],
+        ),
+        ("坦×2", vec![ProtoKeyCfg::Tank, ProtoKeyCfg::Tank]),
+        ("坦×1", vec![ProtoKeyCfg::Tank]),
+    ];
+    println!("【B · 人数固定、换构成】看「把法师位换成坦克」能不能替代「少上一个人」");
+    println!("  {:>10}{:>6}{:>8}", "阵容", "人数", "总HP");
+    for ratio in [1.0f32, 1.2, 1.4, 1.53] {
+        print!("{:>12}", format!("敌×{ratio:.2}"));
+    }
+    println!();
+    for (name, protos) in &shapes {
+        let each = team_pv / protos.len() as f32;
+        let total_hp: f32 = protos
+            .iter()
+            .map(|k| {
+                cfg.combat
+                    .prototype_model(*k)
+                    .expect("原型存在")
+                    .stats(each)
+                    .max_hp
+            })
+            .sum();
+        print!("  {name:>10}{:>6}{:>8.0}", protos.len(), total_hp);
+        for ratio in [1.0f32, 1.2, 1.4, 1.53] {
+            let party: Vec<(ProtoKeyCfg, f32)> = protos.iter().map(|k| (*k, each)).collect();
+            let d = probe_battle(&party, &PLAYER_POS, team_pv * ratio, level);
+            print!("{:>12}", d.verdict());
+        }
+        println!();
+    }
+
+    // ── C 表：站位 ──
+    //
+    // A 表证明了解析列全平、结果却随人数掉。那说明问题不在属性层，在**几何层**。
+    // 几何层只剩两个候选：溢出（已被 A 表的溢出列否掉：它随 n 变小）和
+    // **伤害有没有落到同一个目标上**。这一张表把它单独拎出来：
+    // 同一套人、同一份 PV、同一个敌人，只把阵位从"三列"改成"同列"。
+    const SEATS_SPREAD: [(u8, u8); 3] = [(0, 0), (0, 1), (0, 2)];
+    const SEATS_STACK: [(u8, u8); 3] = [(0, 0), (1, 0), (2, 0)];
+    println!();
+    println!("【C · 站位】同一套人、同一份 PV，只改站法（敌×{foe_ratio:.2}）");
+    println!(
+        "  {:<9}{:>4}{:>7}{:>11}{:>7}{:>9}{:>9}{:>7}{:>7}",
+        "阵容", "站位", "总HP", "结局", "时长", "我方首减", "敌方首杀", "击杀", "敌血"
+    );
+    for (name, protos) in &shapes {
+        let each = team_pv / protos.len() as f32;
+        let party: Vec<(ProtoKeyCfg, f32)> = protos.iter().map(|k| (*k, each)).collect();
+        let total_hp: f32 = protos
+            .iter()
+            .map(|k| {
+                cfg.combat
+                    .prototype_model(*k)
+                    .expect("原型存在")
+                    .stats(each)
+                    .max_hp
+            })
+            .sum();
+        for (label, seats) in [("三列", &SEATS_SPREAD), ("同列", &SEATS_STACK)] {
+            let d = probe_battle(&party, &seats[..protos.len()], team_pv * foe_ratio, level);
+            println!(
+                "  {:<9}{:>4}{:>7.0}{:>11}{:>7}{:>9}{:>9}{:>7}{:>7}",
+                if label == "三列" { name } else { "" },
+                label,
+                total_hp,
+                d.verdict(),
+                format!(
+                    "{:.0}s{:.0}",
+                    d.elapsed,
+                    if d.timed_out { "超" } else { "" }
+                ),
+                d.first_death
+                    .map_or_else(|| "—".to_string(), |t| format!("{t:.1}s")),
+                d.foe_first_death
+                    .map_or_else(|| "—".to_string(), |t| format!("{t:.1}s")),
+                format!("{}/3", d.killed),
+                format!("{:.0}%", d.foe_hp)
+            );
+        }
+    }
+
+    println!();
+    println!("  读法：");
+    println!("  · A 表三个解析列必须平——它们平了，说明「属性层守恒」这件事仍然成立；");
+    println!("    此时结果若还随 n 变，原因只可能在几何层，不在数值层。");
+    println!("  · 溢出 = 击杀时打在尸体上的那部分伤害。单兵越薄每击越小，溢出越少，");
+    println!("    所以「人多」在溢出这一项上是**占便宜**的；它若同时更差，说明另有原因。");
+    println!("  · 首减 = 我方第一个阵亡的时刻。它是「减员后 DPS 衰减」的那个时刻。");
+    println!("  · B 表横行比：人数一样、构成不同的两行，差异全部来自构成；");
+    println!("    竖列比：同一个阵容在四档敌人强度下的排序稳不稳。");
+    println!("  · C 表只看「三列 → 同列」这一跳：敌方首杀若显著提前，说明人多的代价");
+    println!("    不是「战力摊薄」，是「伤害被摊到不同目标上」——那支箭要往目标选择上射。");
+    println!("{}", "═".repeat(104));
+}
+
+#[cfg(test)]
+mod gap_tests {
+    use super::*;
+
+    fn gods(lvs: [u16; 6]) -> [GodState; 6] {
+        let mut out = [GodState { lv: 1, xp: 0.0 }; 6];
+        for (slot, &lv) in out.iter_mut().zip(lvs.iter()) {
+            slot.lv = lv;
+        }
+        out
+    }
+
+    /// 旋钮关掉时必须恒等——否则全部历史数字（docs/09、12、14）都失去可比性。
+    #[test]
+    fn 不限时与原始等级相同() {
+        let g = gods([60, 8, 8, 8, 8, 8]);
+        assert_eq!(effective_levels(&g, f64::INFINITY), [60, 8, 8, 8, 8, 8]);
+    }
+
+    /// 只压超出的那一个，其余不动。均级 60/6=10，1.5 倍即 15。
+    #[test]
+    fn 只压超出均级倍数的单位() {
+        let g = gods([20, 8, 8, 8, 8, 8]);
+        assert_eq!(effective_levels(&g, 1.5), [15, 8, 8, 8, 8, 8]);
+    }
+
+    /// 均级取**原始**等级：85/6×2 = 28.33 → 28。
+    /// 若改用折算后的均级，函数会自指收敛，这条断言就是那个 bug 的探针。
+    #[test]
+    fn 均级按原始等级算() {
+        let g = gods([60, 5, 5, 5, 5, 5]);
+        assert_eq!(effective_levels(&g, 2.0)[0], 28);
+    }
+
+    /// 全员同等级时上限不该生效：人人 1 级、k=1.0 也不能把人压到 0 级。
+    #[test]
+    fn 全员同级时不上限也不归零() {
+        let g = gods([1, 1, 1, 1, 1, 1]);
+        assert_eq!(effective_levels(&g, 1.0), [1, 1, 1, 1, 1, 1]);
+    }
 }

@@ -29,16 +29,39 @@ pub struct PowerModel {
     base: Stats,
     anchor: f32,
     kind: DamageKind,
+    def_growth: f32,
 }
 
 impl PowerModel {
     /// 用 1 级裸装基准属性构造。`base.atk` 同时是 PV 的锚点（100）。
+    ///
+    /// 防御缩放指数默认 `1.0`（与生命/攻击同比例），即 2026-12-02 之前的旧口径。
+    /// 正式战斗请走 [`PowerModel::from_rules`]，它读 `combat.ron` 的 `def_growth`。
     #[must_use]
     pub fn new(base: Stats) -> Self {
         Self {
             base,
             anchor: base.atk,
             kind: DamageKind::Physical,
+            def_growth: 1.0,
+        }
+    }
+
+    /// 按一场战斗的规则包构造。基准向量 + 防御缩放指数都从这里取。
+    ///
+    /// # 为什么要单独一个构造函数
+    ///
+    /// `PowerModel::new(rules.base_stats)` 分散在四处（实机敌人、量具敌人、量具玩家、
+    /// 流派流水线）。防御指数若只接到其中三处，剩下那一处会静默沿用旧口径，
+    /// 而症状是"量具里能过、游戏里过不了"——和 `docs/18 §6.3` 那次偏差同型。
+    /// 所以让"基准向量"与"防御口径"只能一起取。
+    #[must_use]
+    pub fn from_rules(rules: &crate::Rules) -> Self {
+        Self {
+            base: rules.base_stats,
+            anchor: rules.base_stats.atk,
+            kind: DamageKind::Physical,
+            def_growth: rules.battle.def_growth,
         }
     }
 
@@ -52,7 +75,23 @@ impl PowerModel {
             base,
             anchor,
             kind: DamageKind::Physical,
+            def_growth: 1.0,
         }
+    }
+
+    /// 防御腿的 PV 缩放指数。`1.0` = 与生命/攻击同比例；`0.0` = 绝对值。
+    ///
+    /// 见 [`PowerModel::stats`] 的注释：这一项是"总战力是否随人数守恒"的开关。
+    #[must_use]
+    pub fn with_def_growth(mut self, exp: f32) -> Self {
+        self.def_growth = exp.clamp(0.0, 1.0);
+        self
+    }
+
+    /// 防御腿当前的缩放指数。
+    #[must_use]
+    pub fn def_growth(&self) -> f32 {
+        self.def_growth
     }
 
     /// 声明这套属性走哪条伤害腿。只影响 [`PowerModel::pv_of`] 的反查口径。
@@ -81,15 +120,64 @@ impl PowerModel {
     }
 
     /// `pv` 对应的属性。负值按 0 处理。
+    ///
+    /// # 两条腿的缩放率不同（2026-12-02）
+    ///
+    /// 生命/攻击/法强是**线性腿**，乘 `k = pv / anchor`；
+    /// 防御/抗性是**凹腿**，乘 `k^def_growth`，默认指数 `0.0`（绝对值）。
+    ///
+    /// ## 为什么不能一起乘 k
+    ///
+    /// `MIT = DEF / (DEF + k_mit)` 是凹函数，所以"属性减半"不等于"减伤减半"，
+    /// 而是**减伤掉得更多**。当队伍把同一个 PV 摊到更多人身上时：
+    ///
+    /// ```text
+    /// 一个人拿 197 PV：DEF = 48×1.97 = 94.6 → 减伤 24.0% → EHP 系数 1.32
+    /// 三个人各拿 65.7 PV：DEF = 48×0.657 = 31.5 → 减伤  9.5% → EHP 系数 1.11
+    /// ```
+    ///
+    /// 总生命守住了（1×934 = 3×613），**总有效生命没守住**（2552 vs 2076）。
+    /// 于是"团队战力不随人数增长"这句设计意图只在 DPS 腿成立，EHP 腿是漏的——
+    /// 实测后果很硬：`SIM_UNITS=1` 首遍通关 BOSS 301，`SIM_UNITS=3` 要烧一点神火。
+    ///
+    /// **上阵是负收益**，而整个商店/布阵循环都在鼓励上阵。
+    ///
+    /// ## 指数取 0 的理由
+    ///
+    /// EHP ∝ `HP × 1/(1−MIT(DEF))`。要让 EHP 与 `k` 成正比，需要 `MIT` 与 `k` 无关，
+    /// 即 `DEF` 不随 `k` 变——也就是指数 0。这不是权宜，是**唯一精确解**。
+    ///
+    /// 它也正好是参考表（`docs/王者万象棋英雄属性数值表.xlsx`）的做法：
+    /// 防御/抗性只有 10/40/100/150/200 五个节点跳变、200 级封顶，
+    /// 1 级到 999 级只从 20 涨到 32，而生命涨了 100 倍。
+    /// 换句话说，**防御在他们那儿本来就是绝对值，不是成长属性**。
+    ///
+    /// ## 顺带修掉的两处
+    ///
+    /// ① **后期触顶**：旧口径下 `DEF = 92 × 27.39 = 2520`（999 级坦克），
+    ///    减伤被 `cap = 0.75` 削平——六个原型的防御差异在高等级全部消失。
+    /// ② **敌我漂移**：敌人单兵 PV 随幕递增（25 → 75），它的减伤从 4% 涨到 20%；
+    ///    玩家单兵 PV 摊薄后几乎不动（5.7% → 9.5%）。最后一波除了 PV 差，
+    ///    还白送敌人约 9pp 的 EHP——这是"幕一只有 BOSS 咬人"的一个隐藏来源。
+    ///
+    /// 指数留在参数里而不是写死 0：将来若要让防御重新随等级成长，
+    /// 改配置即可，且量具 `tog-sim curve` 会立刻显示 EHP 不再守恒。
     #[must_use]
     pub fn stats(&self, pv: f32) -> Stats {
         let k = (pv / self.anchor.max(f32::EPSILON)).max(0.0);
+        // `0.0f32.powf(0.0)` 在 Rust 里是 1，看起来正好，但 `k = 0` 表示
+        // "这个单位没有战力"，它不该穿着一身防御上场——所以零先单独处理。
+        let d = if k <= f32::EPSILON {
+            0.0
+        } else {
+            k.powf(self.def_growth)
+        };
         Stats {
             atk: self.base.atk * k,
             mag: self.base.mag * k,
             max_hp: self.base.max_hp * k,
-            def: self.base.def * k,
-            res: self.base.res * k,
+            def: self.base.def * d,
+            res: self.base.res * d,
             ..self.base
         }
     }
@@ -213,6 +301,73 @@ mod tests {
         assert!((PowerModel::anchored(mage, 100.0).pv_of(&mage) - 0.0).abs() < 1e-6);
     }
 
+    /// **人数守恒**：防御走绝对值时，同一份总 PV 摊给几个人，总有效血量不变。
+    ///
+    /// # 这条测试守的是什么
+    ///
+    /// `run::god_pv` 把全队 PV 除以人数——"人多每人更薄，总量不变"。
+    /// 在 DPS 腿上这句话恒成立（线性），在 EHP 腿上**只有在 `MIT` 与 PV 无关时才成立**。
+    /// 而 `MIT = DEF/(DEF+k)` 是凹的：DEF 跟着 k 缩，MIT 掉得比 k 更快，总 EHP 就掉。
+    ///
+    /// 实测（γ=1，6 尊，Lv108）：总 EHP 比 1 尊低 **27.8%**，总 DPS 一分不差。
+    /// 也就是说"上阵更多英雄"是纯亏的——而整个商店/布阵循环都在鼓励上阵。
+    #[test]
+    fn 防御绝对值时总有效血量不随人数掉() {
+        let total_pv = 300.0f32;
+        let rules = test_rules();
+        let ehp_at = |n: f32, growth: f32| {
+            let m = PowerModel::new(base()).with_def_growth(growth);
+            let s = m.stats(total_pv / n);
+            let md = mitigation(s.def, 0.0, &rules);
+            let mr = mitigation(s.res, 0.0, &rules);
+            n * s.max_hp / ((1.0 - md) * (1.0 - mr)).sqrt()
+        };
+        let one = ehp_at(1.0, 0.0);
+        for n in [2.0, 3.0, 4.0, 6.0] {
+            let got = ehp_at(n, 0.0);
+            assert!(
+                (got / one - 1.0).abs() < 1e-4,
+                "{n} 尊的总有效血量 {got:.1} 与 1 尊的 {one:.1} 不等：摊薄没有守恒"
+            );
+        }
+    }
+
+    /// **证红**：同一个式子，指数取 1.0（旧口径）就必须**不守恒**。
+    ///
+    /// 没有这一条，上面那条测试等于自证：谁也不知道那个 `abs() < 1e-4`
+    /// 是因为口径正确，还是因为断言写宽了。守卫要先在已知坏样本上报警。
+    #[test]
+    fn 防御随战力涨时总有效血量会掉() {
+        let total_pv = 300.0f32;
+        let rules = test_rules();
+        let ehp_at = |n: f32| {
+            let m = PowerModel::new(base()).with_def_growth(1.0);
+            let s = m.stats(total_pv / n);
+            let md = mitigation(s.def, 0.0, &rules);
+            let mr = mitigation(s.res, 0.0, &rules);
+            n * s.max_hp / ((1.0 - md) * (1.0 - mr)).sqrt()
+        };
+        let one = ehp_at(1.0);
+        let six = ehp_at(6.0);
+        assert!(
+            six < one * 0.85,
+            "旧口径下 6 尊总 EHP {six:.1} 应显著低于 1 尊 {one:.1}（实测 −28%）"
+        );
+    }
+
+    /// 指数不影响 `k = 1`：PV=100 时属性逐位等于原型向量。
+    ///
+    /// 这条是"改防御口径不动配平"的保证。`check_prototypes` 的 92–108
+    /// 与 20 件装备的 `pv_t1` 全部在 PV≈100 上取值，若指数连 k=1 都要动，
+    /// 那一整批反算会在不知不觉中全部偏掉。
+    #[test]
+    fn 防御指数不影响基准点() {
+        for growth in [0.0, 0.5, 1.0] {
+            let s = PowerModel::new(base()).with_def_growth(growth).stats(100.0);
+            assert_eq!(s, base(), "指数 {growth} 在 PV=100 上改了属性");
+        }
+    }
+
     /// 配平口径用的规则包：与 `combat.ron` 当前的 `k=300 / cap=0.75` 一致。
     fn test_rules() -> BattleRules {
         BattleRules {
@@ -222,6 +377,11 @@ mod tests {
                 k: 300.0,
                 cap: 0.75,
             },
+            // 与 `combat.ron` 同值。这条夹具只喂给 `combat_power`（配平口径），
+            // 而配平在 PV≈100 上取值——`k = 1` 时指数怎么取都不影响结果，
+            // 下面那条"PV 213 而非 200"验的是 `PowerModel::new` 的**旧口径**，
+            // 与本字段无关（`new` 恒为 1.0）。
+            def_growth: 0.0,
             crushing: crate::combat::Crushing {
                 min_level: 999,
                 level_ratio: 0.5,

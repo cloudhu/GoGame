@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "万神黄昏 · 八流派千局模拟器（经济层 + 真实血量战斗）"
+description = "水浒108 · 八流派千局模拟器（经济层 + 真实血量战斗）"
 
 # 从「rustc 直编的单文件」升级为 workspace 成员：
 # 1) 公式不再抄一份——等级曲线、敌人表、装备当量全部来自 config/*.ron

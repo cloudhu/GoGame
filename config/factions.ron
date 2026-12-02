@@ -14,6 +14,14 @@
 //   1. 每阵营 4 神祇（1 核心 + 2 辅助 + 1 战术），不按 6 做，控美术成本
 //   2. 词条池由阵营锁定筛选，池子总量扩大但玩家可见池不变
 //   3. 霜蚀/布道为"反制型"阵营，对 Boss 有硬上限（见 boss_resistance）
+//
+// 【每尊神的 art 是必填的（2026-12-02）】
+//   在这之前，一尊神进战斗只带 proto + 等级折算的属性，role/rank/note 都不进战斗。
+//   结果是 32 尊神在战斗里只有 6 种行为——同阶同原型的两尊神（例如老子与尼约德，
+//   同 5 阶、同法师、逐位相同）可以逐个二进制位互换。
+//   art（战技）把第三样东西送进战斗：同一份属性，不同的节奏。
+//   收益**从该原型的基础属性里切出**，净 PV 为零（见 crates/tog-core/src/arts.rs）。
+//   `check_factions` 断言：同一(阶位, 原型)组内的神不得共用一门战技。
 
 (
     schema_version: 2,
@@ -35,10 +43,10 @@
             death_line: "阵型被打乱，德望清零重计",
             counter: "位移/换位类敌人",
             gods: [
-                (id: "kongzi",   name: "孔子", role: "Core", proto: Support, rank: 5,   note: "礼，位次加成源，定为 C 位"),
-                (id: "mengzi",   name: "孟子", role: "Support", proto: Mage, rank: 3,   note: "义，德望阈值加速"),
-                (id: "xunzi",    name: "荀子", role: "Support", proto: Tank, rank: 4,   note: "法，阵型容错，允许 1 处错位不清零"),
-                (id: "zhougong", name: "周公", role: "Tactic", proto: Support, rank: 2, note: "制，整备阶段可重排 2 个阵位"),
+                (id: "kongzi",   name: "孔子", role: "Core", proto: Support, rank: 5,   art: Cleave, note: "礼，位次加成源，定为 C 位"),
+                (id: "mengzi",   name: "孟子", role: "Support", proto: Mage, rank: 2,   art: Cleave, note: "义，德望阈值加速"),
+                (id: "xunzi",    name: "荀子", role: "Support", proto: Tank, rank: 4,   art: Bulwark, note: "法，阵型容错，允许 1 处错位不清零"),
+                (id: "zhougong", name: "周公", role: "Tactic", proto: Support, rank: 2, art: Cleave, note: "制，整备阶段可重排 2 个阵位"),
             ],
             compliance: "历史人物，风险低，可直接使用本名",
         ),
@@ -56,10 +64,10 @@
             death_line: "无人阵亡时业力枯竭，轮转断供",
             counter: "不击杀只消耗的拖延型敌人",
             gods: [
-                (id: "dizang",   name: "地藏", role: "Core", proto: Tank, rank: 6,       note: "业力总量上限 +100%"),
-                (id: "guanyin",  name: "观音", role: "Support", proto: Support, rank: 3, note: "救度，友方阵亡时返还 30% 业力"),
-                (id: "wenshu",   name: "文殊", role: "Support", proto: Mage, rank: 4,    note: "慧，业力兑换效率 +25%"),
-                (id: "weituo",   name: "韦陀", role: "Tactic", proto: Tank, rank: 1,     note: "护法，可替 1 名友方承伤 1 次"),
+                (id: "dizang",   name: "地藏", role: "Core", proto: Tank, rank: 6,       art: Bulwark, note: "业力总量上限 +100%"),
+                (id: "guanyin",  name: "观音", role: "Support", proto: Support, rank: 2, art: LastStand, note: "救度，友方阵亡时返还 30% 业力"),
+                (id: "wenshu",   name: "文殊", role: "Support", proto: Mage, rank: 4,    art: Charge, note: "慧，业力兑换效率 +25%"),
+                (id: "weituo",   name: "韦陀", role: "Tactic", proto: Tank, rank: 1,     art: Bulwark, note: "护法，可替 1 名友方承伤 1 次"),
             ],
             compliance: "佛菩萨形象在大陆有宗教合规风险，建议泛化为「护法/修行者」称谓或架空化",
         ),
@@ -77,10 +85,10 @@
             death_line: "丹元未成即陨落，前期几乎无战力",
             counter: "快攻型连续精英房",
             gods: [
-                (id: "laozi",    name: "老子", role: "Core", proto: Mage, rank: 5,           note: "丹元上限 +50%，一炉可存 2 次"),
-                (id: "zhuangzi", name: "庄子", role: "Support", proto: Mage, rank: 4,        note: "逍遥，丹元转化时额外 +20%"),
-                (id: "liezi",    name: "列子", role: "Support", proto: Ranger, rank: 3,      note: "御风，每回合丹元获取 +1"),
-                (id: "zhangdaoling", name: "张道陵", role: "Tactic", proto: Support, rank: 2, note: "正一，可提前 1 回合点火"),
+                (id: "laozi",    name: "老子", role: "Core", proto: Mage, rank: 5,           art: Charge, note: "丹元上限 +50%，一炉可存 2 次"),
+                (id: "zhuangzi", name: "庄子", role: "Support", proto: Mage, rank: 4,        art: Cleave, note: "逍遥，丹元转化时额外 +20%"),
+                (id: "liezi",    name: "列子", role: "Support", proto: Ranger, rank: 2,      art: Charge, note: "御风，每回合丹元获取 +1"),
+                (id: "zhangdaoling", name: "张道陵", role: "Tactic", proto: Support, rank: 2, art: Charge, note: "正一，可提前 1 回合点火"),
             ],
             compliance: "三清为宗教崇拜对象，建议用「真人/散仙」泛化，避免直接使用三清名号",
         ),
@@ -98,10 +106,10 @@
             death_line: "英灵位耗尽后无二次机会",
             counter: "放逐/禁止复活类敌人",
             gods: [
-                (id: "odin",      name: "奥丁", role: "Core", proto: Warrior, rank: 6,    note: "英灵位 +1"),
-                (id: "thor",      name: "托尔", role: "Support", proto: Warrior, rank: 5, note: "雷，英灵再战时属性 60%→80%"),
-                (id: "tyr",       name: "提尔", role: "Support", proto: Tank, rank: 3,    note: "誓，英灵阵亡给全队 +N 级"),
-                (id: "heimdall",  name: "海姆达尔", role: "Tactic", proto: Ranger, rank: 1, note: "守望，可预知下一房敌人标签"),
+                (id: "odin",      name: "奥丁", role: "Core", proto: Warrior, rank: 6,    art: Charge, note: "英灵位 +1"),
+                (id: "thor",      name: "托尔", role: "Support", proto: Warrior, rank: 5, art: Charge, note: "雷，英灵再战时属性 60%→80%"),
+                (id: "tyr",       name: "提尔", role: "Support", proto: Tank, rank: 3,    art: Bulwark, note: "誓，英灵阵亡给全队 +N 级"),
+                (id: "heimdall",  name: "海姆达尔", role: "Tactic", proto: Ranger, rank: 1, art: LastStand, note: "守望，可预知下一房敌人标签"),
             ],
             compliance: "北欧神话为公版，无风险",
         ),
@@ -119,10 +127,10 @@
             death_line: "凛冬回合被集火，增长中断且属性下降",
             counter: "长线消耗、卡季节节奏的敌人",
             gods: [
-                (id: "njord",   name: "尼约德", role: "Core", proto: Mage, rank: 5,      note: "海与风，凛冬惩罚减半"),
-                (id: "freyr",   name: "弗雷", role: "Support", proto: Support, rank: 4, note: "丰饶，增长 +1 级/回合"),
-                (id: "freya",   name: "芙蕾雅", role: "Support", proto: Mage, rank: 3,   note: "魔法，凛冬回合仍保留 50% 增长"),
-                (id: "gerd",    name: "葛德", role: "Tactic", proto: Ranger, rank: 2,   note: "光，可跳过 1 次凛冬"),
+                (id: "njord",   name: "尼约德", role: "Core", proto: Mage, rank: 5,      art: Cleave, note: "海与风，凛冬惩罚减半"),
+                (id: "freyr",   name: "弗雷", role: "Support", proto: Support, rank: 4, art: LastStand, note: "丰饶，增长 +1 级/回合"),
+                (id: "freya",   name: "芙蕾雅", role: "Support", proto: Mage, rank: 2,   art: Swift, note: "魔法，凛冬回合仍保留 50% 增长"),
+                (id: "gerd",    name: "葛德", role: "Tactic", proto: Ranger, rank: 2,   art: Swift, note: "光，可跳过 1 次凛冬"),
             ],
             compliance: "北欧神话为公版，无风险",
         ),
@@ -140,10 +148,10 @@
             death_line: "对免疫霜蚀的敌人完全失效",
             counter: "免疫/净化类敌人、Boss",
             gods: [
-                (id: "ymir",      name: "伊米尔", role: "Core", proto: Tank, rank: 6,        note: "始祖，霜蚀层上限 10→15"),
-                (id: "surtr",     name: "苏尔特尔", role: "Support", proto: Mage, rank: 4,    note: "火，霜封时附加灼烧"),
-                (id: "fenrir",    name: "芬里尔", role: "Support", proto: Assassin, rank: 3, note: "噬，对霜封目标伤害 +50%"),
-                (id: "loki",      name: "洛基", role: "Tactic", proto: Assassin, rank: 1,   note: "双阵营：同时计为 Aesir 与 Jotunn"),
+                (id: "ymir",      name: "伊米尔", role: "Core", proto: Tank, rank: 6,        art: LastStand, note: "始祖，霜蚀层上限 10→15"),
+                (id: "surtr",     name: "苏尔特尔", role: "Support", proto: Mage, rank: 4,    art: Swift, note: "火，霜封时附加灼烧"),
+                (id: "fenrir",    name: "芬里尔", role: "Support", proto: Assassin, rank: 3, art: Swift, note: "噬，对霜封目标伤害 +50%"),
+                (id: "loki",      name: "洛基", role: "Tactic", proto: Assassin, rank: 1,   art: Cleave, note: "双阵营：同时计为 Aesir 与 Jotunn"),
             ],
             compliance: "北欧神话为公版，无风险",
         ),
@@ -161,10 +169,10 @@
             death_line: "本体被斩，化身全灭",
             counter: "范围伤害、斩首型敌人",
             gods: [
-                (id: "vishnu",   name: "毗湿奴", role: "Core", proto: Mage, rank: 6,       note: "化身本源，化身 30%→40%"),
-                (id: "shiva",    name: "湿婆", role: "Support", proto: Assassin, rank: 5, note: "灭，化身阵亡自爆"),
-                (id: "indra",    name: "因陀罗", role: "Support", proto: Ranger, rank: 3,  note: "雷，化身上限 +1"),
-                (id: "garuda",   name: "迦楼罗", role: "Tactic", proto: Ranger, rank: 2,   note: "金翅，可把 1 化身转为治疗"),
+                (id: "vishnu",   name: "毗湿奴", role: "Core", proto: Mage, rank: 6,       art: Charge, note: "化身本源，化身 30%→40%"),
+                (id: "shiva",    name: "湿婆", role: "Support", proto: Assassin, rank: 5, art: Charge, note: "灭，化身阵亡自爆"),
+                (id: "indra",    name: "因陀罗", role: "Support", proto: Ranger, rank: 3,  art: Cleave, note: "雷，化身上限 +1"),
+                (id: "garuda",   name: "迦楼罗", role: "Tactic", proto: Ranger, rank: 2,   art: Cleave, note: "金翅，可把 1 化身转为治疗"),
             ],
             compliance: "印度教现存宗教，湿婆/毗湿奴为崇拜对象，建议架空化处理",
         ),
@@ -182,10 +190,10 @@
             death_line: "对高等级敌人无法归化，全程无收益",
             counter: "高等级单体、Boss",
             gods: [
-                (id: "paul_bunyan",  name: "保罗·班扬", role: "Core", proto: Warrior, rank: 6,   note: "伐木巨人，归化判定 +20%"),
-                (id: "john_henry",   name: "约翰·亨利", role: "Support", proto: Tank, rank: 4,   note: "钢轨，信众属性 20%→35%"),
-                (id: "sam_uncle",    name: "山姆大叔", role: "Support", proto: Support, rank: 3, note: "征召，信众上限 +1"),
-                (id: "annie_oakley", name: "安妮·奥克利", role: "Tactic", proto: Ranger, rank: 1, note: "神射，可远程标记归化目标"),
+                (id: "paul_bunyan",  name: "保罗·班扬", role: "Core", proto: Warrior, rank: 6,   art: Cleave, note: "伐木巨人，归化判定 +20%"),
+                (id: "john_henry",   name: "约翰·亨利", role: "Support", proto: Tank, rank: 4,   art: LastStand, note: "钢轨，信众属性 20%→35%"),
+                (id: "sam_uncle",    name: "山姆大叔", role: "Support", proto: Support, rank: 3, art: Bulwark, note: "征召，信众上限 +1"),
+                (id: "annie_oakley", name: "安妮·奥克利", role: "Tactic", proto: Ranger, rank: 1, art: Swift, note: "神射，可远程标记归化目标"),
             ],
             // 合规要点：只用公版民俗原型；禁止使用温迪戈/Skinwalker 等原住民禁忌形象；
             //           "美国众神/American Gods" 为尼尔·盖曼作品商标，禁用
@@ -379,6 +387,47 @@
         count: 11,                     // 单局词条掉落次数（15 房里 11 次给词条）
         draft: 3,                      // 每次三选一（原为四选一，实测过于宽松）
         note: "改任一项都必须重跑 tools/sim2，成型率会整档漂移",
+    ),
+
+    // ══ 战技兑现率补偿（P0-1，2026-12-02）══════════════════
+    // 战技的收益从原型属性里切出，切多少按"无限次出手"的等价算。
+    // 一场波次战斗只打 5–10 下，"每 4 击 ×1.8"只兑现一次——切多了就是暗税。
+    //
+    // 【实测反解，别手调】`tog-sim run` 的【P0 三件套】，三系 Core 阵容：
+    //   ratio  1.00 → 最低血线 36%（基线 46%，**掉 10pp，超出 5pp 预算**）
+    //   ratio  0.70 → 44%（−2pp）
+    //   ratio  0.65 → 47%（+1pp）  ← 取这一档
+    //   ratio  0.50 → 48%（+2pp）
+    //   ratio  0.00 → 首遍就赢 BOSS（301）· 20% 血线，没有第二次
+    // 解析估计也对得上：孔子每 3 击触发，平均一战 8 下 ≈ 兑现 0.75；
+    // 老子每 4 击、一战 6 下 ≈ 0.69。取 0.65 是"实测中性点再往下一点"。
+    // 改任何一门战技的 n / m / 阈值，兑现率都会变，必须重跑量具重解这个数。
+    arts: (
+        carve_ratio: 0.65,
+    ),
+
+    // ══ 阵营共鸣（P0-2，2026-12-02）════════════════════════
+    // 同阵营凑够 threshold 尊 → 该阵营每尊神战力 ×(1 + pct)。
+    //
+    // 为什么是"战力倍率"而不是"某属性 +10%"：
+    //   属性是分腿的。法师的 atk 是 0、战士的 crit_rate 是 0，把"儒 = 防御 +10%"
+    //   写进配置，落到法师身上就是一个乘 1.1 仍是 0 的空操作——而且不会报错。
+    //   战力倍率在 PowerModel 之前生效，由六种原型各自换算成形状，没有这个洞。
+    //   代价是共鸣不自带性格；性格留给词条与阵营机制（尚未实现）。
+    //
+    // 超过阈值不再叠加（阶梯会让"能凑就凑满"变成唯一解）。
+    //
+    // 【实测定的幅度，别手调】`tog-sim run` 的【P0 三件套】，阵容
+    // `儒×2 + 释×1`（SIM_SHAPE），一次只动这一个数：
+    //   +4%  → 首遍输 BOSS，重打后 48% 血线通关（神火 −1）
+    //   +6%  → **首遍赢 BOSS**，29% 血线通关（神火 −0）
+    //   +8%/+10% → 同上（29–30%）：再多也不改变结局，只是把同一场赢打得更宽
+    // 拐点落在 4–6% 之间，说明 BOSS 本来就在刀锋上；取 6% 是"刚好够翻盘"，
+    // 再往上加只是为了数字好看。注意 6.7% 是**全队**的等效增幅
+    // （3 尊里 2 尊各 +6%），不是每人 +6% 那样加总。
+    resonance: (
+        threshold: 2,
+        pct: 0.06,
     ),
 
     // ══ 反制型阵营对 Boss 的硬上限 ═════════════════════════

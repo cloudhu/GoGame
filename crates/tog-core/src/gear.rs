@@ -220,6 +220,34 @@ pub fn apply_standing(base: Stats, standing: &[Standing]) -> Stats {
     s
 }
 
+/// 觉醒面板乘区。
+///
+/// 只放大**五个线性属性**（攻 / 法强 / 生命 / 物防 / 抗性），不动攻速、暴击率、
+/// 暴击伤害、穿透。理由不是省事：
+/// - 攻速 ×1.2 等于"出手频率 +20%"，DPS 增益比 20% 大得多，而且会让觉醒单位
+///   在行动条上插队——那是另一档强度，不是"面板更高"；
+/// - 暴击率按百分点存（`25.0` 表示 25%），乘出来不是百分比，语义就错了。
+///
+/// 万象棋的原话说的是"面板战斗数值明显高于同等级未觉醒单位"，这里照字面实现。
+#[must_use]
+pub fn awaken(base: Stats, mult: f32) -> Stats {
+    let pct = mult - 1.0;
+    if pct.abs() <= f32::EPSILON {
+        return base;
+    }
+    let mut s = base;
+    for stat in [
+        GearStat::Atk,
+        GearStat::Mag,
+        GearStat::Hp,
+        GearStat::Def,
+        GearStat::Res,
+    ] {
+        s = stat.scale(s, pct);
+    }
+    s
+}
+
 /// 触发时机。
 ///
 /// 只保留引擎**真能观测到**的四类。这不是保守，是 `docs/18` 21 条断链的共同教训：
@@ -509,6 +537,28 @@ mod tests {
             crit_dmg: 1.5,
             pen: 0.0,
         }
+    }
+
+    /// 觉醒乘区只放大五个面板属性，**不动攻速、暴击、穿透**。
+    ///
+    /// 这条守的是一个容易犯的懒：把 `*mult` 一把梭到整个 `Stats` 上，
+    /// 于是"面板更高"偷偷变成了"出手更快 + 暴击更多 + 破甲更深"——
+    /// 三项乘在一起，实际强度远超配置里写的 1.2。
+    #[test]
+    fn 觉醒只放大面板属性() {
+        let b = base();
+        let out = awaken(b, 1.2);
+        assert!((out.atk - 120.0).abs() < 1e-4);
+        assert!((out.max_hp - 1200.0).abs() < 1e-4);
+        assert!((out.def - 60.0).abs() < 1e-4);
+        assert!((out.res - 60.0).abs() < 1e-4);
+        assert!((out.atk_speed - b.atk_speed).abs() < 1e-6, "攻速不是面板");
+        assert!((out.crit_rate - b.crit_rate).abs() < 1e-6);
+        assert!((out.crit_dmg - b.crit_dmg).abs() < 1e-6);
+        assert!((out.pen - b.pen).abs() < 1e-6);
+        // 乘区为 1 时必须是恒等：配置被手滑写成 1.0 时，觉醒应当**没有收益**，
+        // 而不是因为浮点误差给出一堆奇怪的尾数。
+        assert_eq!(awaken(b, 1.0), b);
     }
 
     /// 不穿装备时每个钩子都必须"什么都没发生"——这是 `docs/14` 基线不受影响的全部理由。
