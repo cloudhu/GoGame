@@ -2245,7 +2245,9 @@ fn 每种材质都进得了游戏() {
 
     // 反过来：写了"给基础件"的房型，必须真有材质在那里掉。
     for r in &c.rooms.room_types {
-        if r.grants.contains(&tog_config::rooms::GrantCfg::BasicGearForge) {
+        if r.grants
+            .contains(&tog_config::rooms::GrantCfg::BasicGearForge)
+        {
             assert!(
                 !c.equipment.materials_dropping(&r.id).is_empty(),
                 "{} 声明给基础件，但没有任何材质写它会在这里掉",

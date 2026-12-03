@@ -147,9 +147,14 @@ impl EquipmentFile {
     /// 而那是一条曲线，跑出来不像错，只像"这一版变难了"。
     #[must_use]
     pub fn upgrade_cost(&self, from: u8) -> Option<u32> {
-        if from == 0 || from >= 5 {
+        if from == 0 {
             return None;
         }
+        // 上界**不写死**。原来这里是 `from >= 5`，而 `max_tier()` 是从
+        // `tiers` 表算出来的——两处各自回答"最高几阶"。当前配置恰好都是 5，
+        // 所以它们相等；哪天阶位表加到 6 阶，`raise_tier` 会认为 T5 还能升，
+        // 而这里返回 `None`，症状是"升不上去，也不报错"。
+        // 让阶梯表当唯一真源：查不到 `from + 1` 就是到顶了。
         self.tier_cfg(from + 1).map(|t| t.cost)
     }
 
@@ -575,9 +580,7 @@ pub fn next_auto_equip(
     let pick = gear_protos
         .iter()
         .enumerate()
-        .find(|(i, p)| {
-            !gear_unavailable.get(*i).copied().unwrap_or(true) && **p == proto
-        })
+        .find(|(i, p)| !gear_unavailable.get(*i).copied().unwrap_or(true) && **p == proto)
         .map(|(i, _)| i)
         .or_else(|| gear_unavailable.iter().position(|t| !t))?;
     Some((pick, thinnest))
@@ -691,11 +694,7 @@ mod tests {
         let mut gears = [ProtoKeyCfg::Warrior; 20];
         gears[1] = ProtoKeyCfg::Tank;
         gears[2] = ProtoKeyCfg::Mage;
-        let gods = [
-            ProtoKeyCfg::Warrior,
-            ProtoKeyCfg::Tank,
-            ProtoKeyCfg::Mage,
-        ];
+        let gods = [ProtoKeyCfg::Warrior, ProtoKeyCfg::Tank, ProtoKeyCfg::Mage];
         let mut unavailable = [true; 20];
         unavailable[0] = false;
         unavailable[1] = false;
@@ -718,7 +717,6 @@ mod tests {
             "坦克件不该被 17 件空气埋掉：{got:?}"
         );
     }
-
 
     /// 引擎口径不含条件：`base_pool` 必须比 `standing_pool` 少掉条件那一份。
     ///

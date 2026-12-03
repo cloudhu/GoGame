@@ -33,6 +33,8 @@
 //! 第一版用房号取模。它的副作用是"同一房号永远掉同一种材质"，
 //! 而这在本作里不成立——房号是 1..=15 全局唯一，每局只会经过它一次。
 
+use std::fmt;
+
 use bevy::prelude::*;
 
 use crate::board::Roster;
@@ -101,8 +103,11 @@ impl Forge {
         }
     }
 
-    /// 重开一局时清空。**不重建资源**：与 `GearPool::unequip_all` 同一条理由——
-    /// 重建会顺带换掉别的字段，而"重开应该回到起手"这件事只该有一个实现。
+    /// 重开一局时清空。**不重建资源**：与
+    /// [`crate::gear::GearPool::reset_run`] 是同一条理由的同一半——
+    /// 重开要清的是"这一局的账"（基础件篮、淬炼石、已发过产出的房号），
+    /// 而资源本身在进程里只有一个。两个函数必须成对调用：只清一边会让
+    /// "局内资源"这个概念裂成两半（装备还在、材料没了，或反过来）。
     pub fn reset(&mut self, data: &GameData) {
         self.counts = Self::starting_counts(data.config.equipment.materials.len());
         self.stones = 0;
@@ -166,10 +171,87 @@ impl Forge {
         } else {
             mats.join(" ")
         };
-        format!(
-            "淬炼石 {} · {stock} · 已铸 {} 件",
-            self.stones, self.forged
-        )
+        format!("淬炼石 {} · {stock} · 已铸 {} 件", self.stones, self.forged)
+    }
+}
+
+/// 铸造台的一次失败。
+///
+/// # 为什么不是 `(String, bool)`
+///
+/// 上一版 `forge_once` / `upgrade_once` 都返回 `(String, bool)`。它有两个问题，
+/// 第二个是根本性的：
+///
+/// 1. **`bool` 没有名字。** 调用方必须记住约定是 `(msg, ok)` 而不是 `(ok, msg)`。
+///    类型不同所以写反了编译不过，但每个调用点都得回去看签名。
+/// 2. **错误没有类别，只剩文案。** `auto_forge` 需要"原因变了才重报"
+///    （它每帧都跑，不这样的话"淬炼石不够"会 60 行/秒刷屏），于是当时写的是
+///    `reported.as_deref() != Some(line.as_str())`——**拿人类可读的提示语
+///    当错误的身份**。而文案里还拼进了淬炼石/体力/上身件数，于是
+///    "石头从 0 变成 350"也被当成"原因变了"重报一次。
+///    那恰好是想要的行为，但它是字符串副作用的**巧合**：
+///    谁把文案里那个数去掉，重报就静默失效，而且没有任何测试会红。
+///
+/// 分成枚举之后，"什么算同一个原因"变成一个必须显式回答的问题——
+/// 见 [`Self::NotEnoughStones`] 为什么把 `have` 放进变体里：它参与相等性，
+/// 所以"离够还差多少"一有进展就重报一行，而这是**声明**出来的，不是拼出来的。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForgeError {
+    /// 篮子里一件基础件都没有。
+    NoMaterial,
+    /// 这种材质能铸的方向都已经铸过了。
+    ///
+    /// 单独一个变体而不是并进 [`Self::NoMaterial`]：前者是"去打房"，
+    /// 后者是"换个方向或换种材质"，玩家要做的下一步完全不同。
+    AllForged { material: String, dirs: usize },
+    /// 场上没有选中的神（玩家还没点任何一尊）。
+    NotDeployed,
+    /// 有神在场上，但没有一尊穿着装备——无从升阶。
+    NoGodEquipped,
+    /// 指定的那尊神身上没有装备。
+    NoGearOnGod(String),
+    /// 已经满阶。
+    MaxTier { name: String, tier: u8 },
+    /// 淬炼石不够。`have` 参与相等性，见类型文档。
+    NotEnoughStones {
+        name: String,
+        next: u8,
+        need: u32,
+        have: u32,
+    },
+    /// 体力不够。`have` 参与相等性，同 [`Self::NotEnoughStones`]。
+    NotEnoughStamina { need: u32, have: u32 },
+    /// 价格查得到、阶位却升不上去：配置的两张表互相矛盾。
+    ///
+    /// 这个状态今天不该出现（`upgrade_cost` 返回 `Some` 隐含 `tier < max`）。
+    /// 留着是因为"不该出现"的分支如果被并进别的原因，它就再也查不出来了。
+    TierRejected { name: String },
+}
+
+impl fmt::Display for ForgeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoMaterial => write!(f, "没有基础件：打战斗房或精英房才有掉落"),
+            Self::AllForged { material, dirs } => {
+                write!(f, "{material} 能铸的 {dirs} 件都已经铸过了")
+            }
+            Self::NotDeployed => write!(f, "先在场上选一尊神"),
+            Self::NoGodEquipped => write!(f, "场上没有一尊神穿着装备"),
+            Self::NoGearOnGod(name) => write!(f, "{name} 身上还没有装备"),
+            Self::MaxTier { name, tier } => write!(f, "{name} 已经是 T{tier}，满阶了"),
+            Self::NotEnoughStones {
+                name,
+                next,
+                need,
+                have,
+            } => write!(f, "{name} 升 T{next} 要 {need} 淬炼石，现有 {have}"),
+            Self::NotEnoughStamina { need, have } => {
+                write!(f, "升阶要 {need} 体力，现有 {have}")
+            }
+            Self::TierRejected { name } => {
+                write!(f, "{name} 升不上去（阶位表与价格表不一致）")
+            }
+        }
     }
 }
 
@@ -223,13 +305,7 @@ pub(crate) fn grant_room_drops(
     }
     forge.granted_rooms.push(room);
 
-    let Some(rt) = data
-        .config
-        .rooms
-        .room_types
-        .iter()
-        .find(|r| r.id == kind)
-    else {
+    let Some(rt) = data.config.rooms.room_types.iter().find(|r| r.id == kind) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -258,18 +334,16 @@ pub(crate) fn grant_room_drops(
 
 /// 铸一件：用第一种有货的基础件，铸成**选中神能用的**那件成装。
 ///
-/// 返回 `(提示语, 是否成功)`。抽成函数是因为它有两个调用方——
-/// 人按 `F`，和 `TOG_AUTO_FORGE` 的自动路径。两处各写一遍的话，
-/// "自动铸造"和"手动铸造"迟早会铸出不同的东西，而两边都不会报错。
+/// 抽成函数是因为它有两个调用方——人按 `F`，和 `TOG_AUTO_FORGE` 的自动路径。
+/// 两处各写一遍的话，"自动铸造"和"手动铸造"迟早会铸出不同的东西，
+/// 而两边都不会报错。
 fn forge_once(
     pool: &mut GearPool,
     forge: &mut Forge,
     roster: &Roster,
     data: &GameData,
-) -> (String, bool) {
-    let Some(mi) = forge.first_stock() else {
-        return ("没有基础件：打战斗房或精英房才有掉落".to_string(), false);
-    };
+) -> Result<String, ForgeError> {
+    let mi = forge.first_stock().ok_or(ForgeError::NoMaterial)?;
     let mat = &data.config.equipment.materials[mi];
     let targets = data.config.equipment.forge_targets(&mat.id);
     // 优先铸当前选中神能用的那件；没有对应该原型的，取第一件还没铸的。
@@ -284,23 +358,35 @@ fn forge_once(
             !pool.entries()[i].owned
                 && want.is_some_and(|p| pool.entries()[i].cfg.target_proto == p)
         })
-        .or_else(|| targets.iter().copied().find(|&i| !pool.entries()[i].owned));
-    let Some(idx) = pick else {
-        return (
-            format!("{} 能铸的 {} 件都已经铸过了", mat.name, targets.len()),
-            false,
-        );
-    };
-    let name = pool.entries()[idx].cfg.name.clone();
-    let proto = pool.entries()[idx].cfg.target_proto;
-    if !forge.take(mi) || !pool.grant(idx, 1, &data.config.equipment.tiers) {
-        return ("铸造没成：基础件或装备状态对不上".to_string(), false);
+        .or_else(|| targets.iter().copied().find(|&i| !pool.entries()[i].owned))
+        .ok_or_else(|| ForgeError::AllForged {
+            material: mat.name.clone(),
+            dirs: targets.len(),
+        })?;
+    // 这个 clone 是**必要**的，不是多余：下面 `pool.grant` 要可变借用，
+    // 而提示语里要用名字。删掉它会卡在借用检查上，然后有人会去改
+    // 提示语而不是理解这里的顺序。
+    let name = pool.entries()[pick].cfg.name.clone();
+    let proto = pool.entries()[pick].cfg.target_proto;
+
+    // **先 grant 再 take。** 顺序反过来的话（先消耗基础件），`grant` 一旦
+    // 返回 false，那件基础件就凭空消失了，而玩家只看到"铸造没成"。
+    // `grant` 只在"已拥有"或"下标越界"时失败，两者都被上面的 `pick` 排除——
+    // 但"被排除"是推理，不是结构。
+    if !pool.grant(pick, 1, &data.config.equipment.tiers) {
+        return Err(ForgeError::TierRejected { name });
+    }
+    // `first_stock()` 刚确认过有货，而 `forge` 在这两个调用之间是独占可变借用，
+    // 没有第二个修改者——所以 `take` 不可能失败。用 `debug_assert` 而不是
+    // 回滚分支：回滚要新加一个 `revoke`，而一个不可达的状态不值得新 API。
+    // 注意 `debug_assert!` 的表达式在 release 下**不求值**，所以先赋值再断言。
+    let took = forge.take(mi);
+    debug_assert!(took, "first_stock() 刚说有货，take 不该失败");
+    if !took {
+        return Err(ForgeError::NoMaterial);
     }
     forge.forged += 1;
-    (
-        format!("铸成 {name}（T1 · {}件）", proto.name()),
-        true,
-    )
+    Ok(format!("铸成 {name}（T1 · {}件）", proto.name()))
 }
 
 /// 升一阶：给选中神穿的第一件装备。
@@ -324,38 +410,43 @@ fn upgrade_once(
     data: &GameData,
     stamina: &mut Stamina,
     only: Option<u32>,
-) -> (String, bool) {
+) -> Result<String, ForgeError> {
     let god = match only {
-        Some(id) => roster.gods.iter().find(|g| g.id == id),
+        Some(id) => roster
+            .gods
+            .iter()
+            .find(|g| g.id == id)
+            .ok_or(ForgeError::NotDeployed)?,
+        // `first_worn_on` 而不是 `worn_on(..).is_empty()`：这个分支每帧为全队
+        // 每一尊各问一次"有没有"，而 `worn_on` 会为每一尊收集一个 `Vec`
+        // 再把它丢掉。见 `GearPool::first_worn_on`。
         None => roster
             .gods
             .iter()
-            .find(|g| !pool.worn_on(g.id).is_empty()),
-    };
-    let Some(god) = god else {
-        return match only {
-            Some(_) => ("先在场上选一尊神".to_string(), false),
-            None => ("场上没有一尊神穿着装备".to_string(), false),
-        };
+            .find(|g| pool.first_worn_on(g.id).is_some())
+            .ok_or(ForgeError::NoGodEquipped)?,
     };
     let god_id = god.id;
-    let Some(&idx) = pool.worn_on(god_id).first() else {
-        return (format!("{} 身上还没有装备", god.name), false);
-    };
+    let idx = pool
+        .first_worn_on(god_id)
+        .ok_or_else(|| ForgeError::NoGearOnGod(god.name.clone()))?;
     let tier = pool.entries()[idx].tier;
     let name = pool.entries()[idx].cfg.name.clone();
-    let Some(cost) = data.config.equipment.upgrade_cost(tier) else {
-        return (format!("{name} 已经是 T{tier}，满阶了"), false);
-    };
+    let cost = data
+        .config
+        .equipment
+        .upgrade_cost(tier)
+        .ok_or_else(|| ForgeError::MaxTier {
+            name: name.clone(),
+            tier,
+        })?;
     if forge.stones < cost {
-        return (
-            format!(
-                "{name} 升 T{} 要 {cost} 淬炼石，现有 {}",
-                tier + 1,
-                forge.stones
-            ),
-            false,
-        );
+        return Err(ForgeError::NotEnoughStones {
+            name,
+            next: tier + 1,
+            need: cost,
+            have: forge.stones,
+        });
     }
     let cost_stamina = data
         .config
@@ -366,21 +457,24 @@ fn upgrade_once(
         .find(|a| a.id == "tier_up")
         .map_or(1, |a| u32::from(a.cost));
     if stamina.current < cost_stamina {
-        return (
-            format!("升阶要 {cost_stamina} 体力，现有 {}", stamina.current),
-            false,
-        );
+        return Err(ForgeError::NotEnoughStamina {
+            need: cost_stamina,
+            have: stamina.current,
+        });
     }
+
+    // **先升阶，成功了再扣。** 上一版是反过来的：先 `stones -= cost` 与
+    // `stamina -= cost`，再 `match raise_tier { None => 报"升不上去" }`。
+    // 那个分支今天不可达（价格查得到隐含 `tier < max`），但它意味着
+    // "付了钱、没升阶、日志说升不上去"——读起来像玩家自己没满足条件。
+    // 把扣款放在成功之后，这个状态在结构上写不出来。
     let max = data.config.equipment.max_tier();
+    let now = pool
+        .raise_tier(idx, max, &data.config.equipment.tiers)
+        .ok_or_else(|| ForgeError::TierRejected { name: name.clone() })?;
     forge.stones -= cost;
     stamina.current -= cost_stamina;
-    match pool.raise_tier(idx, max, &data.config.equipment.tiers) {
-        Some(now) => (
-            format!("{name} 升到 T{now}（花 {cost} 淬炼石）"),
-            true,
-        ),
-        None => (format!("{name} 升不上去"), false),
-    }
+    Ok(format!("{name} 升到 T{now}（花 {cost} 淬炼石）"))
 }
 
 /// 整备页按键：`F` 铸造、`T` 升阶。
@@ -391,6 +485,10 @@ fn upgrade_once(
 /// 在那之前做一个"点开列表挑一件"的界面，玩家只能看到三四个名字，
 /// 等于在瞎选——这与 `gear_hotkeys` 里 `G` 的做法是同一个判断：
 /// **先让链路通，再谈选得准**。
+// 8 个形参触发了 clippy 的默认阈值（7）。Bevy 系统的形参**就是它的依赖声明**，
+// 把它们塞进一个 `SystemParam` 结构体只是把同样 8 行挪到别处，外加一层
+// 需要单独维护的 View/ViewMut 样板。这属于框架形态，不是函数太长。
+#[allow(clippy::too_many_arguments)]
 fn forge_hotkeys(
     keys: Res<ButtonInput<KeyCode>>,
     state: Res<State<crate::state::AppState>>,
@@ -408,22 +506,22 @@ fn forge_hotkeys(
     let Some(mut pool) = pool else { return };
 
     if keys.just_pressed(KeyCode::KeyF) {
-        let (msg, ok) = forge_once(&mut pool, &mut forge, &roster, &data);
-        if ok {
-            println!("铸造：{msg}");
-            toast.show(msg);
-        } else {
-            toast.warn(msg);
+        match forge_once(&mut pool, &mut forge, &roster, &data) {
+            Ok(msg) => {
+                println!("铸造：{msg}");
+                toast.show(msg);
+            }
+            Err(e) => toast.warn(e.to_string()),
         }
     }
     if keys.just_pressed(KeyCode::KeyT) {
         let only = roster.gods.get(roster.selected).map(|g| g.id);
-        let (msg, ok) = upgrade_once(&mut pool, &mut forge, &roster, &data, &mut stamina, only);
-        if ok {
-            println!("升阶：{msg}（淬炼石余 {}）", forge.stones);
-            toast.show(msg);
-        } else {
-            toast.warn(msg);
+        match upgrade_once(&mut pool, &mut forge, &roster, &data, &mut stamina, only) {
+            Ok(msg) => {
+                println!("升阶：{msg}（淬炼石余 {}）", forge.stones);
+                toast.show(msg);
+            }
+            Err(e) => toast.warn(e.to_string()),
         }
     }
 }
@@ -448,9 +546,13 @@ fn auto_forge(
     // 这些**真正**的阻塞原因全部被吞掉。2026-12-03 实机第一局就撞上了：
     // 三件都铸了、350 淬炼石到手，日志上却只有开局那一句，看起来像升阶根本不存在。
     //
-    // 改成记"上一次报的那句话"：同一条原因仍然只报一次（不会 60 行/秒刷屏），
+    // 记"上一次报的那个错误"：同一条原因仍然只报一次（不会 60 行/秒刷屏），
     // 但原因一变就立刻再报。这才是这个开关承诺的东西——**断在哪一步可被日志回答**。
-    mut reported: Local<Option<String>>,
+    //
+    // 类型是 `ForgeError` 而不是 `String`：用字符串比较时，"石头从 0 变 350"
+    // 之所以能触发重报，是因为文案里恰好拼了石头数。换成枚举后这件事由
+    // `NotEnoughStones::have` 参与相等性来保证，见该变体的文档。
+    mut reported: Local<Option<ForgeError>>,
 ) {
     use crate::state::AppState;
     if *state.get() != AppState::Ready {
@@ -463,36 +565,46 @@ fn auto_forge(
     // 先铸满所有能铸的，再升阶——顺序不能反：
     // 升阶要求"这件已经穿在身上"，而没铸出来就没有可穿的东西。
     while forge.first_stock().is_some() {
-        let (msg, ok) = forge_once(&mut pool, &mut forge, &roster, &data);
-        if !ok {
-            break;
+        match forge_once(&mut pool, &mut forge, &roster, &data) {
+            Ok(msg) => println!("▶ TOG_AUTO_FORGE：{msg}"),
+            Err(e) => {
+                // 上一版这里是静默 `break`。有 4 件基础件却一件新装备都没铸出来，
+                // 日志上只会看到"4 件基础件、0 次铸造"，和"系统坏了"长得一样。
+                // 现在把原因写出来：`AllForged` 意味着这种材质的每个方向都满了，
+                // 那是玩家该知道的（"这堆陨铁已经没用了"），也是改配置的人该知道的。
+                println!("▶ TOG_AUTO_FORGE（停）：{e}");
+                break;
+            }
         }
-        println!("▶ TOG_AUTO_FORGE：{msg}");
     }
     // 每次调用只升一阶：这个系统每帧都跑，一帧多升几阶没有意义，
     // 而"一帧升满"会让日志上三行挤在一起，看不出是哪一次整备升的。
-    let (msg, ok) = upgrade_once(&mut pool, &mut forge, &roster, &data, &mut stamina, None);
-    if ok {
-        *reported = None;
-        println!("▶ TOG_AUTO_FORGE：{msg}");
-    } else {
+    match upgrade_once(&mut pool, &mut forge, &roster, &data, &mut stamina, None) {
+        Ok(msg) => {
+            *reported = None;
+            println!("▶ TOG_AUTO_FORGE：{msg}");
+        }
         // 失败行带上判断所需的三个数：没有它们，"升阶没发生"仍然要再猜一次
-        // 是没石头、没体力，还是没人身上有装备。日志只在原因变化时出现，
-        // 所以这几个数字不构成噪音。
-        let line = format!(
-            "{msg}（淬炼石 {} · 体力 {}/{} · 上身 {} 件）",
-            forge.stones,
-            stamina.current,
-            stamina.max,
-            pool.total_worn()
-        );
-        if reported.as_deref() != Some(line.as_str()) {
-            println!("▶ TOG_AUTO_FORGE（停）：{line}");
-            *reported = Some(line);
+        // 是没石头、没体力，还是没人身上有装备。
+        //
+        // 去重条件从"文案字符串相等"变成"错误相等"：`NotEnoughStones` 的
+        // `have` 参与相等性，所以石头一变就重报一行；而 `NoGodEquipped`
+        // 不含数值，石头从 0 涨到 500 也不会重报——因为原因确实没变。
+        // 这个区分是**声明**出来的，不是文案碰巧拼出来的。
+        Err(e) => {
+            if reported.as_ref() != Some(&e) {
+                println!(
+                    "▶ TOG_AUTO_FORGE（停）：{e}（淬炼石 {} · 体力 {}/{} · 上身 {} 件）",
+                    forge.stones,
+                    stamina.current,
+                    stamina.max,
+                    pool.total_worn()
+                );
+                *reported = Some(e);
+            }
         }
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -528,8 +640,15 @@ mod tests {
 
         // 房 3 是精英房：基础件 + 350 石
         let out = grant_room_drops(3, "elite", &d, &mut f);
-        assert_eq!(f.total_materials(), start + 2, "精英房也该掉基础件：{out:?}");
-        assert_eq!(f.stones, 350, "精英房 350 淬炼石（economy 与 rooms 两处一致）");
+        assert_eq!(
+            f.total_materials(),
+            start + 2,
+            "精英房也该掉基础件：{out:?}"
+        );
+        assert_eq!(
+            f.stones, 350,
+            "精英房 350 淬炼石（economy 与 rooms 两处一致）"
+        );
 
         // 房 5 是 BOSS：只有 150 石，不掉基础件
         let out = grant_room_drops(5, "boss", &d, &mut f);
@@ -548,7 +667,10 @@ mod tests {
         let mut f = Forge::new(&d);
         // 幕一：房 1 战斗、房 2 战斗、房 3 精英、房 4 商店（无波次）、房 5 BOSS
         for (room, kind) in [(1u8, "battle"), (2, "battle"), (3, "elite"), (5, "boss")] {
-            grant_room_drops(room, kind, &d, &mut f);
+            // 这一条测的是**数量与金额**，不是提示文案；战报行由上面那条测。
+            // 显式 `let _` 而不是去掉 `#[must_use]`——返回值在真实调用点
+            // （`settle_battle`）必须被用上，那是"产出要不要写进战报"的开关。
+            let _ = grant_room_drops(room, kind, &d, &mut f);
         }
         assert_eq!(
             f.total_materials(),
@@ -574,10 +696,14 @@ mod tests {
         let d = data();
         let mut a = Forge::new(&d);
         let mut b = Forge::new(&d);
-        grant_room_drops(2, "battle", &d, &mut a);
-        grant_room_drops(2, "battle", &d, &mut b);
-        let pa: Vec<u32> = (0..d.config.equipment.materials.len()).map(|i| a.count(i)).collect();
-        let pb: Vec<u32> = (0..d.config.equipment.materials.len()).map(|i| b.count(i)).collect();
+        let _ = grant_room_drops(2, "battle", &d, &mut a);
+        let _ = grant_room_drops(2, "battle", &d, &mut b);
+        let pa: Vec<u32> = (0..d.config.equipment.materials.len())
+            .map(|i| a.count(i))
+            .collect();
+        let pb: Vec<u32> = (0..d.config.equipment.materials.len())
+            .map(|i| b.count(i))
+            .collect();
         assert_eq!(pa, pb);
         // 起手 1 件 + 这一房掉的 1 件。
         assert_eq!(pa.iter().sum::<u32>(), 2);
@@ -591,8 +717,8 @@ mod tests {
     fn 重开清空铸造台() {
         let d = data();
         let mut f = Forge::new(&d);
-        grant_room_drops(1, "battle", &d, &mut f);
-        grant_room_drops(3, "elite", &d, &mut f);
+        let _ = grant_room_drops(1, "battle", &d, &mut f);
+        let _ = grant_room_drops(3, "elite", &d, &mut f);
         assert!(f.total_materials() > 0);
         f.reset(&d);
         assert_eq!(
@@ -602,5 +728,130 @@ mod tests {
         );
         assert_eq!(f.stones, 0);
         assert_eq!(f.forged, 0);
+    }
+
+    /// 升阶的账：**成功了才扣**，且扣的正好是配置里那两个数。
+    ///
+    /// # 为什么这条要存在
+    ///
+    /// `upgrade_once` 上一版先 `stones -= cost` / `stamina -= cost_stamina`，
+    /// 再 `match raise_tier { None => 报"升不上去" }`。那个分支今天不可达
+    /// （价格查得到隐含 `tier < max`），但"付了钱、没升阶、日志说升不上去"
+    /// 这个状态在结构上是写得出来的。现在顺序反了，而反过来的顺序
+    /// **如果没有这条测试**，下一个人"顺手"把它挪回去也不会红。
+    ///
+    /// 顺带钉住错误分层：石头为 0 时报的是 `NotEnoughStones { next: 2 }`，
+    /// 升到 T2 之后再报是 `next: 3`——两个错误**不相等**，所以
+    /// `auto_forge` 的"原因变了才重报"会正确重报一行。
+    /// 上一版靠的是提示语文案里恰好拼了石头数，删掉那个数就静默失效。
+    #[test]
+    fn 升阶成功才扣费且原因能区分() {
+        use crate::board::GodEntry;
+        use tog_config::combat::ProtoKeyCfg;
+        use tog_config::equipment::GearSlotsCfg;
+
+        let d = data();
+        let mut pool = GearPool::from_config(&d.config);
+        let slots = GearSlotsCfg {
+            per_god: 3,
+            per_team: 3,
+            mixed_allowed: true,
+            same_name_stacking: false,
+            removable: true,
+            forge_irreversible: true,
+        };
+        let mut roster = Roster::empty(1);
+        roster.deploy(GodEntry {
+            id: 1,
+            name: "关胜".to_string(),
+            pantheon: crate::board::PantheonView {
+                id: "Metal".to_string(),
+                name: "儒".to_string(),
+                color: Color::WHITE,
+                is_neutral: false,
+            },
+            proto: ProtoKeyCfg::Warrior,
+            level: 1,
+            merges: 0,
+            awake: false,
+            rank: 1,
+            art: tog_core::Art::Cleave,
+            row: 0,
+            col: 0,
+        });
+        let idx = pool
+            .entries()
+            .iter()
+            .position(|e| e.cfg.target_proto == ProtoKeyCfg::Warrior)
+            .expect("配置里必然有战士件");
+        assert!(pool.grant(idx, 1, &d.config.equipment.tiers));
+        // 用 `deploy` 分配出来的 id，不要硬编码：`Roster::deploy` 会用
+        // 自己的 `next_id` **覆盖**传进来的 `GodEntry.id`，硬编码 1 会得到
+        // 一个不存在的 god_id（本测试第一版就是这样红的）。
+        let god_id = roster.gods[0].id;
+        pool.equip(idx, god_id, &roster, &slots).expect("能穿上");
+
+        let mut forge = Forge::new(&d);
+        let mut stamina = Stamina {
+            current: 12,
+            max: 12,
+            per_turn: 0,
+            reroll_cost: 0,
+        };
+
+        // 1. 石头为 0：报"不够"，且**一样东西都不能动**。
+        let err = upgrade_once(&mut pool, &mut forge, &roster, &d, &mut stamina, None)
+            .expect_err("0 石头升不了");
+        assert!(
+            matches!(
+                err,
+                ForgeError::NotEnoughStones {
+                    have: 0,
+                    next: 2,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(forge.stones, 0);
+        assert_eq!(stamina.current, 12, "失败不能扣体力");
+        assert_eq!(pool.entries()[idx].tier, 1, "失败不能升阶");
+
+        // 2. 给够钱：成功，账目对上。
+        let cost = d.config.equipment.upgrade_cost(1).expect("T1 可升");
+        let cost_stamina = d
+            .config
+            .rooms
+            .prep
+            .actions
+            .iter()
+            .find(|a| a.id == "tier_up")
+            .map_or(1, |a| u32::from(a.cost));
+        forge.stones = cost;
+        let msg = upgrade_once(&mut pool, &mut forge, &roster, &d, &mut stamina, None)
+            .expect("石头够了就该成功");
+        assert!(msg.contains("T2"), "{msg}");
+        assert_eq!(forge.stones, 0, "花的正好是 T1→T2 的价");
+        assert_eq!(stamina.current, 12 - cost_stamina, "体力也正好扣一次");
+        assert_eq!(pool.entries()[idx].tier, 2);
+
+        // 3. 同一个变体、不同的目标阶：两个错误必须不相等。
+        let err2 = upgrade_once(&mut pool, &mut forge, &roster, &d, &mut stamina, None)
+            .expect_err("又没钱了");
+        assert!(
+            matches!(
+                err2,
+                ForgeError::NotEnoughStones {
+                    have: 0,
+                    next: 3,
+                    ..
+                }
+            ),
+            "{err2:?}"
+        );
+        assert_ne!(
+            err, err2,
+            "升到 T2 之后目标变了，该被当成新的失败原因重报一行"
+        );
     }
 }

@@ -125,6 +125,19 @@ pub struct BattleSession {
     acc: f32,
     /// 敌方来源房间号（来自 `enemies.ron`），战报里要报出来。
     pub room: u8,
+    /// 这一场的**全局波次号**（1 起），开战那一刻就记死。
+    ///
+    /// # 为什么要存，而不是结算时再算
+    ///
+    /// 战报的"第 N 波"原来读 `run.cleared_waves()`（= 已清波数），
+    /// 而 `开始战斗` 那一行读 `run.wave_no()`（= 已清 + 1）。两者在**赢**的
+    /// 那一场恰好相等，输了就差一 —— 于是幕二 BOSS 那一场，控制台写的是
+    /// `开始战斗：第 18 波` / `战斗结果：[败] 第 17 波`，同一次战斗两个编号。
+    ///
+    /// 结算会推进游标（赢则 +1、输则不动），所以"结算时再算"永远要
+    /// 分胜败两种情况各加一个数，而那个 if 就是第二个真源。
+    /// 开战时算一次、存下来，两边读同一个值——这是唯一不会漂的口径。
+    pub wave_no: usize,
     /// 敌方总战力，用于战报对比。
     pub enemy_pv: f32,
     /// 玩家总战力。
@@ -729,6 +742,8 @@ fn begin_battle(
         battle,
         acc: 0.0,
         room: wave.room,
+        // 开战这一刻的波号。结算会推进游标，之后再算就对不上了——见字段文档。
+        wave_no: session.run.wave_no(),
         enemy_pv,
         player_pv: team_pv,
         player_ids,
@@ -973,7 +988,9 @@ fn settle_battle(
     println!(
         "战斗结果：{} 第 {} 波 · {how} · 血线 {hp:.0}% · 装备触发 {procs} 次 · 香火 {} · 全队 Lv{}",
         if won { "[胜]" } else { "[败]" },
-        table.session.run.cleared_waves(),
+        // 读开战时存下的波号，不读 `cleared_waves()`：后者是"已清波数"，
+        // 输的那一场会比实际小 1（结算不推进游标）。见 `BattleSession::wave_no`。
+        battle.wave_no,
         table.session.run.faith(),
         table.session.run.level()
     );
@@ -1049,11 +1066,13 @@ fn settle_battle(
         Outcome::Playing => next.set(AppState::Reward),
         Outcome::Cleared | Outcome::Defeated => {
             table.log.push(match step.outcome {
-                Outcome::Cleared => "=== 通关：幕一全清 ===".to_string(),
+                // 文案不能写"幕一全清"：装配改成三幕之后，这一行会在
+                // 打完房 15 BOSS 时出现，而它当时的意思已经不是幕一了。
+                // 写死幕数的地方每加一幕都要改一次，这次干脆不写。
+                Outcome::Cleared => "=== 通关：三幕全清 ===".to_string(),
                 _ => format!(
                     "=== 止步：第 {} 波（房 {}）· 按 R 重开 ===",
-                    table.session.run.cleared_waves() + 1,
-                    battle.room
+                    battle.wave_no, battle.room
                 ),
             });
             println!(

@@ -128,8 +128,7 @@ impl GearEntry {
             .map_or((1.0, 1.0), |t| (t.stat_mult, t.effect_mult));
         let base = self.cfg.base_pool().unwrap_or_default();
         self.white = tog_core::gear::scale_standing(&base, stat_mult);
-        self.triggers =
-            tog_core::gear::scale_triggers(&self.cfg.triggers(), effect_mult);
+        self.triggers = tog_core::gear::scale_triggers(&self.cfg.triggers(), effect_mult);
     }
 }
 
@@ -288,6 +287,23 @@ impl GearPool {
             .filter(|(_, e)| e.wearer == Some(god_id))
             .map(|(i, _)| i)
             .collect()
+    }
+
+    /// 某尊神身上**第一件**装备的下标，零分配。
+    ///
+    /// # 为什么要有这个"复数方法的单数版"
+    ///
+    /// `worn_on(id).first()` 会先为一尊神收集一个 `Vec`、再丢掉除第一个之外的
+    /// 全部元素。只调用一次时这只是浪费；但 `TOG_AUTO_FORGE` 的自动路径
+    /// **每帧**对全队每一尊都问一次"你身上有装备吗、是哪件"，而它要的
+    /// 只是"有没有、是哪个"。一个每帧产生 σ(全队) 次堆分配的系统，
+    /// 会在 profile 里被归因到别的地方——而它存在的理由恰恰是"让自动路径
+    /// 的行为可被日志回答"，不该顺带成为噪音源。
+    ///
+    /// 要全部的时候仍然用 [`Self::worn_on`]（`describe` 与 `auto_equip` 需要）。
+    #[must_use]
+    pub fn first_worn_on(&self, god_id: u32) -> Option<usize> {
+        self.entries.iter().position(|e| e.wearer == Some(god_id))
     }
 
     /// 全队已穿件数。
@@ -495,6 +511,8 @@ impl GearPool {
                 if e.tier > 1 {
                     format!("{}{}", e.cfg.name, roman(e.tier))
                 } else {
+                    // T1 不带罗马数字：`roman(1)` 是 "I"，而"破军I"会让
+                    // 玩家以为 I 是个需要理解的档位。
                     e.cfg.name.clone()
                 }
             })
@@ -522,16 +540,23 @@ impl GearPool {
 }
 
 /// 阶位的中文数字（1..=5）。超出范围原样返回阿拉伯数字。
-fn roman(tier: u8) -> String {
+///
+/// 返回 [`Cow`] 而不是 `String`：1..=5 是编译期就知道的字面量，
+/// 原来写 `match { 1 => "I", … }.to_string()` —— 先分配一次 `String`，
+/// 调用方再 `format!` 又分配一次。这里是每件装备每次刷新面板两次分配，
+/// 而这五次分支一个字节都不需要堆。
+fn roman(tier: u8) -> std::borrow::Cow<'static, str> {
+    use std::borrow::Cow;
     match tier {
-        1 => "I",
-        2 => "II",
-        3 => "III",
-        4 => "IV",
-        5 => "V",
-        _ => return tier.to_string(),
+        1 => Cow::Borrowed("I"),
+        2 => Cow::Borrowed("II"),
+        3 => Cow::Borrowed("III"),
+        4 => Cow::Borrowed("IV"),
+        5 => Cow::Borrowed("V"),
+        // 走到这里说明阶位表的 `max_tier()` 超过 5，而 `roman` 没跟上。
+        // 不 panic：面板上一件装备显示"6"比整个 HUD 崩掉好。
+        _ => Cow::Owned(tier.to_string()),
     }
-    .to_string()
 }
 
 /// 装备插件：只有键盘交互，没有渲染。
@@ -570,7 +595,9 @@ fn init_pool(mut commands: Commands, data: Res<crate::data::GameData>) {
     if crate::flags::get().gear_all {
         let n = pool.entries().len();
         for i in 0..n {
-            pool.grant(i, 1, &data.config.equipment.tiers);
+            // 刚构造的池子里 `owned` 全是 false，所以每一条都该成功。
+            let _ok = pool.grant(i, 1, &data.config.equipment.tiers);
+            debug_assert!(_ok, "刚构造的池子里每件都该是未拥有的");
         }
         println!("▶ TOG_GEAR_ALL：20 件全部标为已拥有（仅用于对照实验）");
     }
@@ -1093,7 +1120,8 @@ mod tests {
         p.raise_tier(w, d.config.equipment.max_tier(), tiers)
             .expect("T1 能升");
         assert_ne!(
-            p.entries()[w].white, t1_white,
+            p.entries()[w].white,
+            t1_white,
             "升阶必须改白值缓存——否则下面\"重开回到 T1\"就成了一条空断言"
         );
 
@@ -1103,7 +1131,8 @@ mod tests {
         assert_eq!(p.owned_count(), 0, "重开后一件都不该还留在库存里");
         assert_eq!(p.entries()[w].tier, 1, "阶位要回到 T1");
         assert_eq!(
-            p.entries()[w].white, t1_white,
+            p.entries()[w].white,
+            t1_white,
             "白值缓存要跟着阶位一起退回 T1，否则面板写 T1、打起来是 T2"
         );
         assert_eq!(
@@ -1142,6 +1171,10 @@ mod tests {
     /// 若 `derive` 漏了乘 `stat_mult`，T1 恰好还是对的——所以这条只能证明
     /// "T1 没被多乘一次"。真正的缩放验证在下面那条升阶的测试里。
     #[test]
+    // 中文测试名是本仓约定（见 `docs/20` 的测试命名一节），而 `T1` 里的
+    // 大写字母会触发 `non_snake_case`。改名成 `_t1` 会让这条测试的名字
+    // 不再与它测的东西（T1 阶位）字面一致，所以按约定放行。
+    #[allow(non_snake_case)]
     fn 铸造产出是未放大的_T1() {
         let d = crate::data::GameData::load().expect("配置可加载");
         let mut p = GearPool::from_config(&d.config);

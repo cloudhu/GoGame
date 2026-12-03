@@ -417,17 +417,30 @@ impl Plugin for RunPlugin {
     }
 }
 
-/// 启动：装配波次序列并建局。
+/// 启动：装配**三幕 27 波**并建局。
 ///
-/// 只装配**幕一**。理由见 `docs/18 §6.7`：`enemies.ron` 的完整 15 房曲线
-/// 在幕间是一次 1.5 倍跳变，而玩家侧唯一的成长是香火买等级——
-/// 按现有数值复算，全队拿满一局香火也追不上第 10 房的需求。
-/// 幕一（100 → 301）恰好是唯一能配平的一段，也是"一个完整小局"的最小单位。
+/// # 2026-12-03：从「只装幕一」改成 `full_run()`
+///
+/// 这里原来调 `run_plan(1)`，理由写在 `docs/18 §6.7`：
+/// "`enemies.ron` 的完整 15 房曲线在幕间是一次跳变，而玩家侧唯一的成长是
+/// 香火买等级——按现有数值复算，全队拿满一局香火也追不上第 10 房的需求。
+/// 幕一（100 → 301）恰好是唯一能配平的一段"。
+///
+/// 那个判断当时是对的，因为当时玩家侧**确实**只有香火一条成长线。
+/// 但它依赖的前提在装备线接通后变了：量具（与实机同规则）现在能打到
+/// 房 13 第 2 波，幕二 BOSS（828 PV）烧一次神火即过。
+///
+/// 也就是说"追不上"不再是数值事实，而是"当时缺一条成长线"的症状。
+/// 继续只装幕一，玩家会在打完房 5 BOSS 时看到"通关"，而地图还有 10 房——
+/// **不是难度挡住了玩家，是代码没把后面的房装进来**。这两者在玩家眼里
+/// 都是"游戏结束了"，但只有前者是设计。
+///
+/// 现在装三幕。止步点由实测决定，不由这个函数决定。
 fn init_session(mut commands: Commands, data: Res<GameData>, mut roster: ResMut<Roster>) {
     let plan = data
         .config
-        .run_plan(1)
-        .unwrap_or_else(|e| panic!("幕一波次装配失败（检查 rooms.ron / enemies.ron）：{e}"));
+        .full_run()
+        .unwrap_or_else(|e| panic!("波次装配失败（检查 rooms.ron / enemies.ron）：{e}"));
     let run = build_run(&plan, &data.rules);
     let pools = &data.config.shop.pools;
     let session = Session {
@@ -446,8 +459,9 @@ fn init_session(mut commands: Commands, data: Res<GameData>, mut roster: ResMut<
     // 是最难被怀疑到的一类偏差：后面每一场都对得上。
     apply_levels(&mut roster, &session, &data.rules);
     println!(
-        "▶ 一局开始：幕一 {} 波 · 起手香火 {} · 全队 Lv{}",
+        "▶ 一局开始：{} 波（{} 房）· 起手香火 {} · 全队 Lv{}",
         session.plan.len(),
+        session.plan.rooms().len(),
         session.plan.start_faith,
         session.run.level()
     );

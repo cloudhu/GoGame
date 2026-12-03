@@ -1269,14 +1269,7 @@ impl Config {
         GrantCfg::ALL
             .iter()
             .copied()
-            .filter(|g| {
-                !g.is_wired()
-                    && self
-                        .rooms
-                        .room_types
-                        .iter()
-                        .any(|r| r.grants.contains(g))
-            })
+            .filter(|g| !g.is_wired() && self.rooms.room_types.iter().any(|r| r.grants.contains(g)))
             .collect()
     }
 
