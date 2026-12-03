@@ -48,6 +48,15 @@ pub struct Flags {
     ///
     /// 用来量"少布阵"这条真实的失败路径——它是唯一能自动制造一场败仗的手段。
     pub auto_deploy_max: Option<usize>,
+    /// `TOG_EXPORT_PARTY=<path>`：每次开战把**装配好的双方单位**写成对账文件。
+    ///
+    /// 存在的理由见 `tog_config::party`：量具与实机各自装配一遍，
+    /// 就会得到"同一个总战力、不同的形状"，而那种分歧无法归因到任何一处。
+    /// 这个开关让量具直接吃实机的单位，于是只剩下引擎一条差异。
+    ///
+    /// 每场战斗覆盖同一个文件：无人值守跑一局之后，文件里是**最后一战**
+    /// （通常是止步的那一场），而那正是要查的对象。
+    pub export_party: Option<String>,
 }
 
 static FLAGS: LazyLock<Flags> = LazyLock::new(|| {
@@ -66,6 +75,12 @@ static FLAGS: LazyLock<Flags> = LazyLock::new(|| {
         auto_deploy_max: std::env::var("TOG_AUTO_DEPLOY_MAX")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok()),
+        // 空串按"没设"处理：`TOG_EXPORT_PARTY=` 这种写法（脚本里删值没删键）
+        // 若当成路径，会写出一个名为空串的文件——在 Windows 上是一个报错，
+        // 在别的平台上可能被解释成当前目录。
+        export_party: std::env::var("TOG_EXPORT_PARTY")
+            .ok()
+            .filter(|s| !s.trim().is_empty()),
     }
 });
 

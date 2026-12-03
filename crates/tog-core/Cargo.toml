@@ -11,6 +11,17 @@ publish = false
 # 刻意保持零依赖。
 # 这一层是整个游戏唯一的"真理源"：Bevy 只是它的渲染与输入外壳。
 # 任何 Bevy 类型出现在这里，都会让单测被迫启动一个 App，从此没人跑测试。
+#
+# `serde` 是**可选**的，默认关闭（`cargo test -p tog-core` 仍然不下载任何依赖）。
+# 唯一需要它的地方是「实机 → 量具」的对账导出（`tog-config::party`）：
+# 那份快照要落成 RON，而快照里的 `Stats` / `Element` / `GearTrigger` 都在这一层。
+# 若是手写一遍映射，新增一个 `Trigger` 变体就要在两处各改一次，迟早漏一处。
+serde = { version = "1.0.229", features = ["derive"], optional = true }
+
+[features]
+default = []
+# 派生 serde。不要默认打开：它只服务于对账导出，与规则层本身无关。
+serde = ["dep:serde"]
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -4,12 +4,16 @@
 //! 它不解释玩法，也不做平衡——那些在 `docs/` 与配置文件的注释里。
 //!
 //! # 为什么单独一个 crate
-//! 规则层（`tog-core`）刻意零依赖，连 `serde` 都不引入：一旦它认识 RON，
+//! 规则层（`tog-core`）默认零依赖，连 `serde` 都不引入：一旦它认识 RON，
 //! 单测就得带一个文件系统，模拟器和游戏也会各自找路径。
 //! 把"读文件"这件事收进独立 crate 之后：
 //! - `tog-core` 依旧可以用纯夹具秒级单测
 //! - 游戏层与 `tools/sim` 拿到的是同一个 [`Config`]，不存在两套数值
 //! - 只有这里依赖 `serde` / `ron` / `thiserror`，依赖面最小
+//!
+//! （2026-12-03 补一个例外：`tog-core` 有一个**默认关闭**的 `serde` feature，
+//! 只服务于 [`party`] 那份对账快照——快照里的 `Stats` / `Element` / `GearTrigger`
+//! 都是规则层类型。手写一遍映射等价于把同一个枚举抄两遍，漏一处就是静默丢字段。）
 //!
 //! # 加载哪些文件
 //! 10 个：`grades` / `combat` / `enemies` / `rooms` / `economy` / `equipment` /
@@ -30,6 +34,7 @@ pub mod equipment;
 pub mod factions;
 pub mod grades;
 pub mod meta;
+pub mod party;
 pub mod pilot;
 pub mod rooms;
 pub mod run;

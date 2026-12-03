@@ -12,7 +12,9 @@ description = "水浒108 · 数据层：把 config/*.ron 强类型加载成规�
 serde = { version = "1.0.229", features = ["derive"] }
 ron = "0.12.3"
 thiserror = "2.0.21"
-tog-core = { path = "../tog-core" }
+# `features = ["serde"]` 只为 `party` 那份对账快照：它要序列化规则层的
+# `Stats` / `Element` / `GearTrigger`。对规则层本身没有语义影响。
+tog-core = { path = "../tog-core", features = ["serde"] }
 
 [lints.rust]
 unsafe_code = "forbid"

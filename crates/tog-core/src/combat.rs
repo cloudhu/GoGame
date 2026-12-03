@@ -15,7 +15,10 @@
 //! 本引擎改为真实推进血量，胜负由"谁先被打空"决定，并保留超时按剩余血量比例判定。
 
 /// 阵营。目前只需区分敌我。
+///
+/// `serde` 派生只在开 `serde` feature 时出现，服务于对账导出（见 `Cargo.toml`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Side {
     /// 玩家方。
     Player,
@@ -36,6 +39,7 @@ impl Side {
 
 /// 九宫阵位。`row` 0 为前排（承伤最重），`col` 0 为最左。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BoardPos {
     /// 行，0 为最前排。
     pub row: u8,
@@ -64,6 +68,7 @@ impl BoardPos {
 /// 由 [`DamageKind::offense`] / [`DamageKind::resistance`] 取出这一对数字，
 /// 再交给原来那个函数。**`damage()` 的签名一行不动。**
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum DamageKind {
     /// 物理：`atk` 打 `def`。
     #[default]
@@ -98,6 +103,7 @@ impl DamageKind {
 /// 为什么要一个独立枚举而不是复用阵营 id 字符串：相克要参与**每一次伤害结算**，
 /// 每帧比较 `&str` 是纯浪费，而且拼错一个字就是静默的"永不克制"。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Element {
     /// 金。
     Metal,
@@ -196,6 +202,7 @@ pub fn element_mult(attacker: Option<Element>, target: Option<Element>, rules: &
 /// [`DamageKind`] 下被读到；一个原型可以合法地只有一条腿（见 `combat.ron` 的
 /// `prototypes`：法师的 `atk` 是 0，战士的 `mag` 是 0）。
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Stats {
     /// 物理攻击基数。
     pub atk: f32,

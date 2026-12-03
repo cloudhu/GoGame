@@ -15,9 +15,10 @@
 
 use bevy::prelude::*;
 use std::collections::VecDeque;
+use tog_config::party::{PartyFile, UnitSnap};
 use tog_core::PowerModel;
 use tog_core::combat::{Battle, BattleEvent, BattleResult, BoardPos, Side, Unit};
-use tog_core::run::Outcome;
+use tog_core::run::{Outcome, WaveSpec};
 
 use crate::board::{BoardShape, GOD_BASE_SCALE, GodRoot, March, Roster};
 use crate::ctx::{Sources, Table};
@@ -695,8 +696,16 @@ fn begin_battle(
         enemy_pv
     );
 
+    let battle = Battle::new(units, rules.battle);
+    // 对账导出（`TOG_EXPORT_PARTY`）：**装配完成之后、开战之前**。
+    //
+    // 时点是这件事的全部：单位已经拿到最终属性与触发器，但血量还是满的、
+    // 计数器还是零。晚一步（开战中）导出，量具读到的是一支已经挨过打、
+    // 触发过几次的队伍——那正是"重放结果对不上"的经典来源。
+    export_party(&battle, &roster, &wave, team_pv, enemy_pv, &mut log);
+
     commands.insert_resource(BattleSession {
-        battle: Battle::new(units, rules.battle),
+        battle,
         acc: 0.0,
         room: wave.room,
         enemy_pv,
@@ -704,6 +713,73 @@ fn begin_battle(
         player_ids,
     });
     phase.set(TurnPhase::Running);
+}
+
+/// 把这一波的双方单位写成对账文件（`TOG_EXPORT_PARTY=<path>`）。
+///
+/// 开关没设时是一个 `Option` 的判空，比调用方写 `if` 少一处"两个出口各判一次"。
+///
+/// # 为什么失败只写日志、不中止
+///
+/// 导出是**旁路**：它服务于对账，不参与玩法。一个写不进去的路径（目录只读、
+/// 磁盘满）不该让玩家输掉这一局——那会把"量具不能用"变成"游戏不能玩"。
+/// 但也不能静默：不写战报就没人知道这次跑出来的结论没有对账文件支撑。
+fn export_party(
+    battle: &Battle,
+    roster: &Roster,
+    wave: &WaveSpec,
+    team_pv: f32,
+    enemy_pv: f32,
+    log: &mut BattleLog,
+) {
+    let Some(path) = crate::flags::get().export_party.as_deref() else {
+        return;
+    };
+    let units = battle
+        .units
+        .iter()
+        .map(|unit| {
+            let label = match unit.side {
+                // 己方单位编号是 `1..=n`，与 `roster.gods` 的下标一一对应
+                // （`unit_id` 是唯一构造点）。查不到就给编号，不编一个名字。
+                Side::Player => unit
+                    .id
+                    .checked_sub(PLAYER_ID_BASE)
+                    .and_then(|i| roster.gods.get(i as usize))
+                    .map_or_else(|| format!("#{}", unit.id), |god| god.name.clone()),
+                Side::Enemy => format!("敌兵{}", unit.id.saturating_sub(ENEMY_ID_BASE)),
+            };
+            UnitSnap::capture(label, unit)
+        })
+        .collect();
+    let file = PartyFile {
+        writer: format!("tog-game {}", env!("CARGO_PKG_VERSION")),
+        room: wave.room,
+        kind: wave.kind.name().to_string(),
+        index: wave.index,
+        total: wave.total,
+        team_pv,
+        enemy_pv,
+        units,
+    };
+    match file.save(std::path::Path::new(path)) {
+        Ok(()) => {
+            let msg = format!(
+                "对账导出：{path}（房 {}·{} 第 {}/{} 波 · 我方 {team_pv:.0} 对敌 {enemy_pv:.0}）",
+                wave.room,
+                wave.kind.name(),
+                wave.index,
+                wave.total
+            );
+            log.push(format!("> {msg}"));
+            println!("{msg}");
+        }
+        Err(e) => {
+            let msg = format!("! 对账导出失败：{e}");
+            log.push(msg.clone());
+            println!("{msg}");
+        }
+    }
 }
 
 /// 敌方阵位：`(相对行, 列)`，0 = 该方最前排（贴河）。

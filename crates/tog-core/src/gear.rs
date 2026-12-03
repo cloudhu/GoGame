@@ -44,6 +44,7 @@ use crate::combat::Stats;
 /// **不含穿透**：`pen` 的价值取决于目标 `DEF`（同一件装备对不同敌人差 7 倍），
 /// 给不出单一 PV，因此它进不了任何"有声明强度"的位置——白值和条件一样。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum GearStat {
     /// 物理攻击。
     Atk,
@@ -254,6 +255,7 @@ pub fn awaken(base: Stats, mult: f32) -> Stats {
 /// "周围 1 格有敌军时" 这类条件在无位置战斗里没有观测点，写进配置只会变成
 /// 第 41 条没人读的字符串。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Trigger {
     /// 每第 N 次出手触发（含触发的那一次）。
     EveryNthHit(u32),
@@ -273,6 +275,7 @@ pub enum Trigger {
 /// 驻留型效果请用 [`Standing`]——两件事分开放，是因为它们的定价方式不同：
 /// 驻留型按"整场 ×1.25"算，触发型按"每 N 次分摊"算，混在一起就说不清了。
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Burst {
     /// 本次出手的伤害乘数（`1.5` 表示 +50%）。
     HitMult(f32),
@@ -291,6 +294,7 @@ pub enum Burst {
 
 /// 一条"何时 → 做什么"。
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GearTrigger {
     /// 时机。
     pub when: Trigger,

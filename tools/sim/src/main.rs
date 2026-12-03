@@ -23,6 +23,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
 use tog_config::Config;
 use tog_config::enemies::LayoutCfg;
+use tog_config::party::{PartyFile, UnitSnap};
 use tog_core::PowerModel;
 use tog_core::Rules;
 use tog_core::combat::{Battle, BattleRules, BoardPos, Side, Unit};
@@ -2828,6 +2829,163 @@ fn run_curve() {
     println!();
 }
 
+// ─────────────────────────────────────────────────────────────
+// 对账重放：吃实机导出的单位
+// ─────────────────────────────────────────────────────────────
+
+/// `cargo run -p tog-sim -- party`（配 `SIM_PARTY=<对账文件>`）。
+///
+/// # 这个模式存在的唯一理由
+///
+/// 量具与实机各自装配一遍，就会得到「同一个总战力、不同的形状」。
+/// 2026-12-02 实测就是这么一对数：量具 **3 尊 122 打 294 能过（血线 24%）**，
+/// 实机 **5 尊 225 打 294 全灭**。总战力高 1.84 倍的那一方反而输——
+/// 这不是"曲线太陡"，也不是"量具太乐观"，而是两边根本不是同一支队伍。
+///
+/// 这个模式把**装配那一段整个跳过**：读实机写下的最终属性，直接 `Battle::new`。
+/// 于是剩下的差异只可能来自引擎本身，而引擎只有一处可调：推进粒度。
+/// 所以下面两种步长各跑一遍——实机 60Hz，量具 0.5s。
+/// 同一批单位在两种粒度下若胜负不同，那之前每一次"量具说能过"都得打问号；
+/// 若两种粒度一致，那么分歧就只能出在装配上，且已经被这份文件排除掉了。
+fn run_party_replay() {
+    let path = match std::env::var("SIM_PARTY") {
+        Ok(p) if !p.trim().is_empty() => p,
+        _ => {
+            eprintln!("✖ 需要 SIM_PARTY=<对账文件>（实机侧用 TOG_EXPORT_PARTY=<同一路径> 写出）");
+            std::process::exit(1);
+        }
+    };
+    let file = match PartyFile::load(std::path::Path::new(&path)) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("✖ {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let (mine, theirs) = file.split();
+    println!();
+    println!("{}", "═".repeat(100));
+    println!("实机对账重放 · {path}");
+    println!(
+        "  {} · 房 {}·{} 第 {}/{} 波 · 面板我方 {:.0} 对敌 {:.0} · 我方 {} 尊 / 敌方 {} 个单位",
+        file.writer,
+        file.room,
+        file.kind,
+        file.index,
+        file.total,
+        file.team_pv,
+        file.enemy_pv,
+        mine.len(),
+        theirs.len()
+    );
+    println!("{}", "═".repeat(100));
+
+    // 表里带三样"不进战力、但会改变胜负"的东西：五行、伤害类型、触发器数。
+    // 相克是 ×1.15/×0.90 的乘区，战技与装备的触发器决定第 N 下多打多少——
+    // 少了它们，"同样的属性为什么打出不同结果"就永远没有答案。
+    println!(
+        "{:<10}{:<6}{:>4}{:>9}{:>6}{:>6}{:>8}{:>8}{:>8}{:>7}{:>7}{:>6}{:>5}",
+        "单位", "敌我", "Lv", "阵位", "五行", "伤害", "攻", "法强", "血", "防", "抗", "速", "触发"
+    );
+    for u in &file.units {
+        println!(
+            "{:<10}{:<6}{:>4}{:>9}{:>6}{:>6}{:>8.0}{:>8.0}{:>8.0}{:>7.0}{:>7.0}{:>6.2}{:>5}",
+            u.label,
+            side_label(u.side),
+            u.level,
+            format!("({},{})", u.pos.row, u.pos.col),
+            u.element.map_or("—", |e| element_label(e)),
+            match u.dmg_kind {
+                tog_core::combat::DamageKind::Physical => "物理",
+                tog_core::combat::DamageKind::Magical => "法术",
+            },
+            u.stats.atk,
+            u.stats.mag,
+            u.stats.max_hp,
+            u.stats.def,
+            u.stats.res,
+            u.stats.atk_speed,
+            u.triggers.len()
+        );
+    }
+
+    // 两种粒度：实机 60Hz，量具 0.5s。
+    let solid = replay_party(&file, 1.0 / 60.0);
+    let coarse = replay_party(&file, SIM_DT);
+    println!();
+    println!("  同一批单位、两种推进粒度（只差一帧走多久）：");
+    for (name, b) in [("实机 1/60 s", &solid), ("量具 0.5 s", &coarse)] {
+        println!(
+            "    {name:<12} {} · 血线 {:>5.1}% · {:>6} 帧",
+            if b.player_won() { "胜" } else { "败" },
+            b.hp_ratio(Side::Player) * 100.0,
+            b.tick
+        );
+    }
+    if solid.player_won() != coarse.player_won() {
+        println!();
+        println!("  ⚠ 两种粒度结论不同：**步长本身就能翻掉胜负**。");
+        println!("    那么「量具说能过」必须注明步长，与实机 60Hz 的结论不能混着用。");
+    }
+
+    // 战后逐人血量。用来回答"是谁先死的"——它比一个血线百分比更能说明形状问题。
+    println!();
+    println!("  战后（实机粒度 1/60 s）：");
+    for u in &solid.units {
+        let label = file
+            .units
+            .iter()
+            .find(|s| s.id == u.id && s.side == u.side)
+            .map_or("?", |s| s.label.as_str());
+        let pct = if u.stats.max_hp > 0.0 {
+            u.hp / u.stats.max_hp * 100.0
+        } else {
+            0.0
+        };
+        println!(
+            "    {label:<10} {:<4} 血量 {:>5.1}%{}",
+            side_label(u.side),
+            pct.max(0.0),
+            if u.alive { "" } else { "（阵亡）" }
+        );
+    }
+}
+
+/// 用对账文件里的单位跑一场，返回打完的 [`Battle`]（取血线/存活用）。
+fn replay_party(file: &PartyFile, dt: f32) -> Battle {
+    let units: Vec<Unit> = file.units.iter().map(UnitSnap::rebuild).collect();
+    // 规则仍走本进程的配置（以及 `SIM_CRUSH` 一类的覆盖）——对账文件不存规则，
+    // 见 `tog_config::party` 的模块说明。
+    let rules = battle_rules();
+    let mut battle = Battle::new(units, rules);
+    let max_steps = (rules.timeout_secs / dt) as u32 + 4;
+    while battle.result.is_none() && battle.tick < max_steps {
+        battle.step(dt);
+    }
+    battle
+}
+
+/// 敌我两个字，只是为了让表能读。
+fn side_label(side: Side) -> &'static str {
+    match side {
+        Side::Player => "我方",
+        Side::Enemy => "敌方",
+    }
+}
+
+/// 五行名，与 `factions.ron` 的名字一致。
+fn element_label(element: tog_core::combat::Element) -> &'static str {
+    use tog_core::combat::Element;
+    match element {
+        Element::Metal => "金",
+        Element::Wood => "木",
+        Element::Water => "水",
+        Element::Fire => "火",
+        Element::Earth => "土",
+    }
+}
+
 fn main() {
     if let Err(e) = init_config() {
         eprintln!("✖ 配置加载失败：{e}");
@@ -2882,6 +3040,13 @@ fn main() {
         && (arg == "run" || arg == "run-sim")
     {
         run_run();
+        return;
+    }
+    // 对账重放：吃实机导出的单位（`TOG_EXPORT_PARTY`），只跑战斗。
+    if let Some(arg) = std::env::args().nth(1)
+        && (arg == "party" || arg == "replay")
+    {
+        run_party_replay();
         return;
     }
     // 属性快照：六原型 × 等级 × 人数的中间量，对标参考表「等级快照速查」。
@@ -4449,6 +4614,14 @@ fn run_run() {
     // 与游戏层同一个余量来源（`enemies.ron` 的 `player_headroom`），不再手抄 1.15。
     let margin = cfg.enemies.curve.player_headroom as f32;
 
+    // `SIM_EXPORT_PARTY=<path>`：把量具自己装配的单位也写成对账文件。
+    //
+    // 只在**扫描循环之外**的第一次跑里用得上（扫描会重复覆盖很多次），
+    // 所以它跟着 `sim` 闭包走，由调用方决定要不要给。
+    let export_path: Option<String> = std::env::var("SIM_EXPORT_PARTY")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let export_done = std::cell::Cell::new(false);
     // `SIM_FLAME=n`：量「容错几次」的影响。默认走配置原值（`rooms.ron` 的
     // `flame.initial`）。设 0 就回到"输了即止步"的旧口径，用于和旧基线对账。
     let flame = std::env::var("SIM_FLAME")
@@ -4458,6 +4631,9 @@ fn run_run() {
 
     // 跑一整局，返回逐波记录。`k` 是敌人 PV 的整体乘数。
     let sim = |k: f32, start: u64, arts: bool, res: bool| -> (Vec<Row>, Outcome, u32) {
+        // 只导出**第一趟**（k 扫描会把这个闭包再调十几次，留着它就会把文件
+        // 覆盖成某次扫描的最后一波——那时文件的阵容与表格对不上，比不导还糟）。
+        let first_call = !export_done.get();
         let mut run = Run::new(plan.waves.clone(), rules.xp, &rules.level, start)
             .expect("波次非空")
             // 神火也进量具：不然"输了会重打"这条规则在量具里等于不存在，
@@ -4588,6 +4764,41 @@ fn run_run() {
                 ));
             }
 
+            // `SIM_EXPORT_PARTY=<path>`：把这一波量具**自己装配**的单位写下来。
+            //
+            // 与实机的 `TOG_EXPORT_PARTY` 是同一份格式，于是两个文件可以直接 diff：
+            // 同一支阵容、同一个总战力，差在哪个字段一眼就能看出来。
+            // 这正是 2026-12-03 那次「量具 24% 过、实机全灭」的查法——
+            // 在那之前，只能靠猜"大概是装备/阵位/等级"，而三样都猜错了。
+            if let Some(path) = export_path.as_deref().filter(|_| first_call) {
+                let file = PartyFile {
+                    writer: "tog-sim".to_string(),
+                    room: w.room,
+                    kind: w.kind.name().to_string(),
+                    index: w.index,
+                    total: w.total,
+                    team_pv,
+                    enemy_pv: foe_total,
+                    units: units
+                        .iter()
+                        .enumerate()
+                        .map(|(i, u)| {
+                            let label = if u.side == Side::Player {
+                                starters
+                                    .get(i)
+                                    .map_or_else(|| format!("#{}", u.id), |s| s.name.clone())
+                            } else {
+                                format!("敌兵{}", u.id.saturating_sub(100))
+                            };
+                            UnitSnap::capture(label, u)
+                        })
+                        .collect(),
+                };
+                if let Err(e) = file.save(std::path::Path::new(path)) {
+                    eprintln!("✖ 导出量具阵容失败：{e}");
+                }
+            }
+
             let mut battle = Battle::new(units, rules.battle);
             battle.run_to_end();
             let won = battle.player_won();
@@ -4626,12 +4837,20 @@ fn run_run() {
                 break;
             }
         }
+        export_done.set(true);
         (rows, run.outcome(), retries)
     };
 
     println!();
     println!("{}", "═".repeat(96));
-    println!("单局推进 · {scope} · {shape_note} + 每神 1 件装备（对标 TOG_AUTO_EQUIP=3）");
+    // 这行字的上一版是硬编码的「每神 1 件装备（对标 TOG_AUTO_EQUIP=3）」，
+    // 而它是**假的**：实机的 `TOG_AUTO_EQUIP=n` 是**全队** n 件
+    // （`equipment.ron` 的 `slots.per_team`），不是每神 n 件。
+    // 3 尊阵容里两者碰巧等价，4–5 尊时差一倍以上——所以这里直接打真实值，
+    // 并把这个区别写在括号里，免得下一个人照着表头去解释数字。
+    println!(
+        "单局推进 · {scope} · {shape_note} + 每神 {gear_per} 件装备（实机 TOG_AUTO_EQUIP 是全队件数）"
+    );
     println!(
         "  起手香火 {}（economy.ron 的 faith.start_faith）· 敌人曲线来自 enemies.ron",
         plan.start_faith
