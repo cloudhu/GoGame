@@ -26,7 +26,7 @@
 //! 但条件被折成 `Mag +31%` 却全额生效（错误）——
 //! 于是"给错人"反而吃到了它最值钱的那一半。破军会变成法师的毕业装。
 //!
-//! 所以 [`GearPool::standing_for_god`] **不接受 `kind` 参数**：腿从装备的
+//! 所以 [`GearPool::white_for_god`] **不接受 `kind` 参数**：腿从装备的
 //! `target_proto` 里取，写不出错。这条与"百分比白值"是同一个思路——
 //! 把正确性放进签名，而不是放进注释。
 //!
@@ -48,8 +48,22 @@
 //!
 //! # 分工
 //! - [`GearPool`] 持有"谁穿着哪件"这一份真值，**不碰 ECS**
-//! - `state::begin_battle` 读它，把 `Standing` 一次性写进 `Stats`、把触发器交给 `Unit`
+//! - `state::begin_battle` 读它，把白值一次性写进 `Stats`、把触发器交给 `Unit`
 //! - `hud` 只读它排版，不重算任何数值
+//!
+//! # 2026-12-03：两处"看着对"的口径错
+//!
+//! 对账时实机 225 打 294 全灭，量具 209 打 294 通关 24%。查完是三件事：
+//!
+//! 1. `TOG_AUTO_EQUIP` 挂在 `Startup`，而那时 `Roster` 里**一尊神都没有**
+//!    （神要靠打牌上场）。于是这条开关一直在打日志"自动穿上 0 件"，
+//!    实机全程裸装——量具却穿着装备。它现在挂在 `Update` 的 Ready 态里补齐。
+//! 2. 白值池把条件折算和真触发器**都算了一份**，同一个条件吃两遍（实机偏强）。
+//! 3. `n` 的口径两边不同：实机"全队 n 件"，量具"每神 n 件"。
+//!
+//! 三处的共同点不是算错，而是**两边各有一份自己的理解**。
+//! 所以分配规则收进了 `tog_config::equipment::next_auto_equip`，
+//! 白值池收进了 `GearCfg::base_pool`——两边调同一个函数，分叉不了。
 
 use bevy::prelude::*;
 use tog_config::Config;
@@ -60,18 +74,27 @@ use crate::board::Roster;
 
 /// 一件装备在本局里的状态。
 ///
-/// `standing` 与 `triggers` 在构造时就从配置翻译好，运行期零解析：
+/// 白值与触发器在构造时就从配置翻译好，运行期零解析：
 /// 它们只会因"配置改了"而变化，而配置在进程生命周期里是常量。
 #[derive(Debug, Clone)]
 pub struct GearEntry {
     /// 配置原文（名字、目标原型、适配神系、条件原文都在这里）。
     pub cfg: GearCfg,
-    /// 白值 + 代价 + 条件的等效折算。
+    /// 白值 + 代价的等效加成，**不含条件**。
+    ///
+    /// # 为什么不是"全部等效加成"
+    /// 条件在引擎里是真的会触发的（`triggers` → `Unit::with_gear`），
+    /// 若这里再放一份 `price()` 的期望值，同一个条件就吃两遍。
+    /// 2026-12-03 对账查出来的三处口径差里，这一处是实机**偏强**的方向：
+    /// 量具只吃折算不执行触发器，实机两头都吃。
+    ///
+    /// 定价（`check_equipment` 的"实算 = 声明"）仍然用
+    /// `GearCfg::standing_pool`——那要一个与出手机制无关的常数。
     ///
     /// 定价用的伤害腿取自 `cfg.target_proto`，与穿戴者无关——理由见本模块
     /// 文档的第二条。这里不留 `kind` 字段是刻意的：留了就会有人按它去换算，
     /// 而那正是写错的那个方向。
-    pub standing: Vec<Standing>,
+    pub white: Vec<Standing>,
     /// 条件触发器（给 `Unit::with_gear`）。
     pub triggers: Vec<GearTrigger>,
     /// 穿在谁身上（`GodEntry::id`）。`None` 表示还在库存里。
@@ -144,19 +167,21 @@ impl GearPool {
             .gear
             .iter()
             .map(|g| {
-                let proto = config.combat.prototype(g.target_proto).unwrap_or_else(|| {
-                    panic!("{} 的目标原型 {:?} 不在 combat.ron", g.name, g.target_proto)
-                });
-                let kind = proto.damage.to_kind();
-                let standing = g.standing_pool(kind).unwrap_or_else(|| {
+                // 白值 + 代价，**不含条件**：条件走 `triggers` 真兑现。
+                // 两样都取 `standing_pool` 的话，同一条件吃两遍——见 `GearEntry::white`。
+                //
+                // 这里不再查 `target_proto` 换算伤害腿：白值只做百分比缩放，
+                // 与"这件的腿是哪条"无关。`check_equipment` 仍然按腿给它定价，
+                // 那是两件事。
+                let white = g.base_pool().unwrap_or_else(|| {
                     panic!(
-                        "{} 有条件不可定价（check_equipment 本应拦住）：它进不了有 PV 声明的位置",
+                        "{} 的白值里有引擎不认识的属性：check_equipment 本应拦住",
                         g.name
                     )
                 });
                 GearEntry {
                     cfg: g.clone(),
-                    standing,
+                    white,
                     triggers: g.triggers(),
                     wearer: None,
                 }
@@ -190,15 +215,15 @@ impl GearPool {
         self.entries.iter().filter(|e| e.wearer.is_some()).count()
     }
 
-    /// 某尊神的等效加成（白值 + 代价 + 条件折算，全部已按各自装备的腿定价）。
+    /// 某尊神的白值加成（白值 + 代价，**不含条件**）。
     ///
     /// 三件一起返回，交给 [`tog_core::gear::apply_standing`] 做加法池——
     /// 不是逐件 apply：逐件会退化成乘性，三件 +35% 会变成 ×2.46 而不是 ×2.05。
     #[must_use]
-    pub fn standing_for_god(&self, god_id: u32) -> Vec<Standing> {
+    pub fn white_for_god(&self, god_id: u32) -> Vec<Standing> {
         let mut out = Vec::new();
         for i in self.worn_on(god_id) {
-            out.extend_from_slice(&self.entries[i].standing);
+            out.extend_from_slice(&self.entries[i].white);
         }
         out
     }
@@ -293,31 +318,45 @@ impl GearPool {
         n
     }
 
-    /// 把库存里前 `n` 件穿给阵容里前 `n` 尊。
+    /// 把库存里的装备补到全队 `n` 件（`n` 与 `per_team` 取小），返回这次新穿上的件数。
     ///
-    /// 供 `TOG_AUTO_EQUIP` 用：无头环境里按不了 `G` 键，而"穿了装备的战斗"
-    /// 与"没穿装备的战斗"的差别要能被截图与日志验证。它走的是同一个
-    /// [`Self::equip`]，唯一差别是不经过键盘——所以这条开关能证明链路通，
-    /// 证明不了按键能按。
+    /// # 为什么 `n` 是**全队**件数
+    /// `docs/04 §3.12` 的"20 选 3"、`§4.3` 的预算表都按"一局三件"写，
+    /// 结构里的 `per_team` 也是三。原来这里写成"每尊神 n 件"，
+    /// 于是 `TOG_AUTO_EQUIP=3` 在四尊阵容上会想穿四件——一个游戏里
+    /// 不可能出现的状态，而量具照着它标了一整条曲线。
+    ///
+    /// # 分配规则不在这里
+    /// 挑谁挑哪件由 [`tog_config::equipment::next_auto_equip`] 决定，
+    /// 量具调的是同一个函数。2026-12-03 对账查出的分叉（实机一尊一件、
+    /// 量具把一尊填满）就是各自实现一遍的结果。
+    ///
+    /// 可重复调用：已经穿着的不会被重复计入，所以它同时是"补齐"。
     pub fn auto_equip(&mut self, roster: &Roster, slots: &GearSlotsCfg, n: usize) -> usize {
+        let cap = n.min(usize::from(slots.per_team));
+        let god_protos: Vec<_> = roster.gods.iter().map(|g| g.proto).collect();
+        let god_ids: Vec<u32> = roster.gods.iter().map(|g| g.id).collect();
+        let gear_protos: Vec<_> = self.entries.iter().map(|e| e.cfg.target_proto).collect();
         let mut worn = 0;
-        for (i, god) in roster.gods.iter().enumerate() {
-            if worn >= n {
+        while self.total_worn() < cap {
+            let taken: Vec<bool> = self.entries.iter().map(|e| e.wearer.is_some()).collect();
+            let per_god: Vec<u8> = god_ids
+                .iter()
+                .map(|id| u8::try_from(self.worn_on(*id).len()).unwrap_or(u8::MAX))
+                .collect();
+            let Some((gear, gi)) = tog_config::equipment::next_auto_equip(
+                &god_protos,
+                &per_god,
+                &gear_protos,
+                &taken,
+                slots,
+            ) else {
+                break;
+            };
+            if self.equip(gear, god_ids[gi], roster, slots).is_err() {
                 break;
             }
-            // 优先挑"适配这尊神原型"的装备，让自动路径穿出来的结果至少像个人样
-            let pick = self
-                .entries
-                .iter()
-                .enumerate()
-                .find(|(_, e)| e.wearer.is_none() && e.cfg.target_proto == god.proto)
-                .map(|(k, _)| k)
-                .or_else(|| self.entries.iter().position(|e| e.wearer.is_none()));
-            let Some(k) = pick else { break };
-            if self.equip(k, god.id, roster, slots).is_ok() {
-                worn += 1;
-            }
-            let _ = i;
+            worn += 1;
         }
         worn
     }
@@ -347,11 +386,20 @@ pub struct GearPlugin;
 
 impl Plugin for GearPlugin {
     fn build(&self, app: &mut App) {
-        // `auto_equip` 必须挂在 `Startup` 而不是 `Update`：
-        // `TOG_AUTOBATTLE` 会在第一次状态转换时就进战斗，而那发生在任何
-        // `Update` 之前。挂在 `Update` 里的话，自动装备永远晚一拍——
-        // 日志上看着"穿了"，实际上那场战斗是裸装打的。
-        app.add_systems(Startup, (init_pool, auto_equip).chain())
+        // `auto_equip` 原本挂在 `Startup`，理由是"`TOG_AUTOBATTLE` 在第一个
+        // 状态转换时就进战斗"。那个理由只对了一半：**`Startup` 时阵容是空的**，
+        // 神要靠打牌上场，所以它每次都在日志里说"自动穿上 0 件"，
+        // 然后整局裸装——而量具穿着装备。2026-12-03 的对账树就长在这上面。
+        //
+        // 现在分两步，各自负责一个时刻：
+        // - 整备页（`Update` 的 Ready 态）**铺开**：人人先有一件；
+        // - 开战前（`OnEnter(Battle)`，排在 `begin_battle` 之前）**补齐**：
+        //   那时阵容已定，剩下的可以叠给同一尊。
+        //
+        // 两处都调同一个 [`GearPool::auto_equip`]，与量具共用
+        // `tog_config::equipment::next_auto_equip` 一条分配规则。
+        app.add_systems(Startup, init_pool)
+            .add_systems(Update, auto_equip.in_set(crate::state::SimSet::Equip))
             .add_systems(Update, gear_hotkeys.in_set(crate::state::SimSet::Input));
     }
 }
@@ -368,21 +416,74 @@ fn init_pool(mut commands: Commands, data: Res<crate::data::GameData>) {
     commands.insert_resource(pool);
 }
 
-/// `TOG_AUTO_EQUIP=n`：开局把 n 件穿给阵容里前 n 尊（按原型挑）。
+/// `TOG_AUTO_EQUIP=n`：整备页把全队**铺开**到 n 件（`per_team` 封顶）。
+///
+/// # 为什么整备页只铺开、不叠满
+/// 整备页还不知道玩家这一局会带几个人上场。若按 `per_god: 3` 直接补满，
+/// 只上了一尊神的那一帧就会把三件全穿给他，后面再上场的人永远拿不到——
+/// 实测过：`TOG_AUTO_EQUIP=3` 第一次布阵后日志是"关胜 ← 破军·弑神·破空"，
+/// 另外两尊一行没有。
+///
+/// 所以这里把 `per_god` 临时收到 1：**人人先有一件**。阵容定下来之后，
+/// 剩下的由 [`fill_gear`] 在开战前补——那时"你有几个人"已经不是猜测。
 fn auto_equip(
+    data: Res<crate::data::GameData>,
+    state: Res<State<crate::state::AppState>>,
+    roster: Res<Roster>,
+    pool: Option<ResMut<GearPool>>,
+) {
+    let n = crate::flags::get().auto_equip;
+    if n == 0 || *state.get() != crate::state::AppState::Ready {
+        return;
+    }
+    let Some(mut pool) = pool else { return };
+    top_up(
+        &mut pool,
+        &roster,
+        &GearSlotsCfg {
+            per_god: 1,
+            ..data.config.equipment.slots
+        },
+        n,
+        "整备铺开",
+    );
+}
+
+/// 开战前把全队补到 `TOG_AUTO_EQUIP` 件（真 `per_god`，可以叠给同一尊）。
+///
+/// 挂在 `OnEnter(AppState::Battle)`、排在 `begin_battle` 之前：
+/// 那一刻阵容与手牌都已经定下来，是**唯一**能回答"这局带了几个人"的时刻。
+/// 装备本身在 `begin_battle` 里只会被读一次，所以这里补完就赶得上。
+pub(crate) fn fill_gear(
     data: Res<crate::data::GameData>,
     roster: Res<Roster>,
     pool: Option<ResMut<GearPool>>,
 ) {
-    let Ok(n) = std::env::var("TOG_AUTO_EQUIP").map(|s| s.parse::<usize>().unwrap_or(0)) else {
-        return;
-    };
+    let n = crate::flags::get().auto_equip;
     if n == 0 {
         return;
     }
     let Some(mut pool) = pool else { return };
-    let worn = pool.auto_equip(&roster, &data.config.equipment.slots, n);
-    println!("▶ TOG_AUTO_EQUIP：自动穿上 {worn} 件");
+    top_up(
+        &mut pool,
+        &roster,
+        &data.config.equipment.slots,
+        n,
+        "开战前补齐",
+    );
+}
+
+/// 补到全队 `n` 件；只在新穿上了东西时打日志。
+fn top_up(pool: &mut GearPool, roster: &Roster, slots: &GearSlotsCfg, n: usize, why: &str) {
+    let before = pool.total_worn();
+    let added = pool.auto_equip(roster, slots, n);
+    if added == 0 {
+        return;
+    }
+    println!(
+        "▶ TOG_AUTO_EQUIP（{why}）：{before} → {} 件（目标 {n}）",
+        pool.total_worn()
+    );
     for g in &roster.gods {
         println!("    {} ← {}", g.name, pool.describe(g.id));
     }
@@ -607,7 +708,7 @@ mod tests {
         let w = gear_for(&p, ProtoKeyCfg::Warrior);
         p.equip(w, r.gods[0].id, &r, &s)
             .expect("规则上允许，只是弱");
-        let st = p.standing_for_god(r.gods[0].id);
+        let st = p.white_for_god(r.gods[0].id);
         assert!(
             st.iter().all(|m| m.stat != tog_core::gear::GearStat::Mag),
             "物理件的任何一条都不该折成法强，实际 {st:?}"
@@ -631,7 +732,7 @@ mod tests {
             let i = p.entries().iter().position(|e| e.wearer.is_none()).unwrap();
             p.equip(i, id, &r, &s).unwrap();
         }
-        let st = p.standing_for_god(id);
+        let st = p.white_for_god(id);
         let hp: f32 = st
             .iter()
             .filter(|m| m.stat == tog_core::gear::GearStat::Hp)
@@ -695,5 +796,91 @@ mod tests {
         );
         assert_eq!(p.equip(0, 999, &r, &s), Err(EquipError::NoSuchGod));
         assert_eq!(p.unequip(999), None);
+    }
+
+    /// **全队三件是跨神的上限**：四尊阵容也只穿三件，且一人一件。
+    ///
+    /// 这条钉的是 2026-12-03 对账查出的第三处口径差：`TOG_AUTO_EQUIP=n`
+    /// 的 `n` 是全队件数（`docs/04 §3.12` 的"20 选 3"），
+    /// 而量具曾经按"每神 n 件"分配——四尊就是四件，一个游戏里不存在的状态。
+    /// 若哪天有人把 `auto_equip` 改回"逐神发 n 件"，这里立刻红。
+    #[test]
+    fn 自动装备按全队件数封顶() {
+        let mut p = pool();
+        let r = roster(&[
+            ProtoKeyCfg::Warrior,
+            ProtoKeyCfg::Tank,
+            ProtoKeyCfg::Mage,
+            ProtoKeyCfg::Support,
+        ]);
+        let s = slots(3, 3);
+        assert_eq!(p.auto_equip(&r, &s, 3), 3, "四尊也只穿三件");
+        assert_eq!(p.total_worn(), 3);
+        for g in &r.gods {
+            assert!(
+                p.worn_on(g.id).len() <= 1,
+                "{} 不该拿到第二件：三件要分给三个人",
+                g.name
+            );
+        }
+        assert_eq!(p.auto_equip(&r, &s, 3), 0, "已经满了就不再动");
+    }
+
+    /// 阵容是边长边补的：`auto_equip` 必须能重复调用，且只补差额。
+    ///
+    /// 原实现挂在 `Startup`——那时阵容是空的，于是它整局都在日志里说
+    /// "自动穿上 0 件"，而实机全程裸装。这条测的就是"随阵容增长补齐"。
+    ///
+    /// 夹具用 `per_god: 1`：默认的 `per_god: 3` 允许**一尊神穿满全队三件**
+    /// （这是合法配置，不是 bug），那样"补齐"就测不出来了——
+    /// 一条断言必须先让规则在样本上真的会生效。
+    #[test]
+    fn 自动装备随阵容增长补齐() {
+        let mut p = pool();
+        let s = slots(1, 3);
+        let mut r = Roster::empty(4);
+        r.deploy(god(1, ProtoKeyCfg::Warrior)).expect("站得下");
+        assert_eq!(p.auto_equip(&r, &s, 3), 1, "只有一尊，而它只有 1 个槽");
+
+        r.deploy(god(2, ProtoKeyCfg::Tank)).expect("站得下");
+        r.deploy(god(3, ProtoKeyCfg::Mage)).expect("站得下");
+        assert_eq!(p.auto_equip(&r, &s, 3), 2, "补到全队三件");
+        assert_eq!(p.total_worn(), 3);
+    }
+
+    /// **引擎只用白值，条件由触发器真兑现。**
+    ///
+    /// 两样都吃会重复计算：一件带"每 3 击 ×1.6"的装备，属性里已经按期望值
+    /// 抬了攻击，战斗里又真的多打那一下。这条钉住 `white_for_god` 的入口
+    /// 是 `base_pool` 而不是 `standing_pool`。
+    #[test]
+    fn 白值不含条件折算() {
+        let mut p = pool();
+        let r = roster(&[ProtoKeyCfg::Warrior]);
+        let s = slots(3, 3);
+        let w = gear_for(&p, ProtoKeyCfg::Warrior);
+        let cfg = p.entries()[w].cfg.clone();
+        p.equip(w, r.gods[0].id, &r, &s).expect("穿得上");
+
+        let white = p.white_for_god(r.gods[0].id);
+        let base = cfg.base_pool().expect("白值恒可定价");
+        assert_eq!(white.len(), base.len(), "引擎侧不该多出条件那几条");
+        let data = crate::data::GameData::load().expect("配置可加载");
+        let proto = data
+            .config
+            .combat
+            .prototype(cfg.target_proto)
+            .expect("原型存在");
+        let priced = cfg
+            .standing_pool(proto.damage.to_kind())
+            .expect("check_equipment 已验可定价");
+        assert!(
+            priced.len() > white.len(),
+            "这件装备带条件，定价池应当比白值池长"
+        );
+        assert!(
+            !p.triggers_for_god(r.gods[0].id).is_empty(),
+            "条件必须留在触发器上，否则它从'吃两遍'变成'一遍都不吃'"
+        );
     }
 }

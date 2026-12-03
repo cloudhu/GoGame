@@ -4470,61 +4470,81 @@ fn run_run() {
         format!("天赋 {} 张：{}", talent_ids.len(), talent_ids.join("+"))
     };
 
-    // 每尊神一件装备——**这一步是在复现游戏，不是在给量具加特权**。
+    // 装备：**分配规则不在这个文件里**。
     //
-    // 第一版没做这一步，量出来 k=1.0 第 7 波全灭；而同一个 k 在游戏里
-    // 是血线 68% 通关。差的就是 `TOG_AUTO_EQUIP=3` 穿上的那三件。
-    // 量具与被测对象差一个变量，结论就是错的——哪怕每个数都算得对。
+    // 2026-12-03 的对账查出三处口径差，全都长在"两边各写了一遍"上：
+    // 实机"全队 n 件"、量具"每神 n 件"；实机一尊一件、量具把一尊填满；
+    // 实机既吃条件折算又执行触发器、量具只吃折算。同一个 `=3`，
+    // 一边是三件，另一边是九件，而两份代码各自看着都合理。
     //
-    // 分配规则与 `GearPool::auto_equip` 一致：按 `target_proto` 匹配，
-    // 一件只能穿一次。
-    let gear_pool: Vec<(ProtoKeyCfg, Vec<Standing>)> = cfg
+    // 现在两边都调 `tog_config::equipment::next_auto_equip`，
+    // 白值都用 `GearCfg::base_pool`（条件交给真触发器）——
+    // 量具不再拥有"自己对装备的理解"。
+    let no_gear = std::env::var("SIM_NO_GEAR").is_ok();
+    let gear_protos: Vec<ProtoKeyCfg> = cfg.equipment.gear.iter().map(|g| g.target_proto).collect();
+    let gear_white: Vec<Vec<Standing>> = cfg
         .equipment
         .gear
         .iter()
-        .filter_map(|g| {
-            let kind = cfg.combat.prototype(g.target_proto)?.damage.to_kind();
-            Some((
-                g.target_proto,
-                g.standing_pool(kind).expect("check_equipment 已验可定价"),
-            ))
-        })
+        .map(|g| g.base_pool().expect("check_equipment 已验白值可定价"))
         .collect();
-    // `SIM_GEAR=n`：每尊最多穿 n 件（默认 1，即历史口径）。
+    let gear_triggers: Vec<Vec<tog_core::gear::GearTrigger>> =
+        cfg.equipment.gear.iter().map(|g| g.triggers()).collect();
+
+    // `SIM_GEAR=n`：全队最多穿 n 件（与 `TOG_AUTO_EQUIP` 同一个口径）。
     //
-    // 这个开关是**为曲线标定加的**，理由是一个必须承认的事实：
-    // "每神 1 件"不是幕一的真实装备水平。起手 `TOG_AUTO_EQUIP=3` 就已经 3 件，
-    // 走到幕一 BOSS（第 5 房）通常有 6–8 件，四尊人均近 2 件。
-    // 实测这个差值是**断崖级**的：4 尊 + 2 银在 k=1.0 下，
-    // 每神 1 件是 64% 零重打，裸装则是重打 2 次才 46% 过。
-    // 用"每神 1 件"当玩家真实血线，会把曲线标得偏松一大截。
-    let gear_per = std::env::var("SIM_GEAR")
+    // 默认取满 `slots.per_team`——"一局三件"是 `docs/04 §4.3` 的预算与
+    // §3.12 的"20 选 3"共同写死的那个数。原来默认 1 而语义是"每神 1 件"：
+    // 四尊阵容会穿四件，比游戏上限多一件，于是曲线被标得偏松。
+    // 要量"少穿几件"就显式给 `SIM_GEAR=1`。
+    let team_cap = std::env::var("SIM_GEAR")
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
-        .unwrap_or(1)
-        .clamp(1, 3);
-    let mut used = vec![false; gear_pool.len()];
-    let mut worn: Vec<Vec<Standing>> = Vec::with_capacity(starters.len());
-    for s in &starters {
-        let proto = s.proto;
-        let mut mine: Vec<Standing> = Vec::new();
-        // 逐件按原型匹配，一件只能穿一次（与 `GearPool::auto_equip` 同一条规则）。
-        // 同原型没货就少穿，不借用别人的——借用会让"哪个原型吃香"这件事失真。
-        for _ in 0..gear_per {
-            let pick = gear_pool
+        .unwrap_or_else(|| usize::from(cfg.equipment.slots.per_team))
+        .min(usize::from(cfg.equipment.slots.per_team));
+    let slots = tog_config::equipment::GearSlotsCfg {
+        per_team: u8::try_from(team_cap).unwrap_or(cfg.equipment.slots.per_team),
+        ..cfg.equipment.slots
+    };
+    // 每尊神分到的装备下标；`SIM_NO_GEAR=1` 时全空（量"最原始起手"用）。
+    let mut owned: Vec<Vec<usize>> = vec![Vec::new(); starters.len()];
+    if !no_gear {
+        let god_protos: Vec<ProtoKeyCfg> = starters.iter().map(|s| s.proto).collect();
+        let mut taken = vec![false; gear_protos.len()];
+        loop {
+            let god_worn: Vec<u8> = owned
                 .iter()
-                .enumerate()
-                .position(|(i, (p, _))| !used[i] && *p == proto);
-            match pick {
-                Some(i) => {
-                    used[i] = true;
-                    mine.extend(gear_pool[i].1.iter().copied());
-                }
-                None => break,
-            }
+                .map(|v| u8::try_from(v.len()).unwrap_or(u8::MAX))
+                .collect();
+            let Some((gear, god)) = tog_config::equipment::next_auto_equip(
+                &god_protos,
+                &god_worn,
+                &gear_protos,
+                &taken,
+                &slots,
+            ) else {
+                break;
+            };
+            taken[gear] = true;
+            owned[god].push(gear);
         }
-        worn.push(mine);
     }
+    let worn: Vec<Vec<Standing>> = owned
+        .iter()
+        .map(|v| {
+            v.iter()
+                .flat_map(|&g| gear_white[g].iter().copied())
+                .collect()
+        })
+        .collect();
+    let gear_trig: Vec<Vec<tog_core::gear::GearTrigger>> = owned
+        .iter()
+        .map(|v| {
+            v.iter()
+                .flat_map(|&g| gear_triggers[g].iter().copied())
+                .collect()
+        })
+        .collect();
 
     /// 一波的记录。
     struct Row {
@@ -4571,8 +4591,6 @@ fn run_run() {
             .map_or(0, |(i, _)| i + 1);
         (lo, at)
     }
-
-    let no_gear = std::env::var("SIM_NO_GEAR").is_ok();
 
     // `SIM_NO_ARTS=1`：把战技整个关掉（不切出、不挂触发器）。
     //
@@ -4726,11 +4744,15 @@ fn run_run() {
                     BoardPos::new(row, col),
                 )
                 .with_damage_kind(m.kind());
-                // 战技的触发器下标恒为 0（见 `state.rs::begin_battle` 的同款注释）。
+                // 战技的触发器下标恒为 0（见 `state.rs::begin_battle` 的同款注释），
+                // 装备的从 1 起。装备触发器是**真触发器**，不是定价折算——
+                // 与实机同一条路：白值进属性，条件进战斗。
                 let unit = if arts {
-                    unit.with_gear(vec![st.art.trigger()])
+                    let mut t = vec![st.art.trigger()];
+                    t.extend(gear_trig[i].iter().copied());
+                    unit.with_gear(t)
                 } else {
-                    unit
+                    unit.with_gear(gear_trig[i].clone())
                 };
                 units.push(unit);
             }
@@ -4804,11 +4826,14 @@ fn run_run() {
             let won = battle.player_won();
             let hp = battle.hp_ratio(Side::Player) * 100.0;
             // 己方单位的 id 是 1..=n，敌方从 100 起（见上面的构造）。
+            //
+            // 关掉战技时下标 0 是**装备**触发器：那时再读 `fired(0)` 会把
+            // "破军打了几下"当成"战技触发了几次"，两个数都变得不可信。
             let procs: Vec<u32> = battle
                 .units
                 .iter()
                 .filter(|u| u.id < 100)
-                .map(|u| u.gear.fired(0))
+                .map(|u| if arts { u.gear.fired(0) } else { 0 })
                 .collect();
             rows.push(Row {
                 room: w.room,
@@ -4846,10 +4871,9 @@ fn run_run() {
     // 这行字的上一版是硬编码的「每神 1 件装备（对标 TOG_AUTO_EQUIP=3）」，
     // 而它是**假的**：实机的 `TOG_AUTO_EQUIP=n` 是**全队** n 件
     // （`equipment.ron` 的 `slots.per_team`），不是每神 n 件。
-    // 3 尊阵容里两者碰巧等价，4–5 尊时差一倍以上——所以这里直接打真实值，
-    // 并把这个区别写在括号里，免得下一个人照着表头去解释数字。
+    // 现在两边调同一个 `next_auto_equip`，这里直接打真实件数。
     println!(
-        "单局推进 · {scope} · {shape_note} + 每神 {gear_per} 件装备（实机 TOG_AUTO_EQUIP 是全队件数）"
+        "单局推进 · {scope} · {shape_note} + 全队 {team_cap} 件装备（= slots.per_team，与 TOG_AUTO_EQUIP 同口径）"
     );
     println!(
         "  起手香火 {}（economy.ron 的 faith.start_faith）· 敌人曲线来自 enemies.ron",
@@ -4868,10 +4892,8 @@ fn run_run() {
         start_faith,
         if no_gear {
             "全卸（裸装）".to_string()
-        } else if gear_per == 1 {
-            "每神 1 件".to_string()
         } else {
-            format!("每神至多 {gear_per} 件")
+            format!("全队至多 {team_cap} 件")
         },
         if no_arts { "全关" } else { "开" },
         f64::from(res_pct) * 100.0

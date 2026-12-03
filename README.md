@@ -209,7 +209,8 @@ TOG_DEBUG_INPUT=1                # 叠加输入层诊断：每次点击的 count
 `TOG_AUTO_DEPLOY_MAX=n`（最多只布 n 尊——**唯一能自动制造一场败仗**的开关，
 用来跑神火/背水/重打那条分支）/
 `TOG_AUTO_RESTART`（结束态自动重开，用来验证"重开回到起手局面"）/
-`TOG_AUTO_EQUIP=n`（自动替前 n 尊神穿上装备）/ `TOG_SHOP`（启动即展开商店）/
+`TOG_AUTO_EQUIP=n`（把**全队**补到 n 件装备，`slots.per_team` 封顶；整备页先人人一件，
+开战前再把剩下的补上）/ `TOG_SHOP`（启动即展开商店）/
 `TOG_DEMO_HAND=n`（直接塞 n 张手牌，用来看折叠态——买到 8 张要按 7 次 A，截图验证不了）/
 `TOG_SIM_INPUT=click|deploy|drag|merge|full|select|awake|battle`（合成指针事件跑手势脚本）/
 `TOG_DEBUG_INPUT`（输入层诊断：count、拖拽位移、落点格子）。

@@ -221,16 +221,39 @@ impl GearCfg {
         &self,
         kind: tog_core::combat::DamageKind,
     ) -> Option<Vec<tog_core::gear::Standing>> {
-        let mut out: Vec<tog_core::gear::Standing> = Vec::new();
-        for s in self.standing.iter().chain(self.drawback.iter()) {
-            out.push(tog_core::gear::Standing::new(s.stat.to_core()?, s.pct));
-        }
+        let mut out = self.base_pool()?;
         for c in &self.cond {
             out.extend(tog_core::gear::price(
                 c.when.to_core(),
                 c.burst.to_core()?,
                 kind,
             )?);
+        }
+        Some(out)
+    }
+
+    /// 白值 + 代价，**不含条件的折算**。
+    ///
+    /// # 为什么引擎必须用这一份，而不是 [`Self::standing_pool`]
+    ///
+    /// 条件在引擎里是**真触发器**（[`Self::triggers`] → `Unit::with_gear`），
+    /// 每次触发都真的多打一下、真的挡一次伤害。而 `standing_pool` 里的
+    /// `price()` 是同一条件的**期望值折算**。两个都用，同一个条件就吃两遍——
+    /// 2026-12-03 对账时才查出来：量具只吃折算、实机既吃折算又执行触发器，
+    /// 于是"同一批单位"在两边差 8% 的攻，而谁都以为对方算的是同一件事。
+    ///
+    /// 分工从此写死：
+    /// - **引擎**用 `base_pool` + 真触发器（兑现什么就吃什么）；
+    /// - **定价**用 `standing_pool`（`check_equipment` 的"实算 = 声明"要一个
+    ///   与出手机制无关的常数，否则一件装备的 PV 会随目标形状漂）。
+    ///
+    /// 两个函数都留，是因为它们回答的问题不同，不是因为有一份该删。
+    #[must_use]
+    pub fn base_pool(&self) -> Option<Vec<tog_core::gear::Standing>> {
+        let mut out: Vec<tog_core::gear::Standing> =
+            Vec::with_capacity(self.standing.len() + self.drawback.len());
+        for s in self.standing.iter().chain(self.drawback.iter()) {
+            out.push(tog_core::gear::Standing::new(s.stat.to_core()?, s.pct));
         }
         Some(out)
     }
@@ -402,4 +425,180 @@ pub struct GearSlotsCfg {
     pub removable: bool,
     /// 铸造是否可回退。
     pub forge_irreversible: bool,
+}
+
+/// 自动装备的**下一步**：给哪一尊、穿哪一件。
+///
+/// # 为什么返回"下一步"，而不是一次性分配
+///
+/// 两个消费者的形态根本不同：实机的阵容是**边长边补**的（每打出一张牌才多一尊），
+/// 量具是一次把整支队伍的 proto 列表交进来。写成一次性分配，两边就得各自推导
+/// "现在已经穿成什么样了"；写成"给定当前状态，下一件给谁"，两边都只是循环。
+///
+/// 这不是抽象的洁癖：2026-12-03 对账时发现两边在这条规则上已经分叉了——
+/// 实机按阵容顺序**一尊一件**，量具按原型**把一尊填满**。同一个
+/// `TOG_AUTO_EQUIP=3`，一边穿成"三尊各一件"，另一边穿成"一尊三件"。
+///
+/// # 规则
+///
+/// 1. 全队已穿够 [`GearSlotsCfg::per_team`] 件 → 不再穿。这是**真上限**，
+///    `GearPool::equip` 与量具都读同一个数；
+/// 2. 在还有空槽的神里挑**穿得最少**的那一尊（同数取阵容靠前的）。
+///    不按阵容顺序把第一尊填满：全队只有三件时，"三件都给关胜"会变成规则，
+///    而规则该是"每人都有份先"；
+/// 3. 给它挑一件**没人穿且原型相同**的；同原型没货就借第一件没人穿的。
+///    兜底不是仁慈——`combat.ron` 里某个原型没有装备时，"宁可空着"会让
+///    自动路径永远少一件，而日志上只会看到"穿得比预期少"，看不出为什么。
+#[must_use]
+pub fn next_auto_equip(
+    god_protos: &[ProtoKeyCfg],
+    god_worn: &[u8],
+    gear_protos: &[ProtoKeyCfg],
+    gear_taken: &[bool],
+    slots: &GearSlotsCfg,
+) -> Option<(usize, usize)> {
+    let worn = gear_taken.iter().filter(|t| **t).count();
+    if worn >= usize::from(slots.per_team) {
+        return None;
+    }
+    // 挑"穿得最少"的那一尊；`god_worn` 比 `god_protos` 短时按 0 算，
+    // 让调用方可以只传它关心的那一截。
+    let thinnest = god_protos
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| god_worn.get(*i).copied().unwrap_or(0) < slots.per_god)
+        .min_by_key(|(i, _)| (god_worn.get(*i).copied().unwrap_or(0), *i))
+        .map(|(i, _)| i)?;
+    let proto = god_protos[thinnest];
+    let pick = gear_protos
+        .iter()
+        .enumerate()
+        .find(|(i, p)| !gear_taken.get(*i).copied().unwrap_or(true) && **p == proto)
+        .map(|(i, _)| i)
+        .or_else(|| gear_taken.iter().position(|t| !t))?;
+    Some((pick, thinnest))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SLOTS: GearSlotsCfg = GearSlotsCfg {
+        per_god: 3,
+        per_team: 3,
+        mixed_allowed: true,
+        same_name_stacking: false,
+        removable: true,
+        forge_irreversible: true,
+    };
+
+    /// 全队三件是**跨神**的上限：四尊神也只穿三件。
+    ///
+    /// 这条是这轮对账的地基。量具原来按"每神 n 件"分配，四尊就是四件，
+    /// 而实机永远只有三件——于是同一个 k 在两边是两条不同的曲线。
+    #[test]
+    fn 全队上限跨神生效() {
+        let gods = [
+            ProtoKeyCfg::Warrior,
+            ProtoKeyCfg::Tank,
+            ProtoKeyCfg::Mage,
+            ProtoKeyCfg::Support,
+        ];
+        let gears = [
+            ProtoKeyCfg::Warrior,
+            ProtoKeyCfg::Tank,
+            ProtoKeyCfg::Mage,
+            ProtoKeyCfg::Support,
+        ];
+        let mut taken = [false; 4];
+        let mut worn = [0u8; 4];
+        let mut got = Vec::new();
+        while let Some((g, god)) = next_auto_equip(&gods, &worn, &gears, &taken, &SLOTS) {
+            taken[g] = true;
+            worn[god] += 1;
+            got.push((g, god));
+        }
+        assert_eq!(got.len(), 3, "全队三件就是三件：{got:?}");
+        assert!(
+            worn.iter().all(|w| *w <= 1),
+            "三件分给四尊，谁都不该拿第二件：{worn:?}"
+        );
+    }
+
+    /// 先给穿得最少的，而不是按阵容顺序把第一尊填满。
+    ///
+    /// 反过来的话，三件全落在关胜身上——玩家的四尊里三尊裸装，
+    /// 而日志上只写着"自动穿上 3 件"，看不出分配偏心。
+    #[test]
+    fn 先补穿得最少的那一尊() {
+        let gods = [ProtoKeyCfg::Warrior, ProtoKeyCfg::Warrior];
+        let gears = [ProtoKeyCfg::Warrior, ProtoKeyCfg::Warrior];
+        let taken = [false; 2];
+        // 第一尊已经穿了 1 件
+        let worn = [1u8, 0];
+        let (gear, god) = next_auto_equip(&gods, &worn, &gears, &taken, &SLOTS).expect("还有槽");
+        assert_eq!(god, 1, "第二尊穿得少，该轮到它");
+        assert_eq!(gear, 0);
+    }
+
+    /// 同原型优先，没货才借用别的原型。
+    #[test]
+    fn 同原型优先没货才借用() {
+        let gods = [ProtoKeyCfg::Mage];
+        let gears = [ProtoKeyCfg::Tank, ProtoKeyCfg::Mage];
+        let taken = [false; 2];
+        let worn = [0u8; 1];
+        let (gear, _) = next_auto_equip(&gods, &worn, &gears, &taken, &SLOTS).expect("能穿");
+        assert_eq!(gear, 1, "应当挑法师件，而不是库存里第一件坦克件");
+    }
+
+    /// 每神槽位也生效：per_god=1 / per_team=3 时，一尊神拿不到第二件。
+    #[test]
+    fn 每神槽位独立生效() {
+        let slots = GearSlotsCfg {
+            per_god: 1,
+            ..SLOTS
+        };
+        let gods = [ProtoKeyCfg::Warrior];
+        let gears = [ProtoKeyCfg::Warrior, ProtoKeyCfg::Warrior];
+        let taken = [false; 2];
+        let worn = [1u8];
+        assert_eq!(
+            next_auto_equip(&gods, &worn, &gears, &taken, &slots),
+            None,
+            "per_god=1 时这尊神已经满了，而队伍里没有第二尊"
+        );
+    }
+
+    /// 引擎口径不含条件：`base_pool` 必须比 `standing_pool` 少掉条件那一份。
+    ///
+    /// 这条测的是"同一个条件不许吃两遍"的**数据结构前提**。
+    /// 若哪天有人把 `base_pool` 改回 `standing_pool`，这里先红。
+    #[test]
+    fn 白值池不含条件折算() {
+        let cfg = crate::Config::load_dir(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("..")
+                .join("config"),
+        )
+        .expect("配置可加载");
+        let mut checked = 0;
+        for g in &cfg.equipment.gear {
+            if g.cond.is_empty() {
+                continue;
+            }
+            let proto = cfg.combat.prototype(g.target_proto).expect("原型存在");
+            let kind = proto.damage.to_kind();
+            let base = g.base_pool().expect("白值恒可定价");
+            let priced = g.standing_pool(kind).expect("check_equipment 已验可定价");
+            assert!(
+                priced.len() > base.len(),
+                "{} 有条件却没折出额外条目：两边会一样",
+                g.name
+            );
+            checked += 1;
+        }
+        assert!(checked >= 10, "至少要有十件带条件，否则这条测了个空");
+    }
 }

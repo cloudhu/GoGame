@@ -73,6 +73,14 @@ pub enum SimSet {
     Derive,
     /// 读玩家输入，消费 `Derive` 的结果。
     Input,
+    /// 按**布阵结果**补装备：`TOG_AUTO_EQUIP` 只给已经上场的神穿。
+    ///
+    /// 必须有这一集，不能塞回 `Input`：`auto_deploy` 与 `auto_equip` 都写
+    /// `Roster` / `GearPool` 的同一个"当前阵容"，调度器可以随意排序。
+    /// 排在后面时，同一帧里布出去的那一尊这一帧就能穿上装备；
+    /// 排在前面时它会等到下一帧——而 `auto_advance` 只等 1 秒就开战，
+    /// 那种"晚一帧"在 4 倍速下会变成"最后上场的那尊裸装进 BOSS 战"。
+    Equip,
 }
 
 /// 战斗推进的时间尺度。
@@ -172,8 +180,17 @@ impl Plugin for FlowPlugin {
             .init_resource::<AutoFlow>()
             // 派生状态一律先于输入结算。这一行是全局唯一的顺序声明，
             // 各插件只负责把自己的系统放进正确的集合里。
-            .configure_sets(Update, (SimSet::Derive, SimSet::Input).chain())
-            .add_systems(OnEnter(AppState::Battle), begin_battle)
+            .configure_sets(
+                Update,
+                (SimSet::Derive, SimSet::Input, SimSet::Equip).chain(),
+            )
+            // `fill_gear` 必须在 `begin_battle` 之前：后者读装备只读一次，
+            // 补在它后面等于这一场白补。两处都不用 `SimSet`——这里是 `OnEnter`，
+            // 而 `SimSet` 只配在 `Update` 上。
+            .add_systems(
+                OnEnter(AppState::Battle),
+                (crate::gear::fill_gear, begin_battle).chain(),
+            )
             .add_systems(OnEnter(TurnPhase::Resolved), settle_battle)
             .add_systems(OnExit(AppState::Battle), cleanup_battle)
             .add_systems(Update, advance_battle.run_if(in_state(TurnPhase::Running)))
@@ -541,7 +558,7 @@ fn begin_battle(
         // 装备在这一步一次性写进属性，**不进战斗循环**。
         // 整场不变的东西没有理由每帧重算；更重要的是这样 `combat::step` 里
         // 那些 `attacker.stats.atk_speed` 的读取一行都不用改，分流点保持只有一处。
-        let standing = gear.standing_for_god(god.id);
+        let standing = gear.white_for_god(god.id);
         // 五道乘区一次性算完，顺序见 `layered_stats` 的注释。
         let stats = layered_stats(
             proto.stats(pv),
