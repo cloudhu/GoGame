@@ -476,6 +476,9 @@ pub fn build_run(plan: &RunPlan, rules: &Rules) -> Run {
     Run::new(plan.waves.clone(), rules.xp, &rules.level, plan.start_faith)
         .unwrap_or_else(|e| panic!("建局失败：{e}"))
         .with_flame(plan.flame)
+        // 上限单独设：`with_flame` 会把上限也设成起手值，
+        // 而"神火能靠薪火涨上去"正是这一轮加的东西。
+        .with_flame_cap(plan.flame_cap)
 }
 
 /// 把全队等级同步到"香火等级 + 同名卡加成"。
@@ -561,6 +564,7 @@ mod tests {
             art: tog_core::Art::Cleave,
             row,
             col,
+            is_core: false,
         }
     }
 

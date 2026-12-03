@@ -1227,6 +1227,53 @@ impl Config {
             }
         }
 
+        // ⑥ 薪火 → 神火这条链上的每个数都得能用
+        //
+        // 这一节的存在理由是神火已经改成**双向**（能烧能添）。在此之前
+        // `max_extra` / `ember_per_ignite` 这类字段不存在，也就没有"配错了"
+        // 这回事；现在它们任何一个为 0，症状都是"添薪永远点不着"或者
+        // "点火不要钱"，而配置读进来不会报错。
+        let flame = &self.rooms.flame;
+        if flame.ember_per_ignite == 0 {
+            return Err(ConfigError::Validation(
+                "flame.ember_per_ignite = 0：添薪门槛为 0 意味着每攒 1 点柴就能点火，\
+                 神火会退化成无限重打"
+                    .into(),
+            ));
+        }
+        if flame.max_extra > 4 {
+            return Err(ConfigError::Validation(format!(
+                "flame.max_extra = {}：上限最多比起手多 4 点。每多 1 点就是一次\
+                 「敌 −15% 重打」，`docs/22 §8` 的地图长度是按 3 + 2 反推的，\
+                 再高就等于取消失败",
+                flame.max_extra
+            )));
+        }
+        if flame.ember_on_forge == 0 && flame.ember_on_tier_up == 0 {
+            return Err(ConfigError::Validation(
+                "flame 的两种薪火来源都是 0：神火将永远只有起手那几点，\
+                 而玩家看不到任何理由——这正是接薪火之前的状态"
+                    .into(),
+            ));
+        }
+        // 一次添薪换的香火不能超过一波 BOSS 的量级：否则"火满之后"
+        // 添薪会变成比打怪更划算的香火来源，而它是不需要战斗的。
+        let boss_faith = self.economy.faith.room_rewards.boss;
+        if flame.ember_to_faith > boss_faith {
+            return Err(ConfigError::Validation(format!(
+                "flame.ember_to_faith = {}，超过 BOSS 房一波的香火（{boss_faith}）：\
+                 火满之后添薪会比打 BOSS 更划算，而它不需要战斗",
+                flame.ember_to_faith
+            )));
+        }
+        if flame.cap() > 9 {
+            return Err(ConfigError::Validation(format!(
+                "神火上限 {} 超过 9：HUD 按点数画圈（●○），超过 9 个就读不清了。\
+                 真要更长的容错，改成按数值显示，别悄悄把上限调高",
+                flame.cap()
+            )));
+        }
+
         Ok(())
     }
 

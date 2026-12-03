@@ -364,6 +364,9 @@ fn play_card(
         art: card.art,
         row,
         col,
+        // 核心身份同样跟着卡走：薪火加成问的是"场上有没有核心"，
+        // 而"这张卡是不是核心"在卡池构造时就从 `god.role` 判过了。
+        is_core: card.is_core,
     };
     match roster.deploy(god) {
         Some(id) => {
@@ -1073,6 +1076,7 @@ mod tests {
             rank: 5,
             cost: 3,
             is_neutral: false,
+            is_core: true,
         }
     }
 

@@ -825,6 +825,7 @@ mod tests {
             art: tog_core::Art::Cleave,
             row: 0,
             col: u8::try_from(id).unwrap_or(0),
+            is_core: false,
         }
     }
 

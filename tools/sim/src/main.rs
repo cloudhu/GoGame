@@ -4559,12 +4559,16 @@ fn run_run() {
     }
 
     /// 给队伍补一件基础件（量具里直接铸成 T1 并穿给最缺的那尊）。
+    ///
+    /// 返回"这一下真的铸成了没有"：薪火按**成功次数**记，
+    /// 而不是按"调了几次"——`next_auto_equip` 返回 `None` 时什么都没发生，
+    /// 记一笔就等于量具白拿薪火。
     fn grant_one(
         owned: &mut [Vec<(usize, u8)>],
         god_protos: &[ProtoKeyCfg],
         gear_protos: &[ProtoKeyCfg],
         slots: &tog_config::equipment::GearSlotsCfg,
-    ) {
+    ) -> bool {
         let taken: Vec<bool> = (0..gear_protos.len())
             .map(|i| owned.iter().any(|v| v.iter().any(|(g, _)| *g == i)))
             .collect();
@@ -4585,10 +4589,17 @@ fn run_run() {
             slots,
         ) {
             owned[god].push((gear, 1));
+            true
+        } else {
+            false
         }
     }
 
     /// 花淬炼石升阶：先把每件铺到 T3，再往上升。
+    ///
+    /// 返回这一趟一共升了几阶——薪火按阶数记（`ember_on_tier_up`）。
+    /// 让它返回数字而不是让调用方自己数，是因为 `while progress` 一次可能
+    /// 升好几阶，而"调了一次 `raise`"与"升了一阶"完全是两个数。
     ///
     /// 顺序不是随手定的：`docs/04 §4.3` 的预算表里"均衡三件 3×T3 = 600 石"
     /// 与"集中单件 T5"是同一笔钱的两种花法，而 T3 是性价比拐点
@@ -4596,9 +4607,10 @@ fn run_run() {
     /// 正是那张表里"主副搭配"那一行的做法。
     ///
     /// 费用走 `equipment.upgrade_cost`，与实机 `forge_hotkeys` 同一份实现。
-    fn raise(owned: &mut [Vec<(usize, u8)>], stones: &mut u32) {
+    fn raise(owned: &mut [Vec<(usize, u8)>], stones: &mut u32) -> u8 {
         let max = config().equipment.max_tier();
         let mut progress = true;
+        let mut steps = 0u8;
         while progress {
             progress = false;
             // 借用要分开：`floor_done` 在 `iter_mut` 之前算完，
@@ -4616,11 +4628,13 @@ fn run_run() {
                     if *stones >= cost {
                         *stones -= cost;
                         slot.1 = t + 1;
+                        steps = steps.saturating_add(1);
                         progress = true;
                     }
                 }
             }
         }
+        steps
     }
 
     /// 一波的记录。
@@ -4723,6 +4737,15 @@ fn run_run() {
         .ok()
         .and_then(|s| s.trim().parse::<u8>().ok())
         .unwrap_or(plan.flame);
+    // 上限跟着起手值走：`SIM_FLAME=n` 是"把这一局的容错改成 n"的开关，
+    // 若上限仍按配置的 5 走，`SIM_FLAME=0` 就不再是"输了即止步"，
+    // 而会在第一次失败后靠薪火爬起来——那条基线就再也对不上了。
+    let flame_cap = if std::env::var("SIM_FLAME").is_ok() {
+        flame
+    } else {
+        plan.flame_cap
+    };
+    let flame_cfg = &config().rooms.flame;
 
     // 跑一整局，返回逐波记录。`k` 是敌人 PV 的整体乘数。
     let sim = |k: f32, start: u64, arts: bool, res: bool| -> (Vec<Row>, Outcome, u32) {
@@ -4734,7 +4757,8 @@ fn run_run() {
             // 神火也进量具：不然"输了会重打"这条规则在量具里等于不存在，
             // 而它恰恰会改变止步波——一个不重打的量具会把"第 9 波止步"
             // 报成一个比真实更难的结论。
-            .with_flame(flame);
+            .with_flame(flame)
+            .with_flame_cap(flame_cap);
         // 天赋的每波香火与波次香火在 `settle` 里同一行入账——量具若漏掉这一句，
         // 「什一税」这类天赋就只在卡面上存在。每局重开一次，计数器不跨局累积。
         run.set_faith_bonus_per_wave(talent_faith);
@@ -4744,6 +4768,12 @@ fn run_run() {
         // `no_gear` 时三者都不动，等价于 `SIM_GEAR=0`。
         let mut owned: Vec<Vec<(usize, u8)>> = vec![Vec::new(); starters.len()];
         let mut stones: u32 = 0;
+        // 本房整备攒下的薪火，换房时交进 `Run` 并清零。
+        //
+        // 与实机同一个粒度：`add_ember` 每次动作调用一次，攒够就点。
+        // 在量具里累加到"整房结束"再一次性交账，是为了让"这一房产了几点"
+        // 在日志上是一个数，而不是散在十几次调用里。
+        let mut ember: u8 = 0;
         let mut granted_rooms: Vec<u8> = Vec::new();
         let god_protos: Vec<ProtoKeyCfg> = starters.iter().map(|s| s.proto).collect();
         // 起手一件基础件——与实机 `Forge::starting_counts` 同一条理由：
@@ -4994,11 +5024,26 @@ fn run_run() {
                     "boss" => cfg.economy.forge_stone.room_rewards.boss,
                     _ => 0,
                 };
-                if !no_gear && matches!(kind, "battle" | "elite") {
-                    grant_one(&mut owned, &god_protos, &gear_protos, &slots);
+                if !no_gear
+                    && matches!(kind, "battle" | "elite")
+                    && grant_one(&mut owned, &god_protos, &gear_protos, &slots)
+                {
+                    ember += flame_cfg.ember_on_forge;
                 }
                 if !no_gear {
-                    raise(&mut owned, &mut stones);
+                    let steps = raise(&mut owned, &mut stones);
+                    ember = ember.saturating_add(flame_cfg.ember_on_tier_up.saturating_mul(steps));
+                }
+                // 整备结束就"添薪"——实机 `TOG_AUTO_FORGE` 也是够就点。
+                //
+                // 量具**不给核心加成**：它的阵容是按原型摊的，没有 `is_core`
+                // 这个概念。于是这条曲线的薪火略少于实机（每次整备少 1 点），
+                // 也就是**略难一点**。宁可偏保守，也不要让量具比玩家更宽裕——
+                // 那会让"幕三止步"这个结论变成一个乐观数。
+                run.add_ember(ember);
+                ember = 0;
+                while run.ember() >= flame_cfg.ember_per_ignite {
+                    run.ignite(flame_cfg.ember_per_ignite, flame_cfg.ember_to_faith);
                 }
             }
         }
@@ -5315,22 +5360,25 @@ fn run_run() {
         // 混在一起就看不见"前半段到底有没有压力"。
         let picked: Vec<&Row> = rows.iter().filter(|r| r.room % 5 != 0).collect();
         let (non_boss, at) = lowest_win(&picked);
+        // 先拼好再传：`println!` 的格式参数里嵌 `format!` 会被 clippy 拦
+        // （一层是一次分配，嵌在参数里等于在格式化过程中再格式化）。
+        let verdict = format!(
+            "{:.0}%（第 {at} 波）{}",
+            non_boss,
+            if out == Outcome::Cleared {
+                " 通关".to_string()
+            } else if retried > 0 {
+                format!(" 止步·重{retried}")
+            } else {
+                " 止步".to_string()
+            }
+        );
         println!(
             fire_scan_fmt!(),
             start,
             rows.first().map_or(0, |r| r.level),
             rows.len(),
-            format!(
-                "{:.0}%（第 {at} 波）{}",
-                non_boss,
-                if out == Outcome::Cleared {
-                    " 通关".to_string()
-                } else if retried > 0 {
-                    format!(" 止步·重{retried}")
-                } else {
-                    " 止步".to_string()
-                }
-            ),
+            verdict,
             rows.last().map_or(0, |r| r.level)
         );
     }

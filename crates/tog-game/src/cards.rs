@@ -136,6 +136,13 @@ pub struct Card {
     /// 在这里存一份而不是打出时再回查配置：卡池构造已经握有
     /// `pantheon.is_neutral`，回查只多一次可能查空的 id 匹配。
     pub is_neutral: bool,
+    /// 是不是本行的「核心」。
+    ///
+    /// 与 `role` 那一行同时算出来，因为它们是同一个 `god.role` 的两种表达：
+    /// `role` 给人看（"核心"两个字），`is_core` 给规则用（薪火加成、
+    /// 将来的"核心阵亡全队崩溃"）。只存字符串的话，每个要判断它的地方
+    /// 都得自己比中文字面量——那种代码第一次改文案就会静默失效。
+    pub is_core: bool,
 }
 
 impl Card {
@@ -641,6 +648,8 @@ fn init_cards(mut commands: Commands, data: Res<GameData>) {
                 rank: god.rank,
                 cost: cfg.card_cost,
                 is_neutral: pantheon.is_neutral,
+                // 与上面 `role_name(&god.role)` 同一个来源、同一个判断时刻。
+                is_core: god.role == "Core",
             });
         }
     }
@@ -2393,6 +2402,9 @@ mod tests {
             rank: 1,
             cost,
             is_neutral: false,
+            // 与上面 `role: "核心"` 一致。两个字段分开写是夹具的代价，
+            // 但真实构造点（`CardPool::from_config`）用的是同一个 `god.role`。
+            is_core: true,
         }
     }
 

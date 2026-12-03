@@ -183,6 +183,7 @@ fn entry_of(card: &Card, row: u8, col: u8, level: u16) -> GodEntry {
         art: card.art,
         row,
         col,
+        is_core: card.is_core,
     }
 }
 

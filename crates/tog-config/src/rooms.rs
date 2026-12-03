@@ -276,6 +276,19 @@ pub struct PrepActionCfg {
 }
 
 /// 神火规则。
+///
+/// # 神火是"预算"，薪火是"收入"
+///
+/// 在薪火落地之前，神火只有一个方向：起手 3 点、输了烧 1 点、烧完止步。
+/// 那不是一个资源，是一根引信——玩家对它唯一的操作是"省着用"，
+/// 而"省着用"不是一个决策，只是忍耐。
+///
+/// 薪火（`ember`）补上了另一半：整备时铸件与升阶会攒柴，
+/// 攒够就能"添薪"换回 1 点神火。于是神火第一次有了**收入端**，
+/// 玩家也第一次需要在"这一房多升一阶"和"下一房能多试一次"之间选。
+///
+/// 上限（[`FlameCfg::cap`]）是这套机制不失控的**唯一**保证：
+/// 没有它，添薪就等于取消失败，第一局可以靠反复重打推平全图。
 #[derive(Debug, Clone, Deserialize)]
 pub struct FlameCfg {
     /// 初始神火。
@@ -288,6 +301,70 @@ pub struct FlameCfg {
     pub retry_keeps_levels: bool,
     /// 重打是否保留装备。
     pub retry_keeps_gear: bool,
+    /// 上限比起手值多几点。
+    ///
+    /// 这个数直接决定"第一局的地图有多长"：每多 1 点，就多一次
+    /// 「敌 −15% 重打」。取 2 是按 `docs/22 §8` 反推的——
+    /// 幕三 BOSS 从 1277 连降 5 次是 566，而玩家在房 13 前约 487，
+    /// **仍然打不过**。取 3 就会打穿，整张难度曲线作废。
+    pub max_extra: u8,
+    /// 一次添薪要多少薪火。
+    pub ember_per_ignite: u8,
+    /// 铸一件成装给几点薪火。
+    pub ember_on_forge: u8,
+    /// 装备升一阶给几点薪火。高于铸造，因为升阶要花淬炼石。
+    pub ember_on_tier_up: u8,
+    /// 场上有"核心"（`role: Core`）上阵时，每次整备额外给几点。
+    ///
+    /// 这是从万象棋的日落海借来的形：那个阵营的整备动作会喂养
+    /// 场上的核心，核心再把它分给全队。这里只借"核心放大整备收益"
+    /// 这一层——它让"上谁"多一条与数值无关的理由。
+    pub ember_core_bonus: u8,
+    /// 神火已满时，一次添薪折成多少香火。
+    ///
+    /// 必须给一个出口：火满之后薪火如果只是堆着，玩家每次升阶都会
+    /// 看到一条不再动的进度条，而那会被读成"这个系统坏了"。
+    pub ember_to_faith: u32,
+}
+
+impl FlameCfg {
+    /// 神火上限（起手 + 可涨的额度）。
+    #[must_use]
+    pub fn cap(&self) -> u8 {
+        self.initial.saturating_add(self.max_extra)
+    }
+
+    /// 一次整备动作给多少薪火。
+    ///
+    /// `core_on_board` 是"场上有核心上阵"。把三个数收在一个函数里，
+    /// 是为了让实机与量具调同一个式子——两边各写一遍的话，
+    /// "自动路径少算核心加成"这种偏差不会报错，只会让两边的曲线慢慢分开。
+    #[must_use]
+    pub fn ember_for(&self, kind: EmberAction, core_on_board: bool) -> u8 {
+        let base = match kind {
+            EmberAction::Forge => self.ember_on_forge,
+            EmberAction::TierUp => self.ember_on_tier_up,
+        };
+        if core_on_board {
+            base.saturating_add(self.ember_core_bonus)
+        } else {
+            base
+        }
+    }
+}
+
+/// 会产薪火的整备动作。
+///
+/// **只列两类，不是省事。** 买牌、买经验、刷新也能花体力，但它们
+/// 与"火"没有关系：薪火的叙事是炉火，只有进炉的动作（铸件、升阶）
+/// 才添柴。若把它们也算进来，薪火就退化成"体力消耗的副产物"，
+/// 而体力本来就要花——那样它是一笔自动发放的补贴，不是一个选择。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmberAction {
+    /// 铸一件成装。
+    Forge,
+    /// 装备升一阶。
+    TierUp,
 }
 
 /// 神火归零结果。目前只有"结束本局"。

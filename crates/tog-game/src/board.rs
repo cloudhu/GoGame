@@ -177,6 +177,18 @@ pub struct GodEntry {
     pub row: u8,
     /// 阵位列。
     pub col: u8,
+    /// 是不是本行的「核心」（`factions.ron` 里 `role: Core` 的那一尊）。
+    ///
+    /// # 为什么要存成字段，而不是每次去配置里查
+    ///
+    /// 薪火的产出按"场上有没有核心"加成（`rooms.ron` 的 `ember_core_bonus`），
+    /// 而它在整备时被问、也可能被每帧运行的自动路径问。去 `Vec<GodCfg>`
+    /// （108 条）里按名字找一遍，是把一次字符串扫描塞进每帧的循环里。
+    ///
+    /// 更要紧的是：`GodEntry` 是"上阵那一刻的镜像"，卡上写的是"核心"，
+    /// 而 `role` 在 `Card` 里已经被转成了中文（"核心"）。在构造时判一次、
+    /// 存成 bool，就别有第二处需要知道 `"Core"` 这个字符串。
+    pub is_core: bool,
 }
 
 /// 一次合成的身份指纹：**名字 + 阶位 + 原型**。
@@ -450,6 +462,15 @@ impl Roster {
             for ((name, pantheon, proto, rank, art), (row, col)) in
                 demo_picks(config).into_iter().zip(ROSTER_SEATS)
             {
+                // `demo_picks` 每行的第一尊就是 `god_by_role("Core")` 挑出来的，
+                // 但这里仍按名字查一次配置：让"谁是核心"只有 `role` 一个真源，
+                // 而不是"第一尊"这种只在这一个循环里成立的约定。
+                let is_core = config
+                    .factions
+                    .pantheons
+                    .iter()
+                    .flat_map(|p| p.gods.iter())
+                    .any(|g| g.name == name && g.role == "Core");
                 roster.deploy(GodEntry {
                     id: 0,
                     name,
@@ -462,6 +483,7 @@ impl Roster {
                     art,
                     row,
                     col,
+                    is_core,
                 });
             }
         }
@@ -1496,6 +1518,9 @@ mod tests {
             art: tog_core::Art::Cleave,
             row,
             col,
+            // 夹具默认不是核心：薪火的核心加成是**可选**的一层，
+            // 让它默认关掉，测试里要验它时各自显式打开。
+            is_core: false,
         }
     }
 

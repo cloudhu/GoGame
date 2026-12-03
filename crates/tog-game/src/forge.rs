@@ -36,11 +36,14 @@
 use std::fmt;
 
 use bevy::prelude::*;
+use tog_config::rooms::EmberAction;
+use tog_core::run::Run;
 
 use crate::board::Roster;
 use crate::cards::Stamina;
 use crate::data::GameData;
 use crate::gear::GearPool;
+use crate::run::Session;
 
 /// 本局的铸造台：基础件篮 + 淬炼石。
 ///
@@ -334,6 +337,15 @@ pub(crate) fn grant_room_drops(
 
 /// 铸一件：用第一种有货的基础件，铸成**选中神能用的**那件成装。
 ///
+/// 返回 `(提示语, 这一下产了几点薪火)`。
+///
+/// # 为什么薪火在这里记账，而不是由调用方记
+///
+/// "铸成了"和"添了柴"是同一个事件的两面。让调用方各自 `add_ember`，
+/// 手动路径与 `TOG_AUTO_FORGE` 就有了两个记账点——而漏掉其中一个的症状
+/// 是"自动局一整局点不着火、手动局能点"，两边曲线悄悄分开，且不报错。
+/// 这正是 `docs/18 §6.15` 里那类"两个读数各掩盖一半事实"的问题。
+///
 /// 抽成函数是因为它有两个调用方——人按 `F`，和 `TOG_AUTO_FORGE` 的自动路径。
 /// 两处各写一遍的话，"自动铸造"和"手动铸造"迟早会铸出不同的东西，
 /// 而两边都不会报错。
@@ -342,7 +354,8 @@ fn forge_once(
     forge: &mut Forge,
     roster: &Roster,
     data: &GameData,
-) -> Result<String, ForgeError> {
+    run: &mut Run,
+) -> Result<(String, u8), ForgeError> {
     let mi = forge.first_stock().ok_or(ForgeError::NoMaterial)?;
     let mat = &data.config.equipment.materials[mi];
     let targets = data.config.equipment.forge_targets(&mat.id);
@@ -386,7 +399,24 @@ fn forge_once(
         return Err(ForgeError::NoMaterial);
     }
     forge.forged += 1;
-    Ok(format!("铸成 {name}（T1 · {}件）", proto.name()))
+    let ember = add_ember(run, &data.config.rooms.flame, EmberAction::Forge, roster);
+    Ok((format!("铸成 {name}（T1 · {}件）", proto.name()), ember))
+}
+
+/// 把一次整备动作折成薪火并记进 `Run`。
+///
+/// `core` 不在函数入参里、而是在这里从阵容算：`ember_core_bonus` 的定义是
+/// "场上有一尊核心"，不是"玩家选中了核心"——两者在整备时经常不是同一尊。
+fn add_ember(
+    run: &mut Run,
+    flame: &tog_config::rooms::FlameCfg,
+    kind: EmberAction,
+    roster: &Roster,
+) -> u8 {
+    let core = roster.gods.iter().any(|g| g.is_core);
+    let gained = flame.ember_for(kind, core);
+    run.add_ember(gained);
+    gained
 }
 
 /// 升一阶：给选中神穿的第一件装备。
@@ -409,8 +439,9 @@ fn upgrade_once(
     roster: &Roster,
     data: &GameData,
     stamina: &mut Stamina,
+    run: &mut Run,
     only: Option<u32>,
-) -> Result<String, ForgeError> {
+) -> Result<(String, u8), ForgeError> {
     let god = match only {
         Some(id) => roster
             .gods
@@ -474,10 +505,22 @@ fn upgrade_once(
         .ok_or_else(|| ForgeError::TierRejected { name: name.clone() })?;
     forge.stones -= cost;
     stamina.current -= cost_stamina;
-    Ok(format!("{name} 升到 T{now}（花 {cost} 淬炼石）"))
+    let ember = add_ember(run, &data.config.rooms.flame, EmberAction::TierUp, roster);
+    Ok((format!("{name} 升到 T{now}（花 {cost} 淬炼石）"), ember))
 }
 
-/// 整备页按键：`F` 铸造、`T` 升阶。
+/// 整备页按键：`F` 铸造、`T` 升阶、`H` 添薪（点火）。
+///
+/// # 为什么"点火"是手动的
+///
+/// 薪火攒够就自动点火会更省事，但那样这套机制就只剩"数值补贴"了：
+/// 玩家永远不会为了火改变任何决定，因为他没有决定可做。
+/// 手动点火把"这 5 点柴现在烧，还是留到房 13"变成一个真实的取舍——
+/// 而这一整套机制存在的理由，就是让"本房打不过"的时候手里还有东西。
+///
+/// `H` 不是随手挑的：`F` 铸、`T` 升阶、`H` 火，三个键在键盘同一排，
+/// 而 `G` 已被 `gear_hotkeys` 占用（换装）。自动路径
+/// （`TOG_AUTO_FORGE`）因为没法按键盘，退化成"够就点"，见 [`auto_forge`]。
 ///
 /// # 为什么方向由"选中的神"决定，而不是弹一个列表
 ///
@@ -485,8 +528,8 @@ fn upgrade_once(
 /// 在那之前做一个"点开列表挑一件"的界面，玩家只能看到三四个名字，
 /// 等于在瞎选——这与 `gear_hotkeys` 里 `G` 的做法是同一个判断：
 /// **先让链路通，再谈选得准**。
-// 8 个形参触发了 clippy 的默认阈值（7）。Bevy 系统的形参**就是它的依赖声明**，
-// 把它们塞进一个 `SystemParam` 结构体只是把同样 8 行挪到别处，外加一层
+// 9 个形参触发了 clippy 的默认阈值（7）。Bevy 系统的形参**就是它的依赖声明**，
+// 把它们塞进一个 `SystemParam` 结构体只是把同样 9 行挪到别处，外加一层
 // 需要单独维护的 View/ViewMut 样板。这属于框架形态，不是函数太长。
 #[allow(clippy::too_many_arguments)]
 fn forge_hotkeys(
@@ -498,30 +541,59 @@ fn forge_hotkeys(
     mut forge: ResMut<Forge>,
     mut stamina: ResMut<Stamina>,
     mut toast: ResMut<crate::cards::Toast>,
+    mut session: ResMut<Session>,
 ) {
     use crate::state::AppState;
+    use tog_core::run::Ignite;
     if *state.get() != AppState::Ready {
         return;
     }
     let Some(mut pool) = pool else { return };
 
     if keys.just_pressed(KeyCode::KeyF) {
-        match forge_once(&mut pool, &mut forge, &roster, &data) {
-            Ok(msg) => {
-                println!("铸造：{msg}");
-                toast.show(msg);
+        match forge_once(&mut pool, &mut forge, &roster, &data, &mut session.run) {
+            Ok((msg, ember)) => {
+                println!("铸造：{msg}（薪火 +{ember}）");
+                toast.show(format!("{msg} · 薪火 +{ember}"));
             }
             Err(e) => toast.warn(e.to_string()),
         }
     }
     if keys.just_pressed(KeyCode::KeyT) {
         let only = roster.gods.get(roster.selected).map(|g| g.id);
-        match upgrade_once(&mut pool, &mut forge, &roster, &data, &mut stamina, only) {
-            Ok(msg) => {
-                println!("升阶：{msg}（淬炼石余 {}）", forge.stones);
-                toast.show(msg);
+        match upgrade_once(
+            &mut pool,
+            &mut forge,
+            &roster,
+            &data,
+            &mut stamina,
+            &mut session.run,
+            only,
+        ) {
+            Ok((msg, ember)) => {
+                println!("升阶：{msg}（薪火 +{ember} · 淬炼石余 {}）", forge.stones);
+                toast.show(format!("{msg} · 薪火 +{ember}"));
             }
             Err(e) => toast.warn(e.to_string()),
+        }
+    }
+    if keys.just_pressed(KeyCode::KeyH) {
+        let flame = &data.config.rooms.flame;
+        match session
+            .run
+            .ignite(flame.ember_per_ignite, flame.ember_to_faith)
+        {
+            Ignite::Flame { left, cap } => {
+                println!("添薪：神火 {left}/{cap}");
+                toast.show(format!("添薪 · 神火 {left}/{cap}"));
+            }
+            Ignite::Faith { gained, level } => {
+                println!("添薪：火已满，折成 {gained} 香火（全队 Lv{level}）");
+                toast.show(format!("火已满 · 折 {gained} 香火（Lv{level}）"));
+            }
+            Ignite::NotEnough { have, need } => {
+                toast.warn(format!("薪火不足：{have}/{need}（铸件 +1、升阶 +2）"));
+            }
         }
     }
 }
@@ -531,6 +603,9 @@ fn forge_hotkeys(
 /// 排在 `SimSet::Equip` **之前**（`Input` 集之后）：自动装备会读刚铸出来的那件。
 /// 反过来时，这一帧铸出来的装备要等下一帧才会被穿上，而 `auto_advance`
 /// 只等 1 秒——4 倍速下那"一帧"会变成"最后一件裸装进 BOSS 战"。
+// 8 个形参：与 `forge_hotkeys` 同一条理由——Bevy 系统的形参就是它的依赖声明，
+// 收进 `SystemParam` 只是把同样几行挪到别处，外加一层要单独维护的样板。
+#[allow(clippy::too_many_arguments)]
 fn auto_forge(
     state: Res<State<crate::state::AppState>>,
     data: Res<GameData>,
@@ -553,8 +628,10 @@ fn auto_forge(
     // 之所以能触发重报，是因为文案里恰好拼了石头数。换成枚举后这件事由
     // `NotEnoughStones::have` 参与相等性来保证，见该变体的文档。
     mut reported: Local<Option<ForgeError>>,
+    mut session: ResMut<Session>,
 ) {
     use crate::state::AppState;
+    use tog_core::run::Ignite;
     if *state.get() != AppState::Ready {
         return;
     }
@@ -565,8 +642,8 @@ fn auto_forge(
     // 先铸满所有能铸的，再升阶——顺序不能反：
     // 升阶要求"这件已经穿在身上"，而没铸出来就没有可穿的东西。
     while forge.first_stock().is_some() {
-        match forge_once(&mut pool, &mut forge, &roster, &data) {
-            Ok(msg) => println!("▶ TOG_AUTO_FORGE：{msg}"),
+        match forge_once(&mut pool, &mut forge, &roster, &data, &mut session.run) {
+            Ok((msg, ember)) => println!("▶ TOG_AUTO_FORGE：{msg}（薪火 +{ember}）"),
             Err(e) => {
                 // 上一版这里是静默 `break`。有 4 件基础件却一件新装备都没铸出来，
                 // 日志上只会看到"4 件基础件、0 次铸造"，和"系统坏了"长得一样。
@@ -579,10 +656,18 @@ fn auto_forge(
     }
     // 每次调用只升一阶：这个系统每帧都跑，一帧多升几阶没有意义，
     // 而"一帧升满"会让日志上三行挤在一起，看不出是哪一次整备升的。
-    match upgrade_once(&mut pool, &mut forge, &roster, &data, &mut stamina, None) {
-        Ok(msg) => {
+    match upgrade_once(
+        &mut pool,
+        &mut forge,
+        &roster,
+        &data,
+        &mut stamina,
+        &mut session.run,
+        None,
+    ) {
+        Ok((msg, ember)) => {
             *reported = None;
-            println!("▶ TOG_AUTO_FORGE：{msg}");
+            println!("▶ TOG_AUTO_FORGE：{msg}（薪火 +{ember}）");
         }
         // 失败行带上判断所需的三个数：没有它们，"升阶没发生"仍然要再猜一次
         // 是没石头、没体力，还是没人身上有装备。
@@ -604,6 +689,27 @@ fn auto_forge(
             }
         }
     }
+
+    // 自动点火：一帧最多一次，理由与"一帧只升一阶"相同——否则一次整备
+    // 会把攒了半局的薪火在一帧里烧完，日志上四行挤在一起，
+    // 而"是哪一房点的火"就没法回答了。
+    //
+    // **自动路径"够就点"不是偷懒，是它没有选择能力**：`TOG_AUTO_FORGE`
+    // 存在的理由是让"装备线/薪火线断在哪一步"可被日志回答，而不是替玩家
+    // 做最优决策。手动局的决策点（现在烧还是留到房 13）在这里不存在。
+    let flame = &data.config.rooms.flame;
+    if session.run.ember() >= flame.ember_per_ignite {
+        match session
+            .run
+            .ignite(flame.ember_per_ignite, flame.ember_to_faith)
+        {
+            Ignite::Flame { left, cap } => println!("▶ TOG_AUTO_FORGE：添薪 · 神火 {left}/{cap}"),
+            Ignite::Faith { gained, level } => {
+                println!("▶ TOG_AUTO_FORGE：添薪 · 火已满，折 {gained} 香火（全队 Lv{level}）")
+            }
+            Ignite::NotEnough { .. } => {}
+        }
+    }
 }
 
 #[cfg(test)]
@@ -612,6 +718,42 @@ mod tests {
 
     fn data() -> GameData {
         GameData::load().expect("配置可加载")
+    }
+
+    /// 一局最小可用的 `Run`（一波、无神火）。
+    ///
+    /// 只为让 `forge_once` / `upgrade_once` 能记薪火：这两个函数现在把
+    /// "铸成了"与"添了柴"写在同一个事务里，所以测试必须给它们一个 `Run`。
+    /// 波形与曲线都不参与薪火，取最简值即可。
+    fn bare_run() -> Run {
+        use tog_core::level::{LevelCurve, LevelRange, LevelSegment, XpCurve};
+        use tog_core::run::{RoomKind, WaveSpec};
+        let curve = LevelCurve::new(
+            LevelRange { min: 1, max: 999 },
+            &[LevelSegment {
+                from: 1,
+                to: 999,
+                per_level: 0.006,
+            }],
+        )
+        .expect("夹具曲线覆盖完整");
+        Run::new(
+            vec![WaveSpec {
+                room: 1,
+                kind: RoomKind::Battle,
+                index: 1,
+                total: 1,
+                enemy_pv: 100,
+                faith: 100,
+            }],
+            XpCurve {
+                base: 15.0,
+                per_level: 1.2,
+            },
+            &curve,
+            0,
+        )
+        .expect("夹具一局")
     }
 
     /// 第一局的掉落必须真的落到玩家手里，而且**每一种材质都进得来**。
@@ -778,6 +920,7 @@ mod tests {
             art: tog_core::Art::Cleave,
             row: 0,
             col: 0,
+            is_core: false,
         });
         let idx = pool
             .entries()
@@ -800,8 +943,17 @@ mod tests {
         };
 
         // 1. 石头为 0：报"不够"，且**一样东西都不能动**。
-        let err = upgrade_once(&mut pool, &mut forge, &roster, &d, &mut stamina, None)
-            .expect_err("0 石头升不了");
+        let mut run = bare_run();
+        let err = upgrade_once(
+            &mut pool,
+            &mut forge,
+            &roster,
+            &d,
+            &mut stamina,
+            &mut run,
+            None,
+        )
+        .expect_err("0 石头升不了");
         assert!(
             matches!(
                 err,
@@ -828,16 +980,40 @@ mod tests {
             .find(|a| a.id == "tier_up")
             .map_or(1, |a| u32::from(a.cost));
         forge.stones = cost;
-        let msg = upgrade_once(&mut pool, &mut forge, &roster, &d, &mut stamina, None)
-            .expect("石头够了就该成功");
+        let (msg, ember) = upgrade_once(
+            &mut pool,
+            &mut forge,
+            &roster,
+            &d,
+            &mut stamina,
+            &mut run,
+            None,
+        )
+        .expect("石头够了就该成功");
         assert!(msg.contains("T2"), "{msg}");
         assert_eq!(forge.stones, 0, "花的正好是 T1→T2 的价");
         assert_eq!(stamina.current, 12 - cost_stamina, "体力也正好扣一次");
         assert_eq!(pool.entries()[idx].tier, 2);
+        // 薪火与升阶是同一个事务：成功了就必须记上，且金额来自配置。
+        // 断言 `ember` 与 `run.ember()` 两个数一致，是因为只查其中一个时
+        // "算了但没记"与"记了但算错"分别都能通过。
+        assert_eq!(
+            ember, d.config.rooms.flame.ember_on_tier_up,
+            "升一阶的薪火该等于配置值"
+        );
+        assert_eq!(run.ember(), ember, "算出来的数必须真的记进 Run");
 
         // 3. 同一个变体、不同的目标阶：两个错误必须不相等。
-        let err2 = upgrade_once(&mut pool, &mut forge, &roster, &d, &mut stamina, None)
-            .expect_err("又没钱了");
+        let err2 = upgrade_once(
+            &mut pool,
+            &mut forge,
+            &roster,
+            &d,
+            &mut stamina,
+            &mut run,
+            None,
+        )
+        .expect_err("又没钱了");
         assert!(
             matches!(
                 err2,

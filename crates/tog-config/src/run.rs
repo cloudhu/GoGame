@@ -37,6 +37,13 @@ pub struct RunPlan {
     /// 与 `start_faith` 同一性质。分开传的话，`build_run` 就有了第二个调用约定，
     /// 而第二个约定最容易在重开一局时漏掉——症状是"第一局有神火，重开没了"。
     pub flame: u8,
+    /// 神火上限（`flame.initial + flame.max_extra`）。
+    ///
+    /// 与 `flame` 一起装进 `RunPlan`，理由同上一段：它是"这一局按什么规则
+    /// 起跑"的一部分，而不是建局时的临时参数。分开传会让重开一局漏掉它，
+    /// 症状是"第一局能添薪，重开之后火到 3 就上不去了"——
+    /// 而那看起来像添薪坏了，不像配置没被读。
+    pub flame_cap: u8,
 }
 
 impl RunPlan {
@@ -133,6 +140,7 @@ impl Config {
             waves,
             start_faith: u64::from(self.economy.faith.start_faith),
             flame: self.rooms.flame.initial,
+            flame_cap: self.rooms.flame.cap(),
         })
     }
 
@@ -156,6 +164,7 @@ impl Config {
             waves,
             start_faith: u64::from(self.economy.faith.start_faith),
             flame: self.rooms.flame.initial,
+            flame_cap: self.rooms.flame.cap(),
         })
     }
 

@@ -109,6 +109,37 @@ pub struct Step {
     pub retried: bool,
 }
 
+/// 添薪的结果。
+///
+/// 三种去向各自带够调用方说一句话的数：`Flame` 要报"3/5"，
+/// `Faith` 要报"换了多少香火、现在几级"，`NotEnough` 要报"3/5 还差 2"。
+/// 让调用方自己回去读 `run.flame()` 再拼，就会出现"报的是添薪前的值"
+/// 这种只在成功那一帧错一格的问题。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ignite {
+    /// 神火 +1。
+    Flame {
+        /// 添薪后的剩余神火。
+        left: u8,
+        /// 上限。
+        cap: u8,
+    },
+    /// 神火已满，薪火折成了香火。
+    Faith {
+        /// 换到的香火。
+        gained: u32,
+        /// 重算后的全队等级。
+        level: u16,
+    },
+    /// 薪火不够，或本局已经结束。
+    NotEnough {
+        /// 现有薪火。
+        have: u8,
+        /// 一次添薪要多少。
+        need: u8,
+    },
+}
+
 impl Step {
     /// 没推进时的空结果。用于"已经结束了还来结算"的幂等路径。
     fn idle(level: u16, outcome: Outcome, flame_left: u8) -> Self {
@@ -172,8 +203,22 @@ pub struct Run {
     max_level: u16,
     /// 剩余神火：输了还能重打几次。
     flame: u8,
-    /// 起手神火。重开一局由构造新 `Run` 恢复，不在结算里回填。
+    /// 神火上限。
+    ///
+    /// **不等于起手值。** 起手是 `rooms.ron` 的 `flame.initial`（3），
+    /// 而整备时「添薪」能把神火推到这个上限（5）。
+    /// 两者曾经是同一个字段，那样一来"神火能涨"在结构上就写不出来——
+    /// 涨一格就超过了上限，而 `flame_max` 又同时被 HUD 用来画圈。
     flame_max: u8,
+    /// 薪火：整备时铸件、升阶攒下的柴。
+    ///
+    /// 它是神火**唯一的来源**。在此之前神火只减不增，整局是一个倒计时，
+    /// 玩家对它没有任何决策，只能"省着用"——那不是资源，是寿命。
+    /// 添薪（[`Run::ignite`]）把"整备动作"变成"未来的容错"，
+    /// 于是"这一房多升一阶"与"下一房能多试一次"进了同一个预算。
+    ember: u8,
+    /// 本局一共点了几次薪（调试与战报用）。
+    ignited: u32,
     /// 每波额外香火（天赋「什一税」这类）。
     ///
     /// 挂在 `Run` 上而不是在结算之后由界面补一笔：`faith` 同时是
@@ -232,6 +277,8 @@ impl Run {
             max_level: range.max,
             flame: 0,
             flame_max: 0,
+            ember: 0,
+            ignited: 0,
             faith_bonus_per_wave: 0,
             retry_stacks: 0,
         })
@@ -260,10 +307,26 @@ impl Run {
     /// 默认 0 而不是"从配置读"：`Run` 是规则层，看不见 `rooms.ron`。
     /// 0 的含义是"输了就结束"，与神火落地之前的行为完全一致——
     /// 于是所有既有的夹具与量具都不用改，也就不用重算它们的基线。
+    ///
+    /// 它同时把上限设成同一个数。要让神火能"添薪涨上去"，再调一次
+    /// [`Run::with_flame_cap`]——分成两个 setter 而不是一个带两个参数的，
+    /// 是因为绝大多数调用方（夹具、量具的旧用例）只关心起手值，
+    /// 而"上限比起手多几点"只有真正接了薪火的实机才需要回答。
     #[must_use]
     pub fn with_flame(mut self, flame: u8) -> Self {
         self.flame = flame;
         self.flame_max = flame;
+        self
+    }
+
+    /// 设定神火上限（≥ 起手值）。
+    ///
+    /// 传进来的值比当前神火还小的时候**夹到当前值**：上限的作用是
+    /// "不许涨过这里"，它不该反过来把玩家已经握着的火收走——
+    /// 那是一次配置改动造成的数据丢失，而且症状是"读档后少了一点火"。
+    #[must_use]
+    pub fn with_flame_cap(mut self, cap: u8) -> Self {
+        self.flame_max = cap.max(self.flame);
         self
     }
 
@@ -273,10 +336,85 @@ impl Run {
         self.flame
     }
 
-    /// 起手神火（上限）。
+    /// 神火上限。HUD 用它决定画几个圈。
+    ///
+    /// 注意它**不是**起手值：`flame.initial = 3`、上限 5 时，
+    /// 开局画的是 `●●●○○`——那两个空心圈就是"还能再添两点"，
+    /// 而玩家在看到它们的第一次就明白了"火是可以涨的"。
+    /// 画成 3 个圈的话，添薪成功那一刻会凭空多出两个圈，
+    /// 看起来像 bug 而不像奖励。
     #[must_use]
     pub fn flame_max(&self) -> u8 {
         self.flame_max
+    }
+
+    /// 当前薪火。
+    #[must_use]
+    pub fn ember(&self) -> u8 {
+        self.ember
+    }
+
+    /// 本局一共点了几次薪。
+    #[must_use]
+    pub fn ignited(&self) -> u32 {
+        self.ignited
+    }
+
+    /// 添一把柴。
+    ///
+    /// 饱和而不是回绕：`u8` 回绕会让攒满 256 点变成 0，而"薪火突然清零"
+    /// 会被读成"游戏把我的资源吃了"。上限在配置侧就该被定住
+    /// （`check_rooms` 断言 `ember_per_ignite` 有界），这里只负责不崩。
+    pub fn add_ember(&mut self, amount: u8) -> u8 {
+        self.ember = self.ember.saturating_add(amount);
+        self.ember
+    }
+
+    /// 添薪：把攒够的薪火换成神火，或（火已满时）换成香火。
+    ///
+    /// # 为什么"火满了换香火"不是赠品
+    ///
+    /// 没有这个出口，薪火在神火满额之后就是一堆废数：玩家每次升阶
+    /// 都在看一个不再变化的进度条，而"我这些柴白攒了"是这类机制
+    /// 最常见的抱怨。给一个**明确贬值**的出口（240 香火 ≈ 1.4 级）
+    /// 比"什么都不给"好，也比"火满还能继续涨"好——后者等于取消上限。
+    ///
+    /// # 香火要在这里重算等级
+    ///
+    /// `faith` 是 `level_for` 的输入。只加香火不重算等级，玩家会看到
+    /// "香火涨了、等级没动"，而下一次结算才补上——那时候玩家已经在
+    /// 用旧等级算了半局战力。`settle` 里那条注释说的是同一件事。
+    pub fn ignite(&mut self, per_ignite: u8, to_faith: u32) -> Ignite {
+        // `flame_max == 0` = 这一局根本没开神火（旧口径 / 量具的 `SIM_FLAME=0`）。
+        // 那种局里薪火既不该换火也不该换香火：它换香火会让"神火 0"这条基线
+        // 悄悄多出一笔收入，而这条基线的全部意义就是"和加神火之前对得上"。
+        if per_ignite == 0 || self.ember < per_ignite || self.flame_max == 0 {
+            return Ignite::NotEnough {
+                have: self.ember,
+                need: per_ignite,
+            };
+        }
+        if self.outcome != Outcome::Playing {
+            return Ignite::NotEnough {
+                have: self.ember,
+                need: per_ignite,
+            };
+        }
+        self.ember -= per_ignite;
+        self.ignited = self.ignited.saturating_add(1);
+        if self.flame < self.flame_max {
+            self.flame += 1;
+            return Ignite::Flame {
+                left: self.flame,
+                cap: self.flame_max,
+            };
+        }
+        self.faith = self.faith.saturating_add(u64::from(to_faith));
+        self.level = level_for(&self.xp, self.faith, self.min_level, self.max_level);
+        Ignite::Faith {
+            gained: to_faith,
+            level: self.level,
+        }
     }
 
     /// 本房已经重打了几次。
@@ -803,5 +941,113 @@ mod tests {
         let step = run.settle(true);
         assert_eq!(step.faith_gained, 600, "撤掉加成后应只剩波次香火");
         assert_eq!(run.faith(), 1400);
+    }
+
+    /// 攒够薪火就能把神火推回上限。
+    ///
+    /// 这条测的是**整条链**：烧掉 1 点 → 攒 5 薪火 → 添薪 → 神火回到 3。
+    /// 只断言 `ignite` 返回 `Flame` 是不够的，因为一个"返回成功但不真的加火"
+    /// 的实现也能过——而它的症状是玩家点了添薪、界面闪一下、火还是 2 点。
+    #[test]
+    fn 添薪能把烧掉的神火补回来() {
+        let mut run = demo().with_flame(3).with_flame_cap(5);
+        assert_eq!(run.flame_max(), 5, "上限要独立于起手值");
+        run.settle(false);
+        assert_eq!(run.flame(), 2, "先烧掉一点");
+
+        run.add_ember(4);
+        assert_eq!(
+            run.ignite(5, 240),
+            Ignite::NotEnough { have: 4, need: 5 },
+            "不够数时不能点火"
+        );
+        assert_eq!(run.flame(), 2, "失败不能动任何东西");
+
+        run.add_ember(1);
+        assert_eq!(
+            run.ignite(5, 240),
+            Ignite::Flame { left: 3, cap: 5 },
+            "第 5 点薪火到位就该补回 1 点火"
+        );
+        assert_eq!(run.flame(), 3);
+        assert_eq!(run.ember(), 0, "薪火按次消耗干净");
+        assert_eq!(run.ignited(), 1);
+    }
+
+    /// 火满之后薪火折成香火，并且**等级必须当场重算**。
+    ///
+    /// 只断言"香火涨了"会漏掉最要紧的一半：香火是 `level_for` 的输入，
+    /// 不重算等级的话玩家看到的是"香火涨了、等级没动"，
+    /// 要等下一波结算才补上——而那时候战力已经按旧等级算过了。
+    #[test]
+    fn 火满之后添薪换香火并重算等级() {
+        let mut run = demo().with_flame(3).with_flame_cap(3);
+        let before = run.level();
+        run.add_ember(5);
+        let Ignite::Faith { gained, level } = run.ignite(5, 3000) else {
+            panic!("火已满，该走香火那一支");
+        };
+        assert_eq!(gained, 3000);
+        assert_eq!(run.flame(), 3, "火不该超过上限");
+        assert_eq!(run.faith(), 3000);
+        assert_eq!(level, run.level(), "返回的等级要与 Run 里的同一个");
+        assert_ne!(level, before, "3000 香火够升好几级，等级必须真的动了");
+    }
+
+    /// 上限是硬的：添薪不能把火推过 `with_flame_cap`。
+    #[test]
+    fn 添薪不会突破上限() {
+        let mut run = demo().with_flame(3).with_flame_cap(4);
+        for _ in 0..3 {
+            run.add_ember(5);
+            run.ignite(5, 100);
+        }
+        assert_eq!(run.flame(), 4, "上限 4，点三次也只能到 4");
+        assert_eq!(run.ignited(), 3, "三次都算点过薪（后两次换香火）");
+        assert_eq!(run.faith(), 200, "后两次各换 100 香火");
+    }
+
+    /// 上限设得比起手值还低时，夹到当前值而不是收走已有的火。
+    #[test]
+    fn 上限低于当前神火时不会没收() {
+        let run = demo().with_flame(3).with_flame_cap(2);
+        assert_eq!(run.flame(), 3);
+        assert_eq!(run.flame_max(), 3, "夹到当前值");
+    }
+
+    /// 薪火饱和：攒到 250 再加 10 不能回绕成 4。
+    #[test]
+    fn 薪火加到头也不回绕() {
+        let mut run = demo().with_flame(3);
+        assert_eq!(run.add_ember(250), 250);
+        assert_eq!(run.add_ember(10), u8::MAX);
+    }
+
+    /// 局已经结束了就别再添薪：那时候香火和等级都不再有意义，
+    /// 而"结算页上还能点添薪换香火"会让战报与最终状态对不上。
+    #[test]
+    fn 一局结束后添薪被拒() {
+        // 用 1 点神火而不是 0：`flame_max == 0` 是另一种拒绝理由（见下一条测试），
+        // 混在一起会让这条测试在"被正确拒绝但拒绝错了原因"时也是绿的。
+        let mut run = demo().with_flame(1);
+        assert_eq!(run.settle(false).outcome, Outcome::Playing, "烧掉最后一点");
+        assert_eq!(run.settle(false).outcome, Outcome::Defeated);
+        run.add_ember(5);
+        assert_eq!(run.ignite(5, 100), Ignite::NotEnough { have: 5, need: 5 });
+        assert_eq!(run.faith(), 0);
+    }
+
+    /// 没开神火机制的局，薪火什么也换不出来。
+    ///
+    /// `SIM_FLAME=0` 走的就是这条路：它是量具用来和"加神火之前"对账的基线。
+    /// 如果薪火在那种局里还能换香火，那条基线会凭空多一笔收入，
+    /// 而它的全部意义就是**一分不差地对上**。
+    #[test]
+    fn 神火上限为零时薪火换不出任何东西() {
+        let mut run = demo().with_flame(0);
+        run.add_ember(20);
+        assert_eq!(run.ignite(5, 240), Ignite::NotEnough { have: 20, need: 5 });
+        assert_eq!(run.faith(), 0, "不能偷偷换成香火");
+        assert_eq!(run.ember(), 20, "也不能把柴烧掉");
     }
 }

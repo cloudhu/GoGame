@@ -587,6 +587,9 @@ fn click_battle(
 /// 状态行里挂着 `elapsed` 与血线百分比，这两个数每帧都在变。
 /// 判据放在这里而不是拆成六个 `run_if`：条件只有一个入口，
 /// 漏判的后果是"HUD 卡住不动"，而漏判一处的地方只有一个。
+// 8 个形参：每一个都是"重画依赖的资源"，收进 `SystemParam` 只是把同样 8 行
+// 挪到别处，还多一层要跟着资源列表维护的样板。而这里的形参**就是**判据本身。
+#[allow(clippy::too_many_arguments)]
 fn hud_dirty(
     state: Res<State<AppState>>,
     phase: Option<Res<State<TurnPhase>>>,
@@ -663,11 +666,31 @@ fn refresh_hud(
         // 神火只有"还剩几点"这一个事实，但它是**这局唯一的容错预算**：
         // 不显示的话，玩家在第 3 次输掉时才发现"原来已经没得退了"，
         // 而那时候他前面每一次失败都可以更谨慎地花。
+        //
+        // 圈数取 `flame_max()`（上限）而不是起手值：`flame.initial = 3`、上限 5 时
+        // 开局画 `●●●○○`——那两个空心圈就是"还能再添两点"。
+        // 画 3 个圈的话，添薪成功那一刻会凭空多出两个圈，看起来像 bug 而不像奖励。
         let left = run.run.flame();
         let max = run.run.flame_max();
         if max > 0 {
             let marks: String = (0..max).map(|i| if i < left { "●" } else { "○" }).collect();
             status.push_str(&format!("   神火 {marks}"));
+        }
+        // 薪火：神火的**收入端**。
+        //
+        // 只在"能添薪"（上限比起手高）时才显示——不显示一种永远用不上的资源，
+        // 比显示了让玩家去攒它更好。攒够时多写一句"按 H 添薪"：
+        // 这个按键没有任何卡面或按钮提示它存在，而"攒满了却不知道能按"，
+        // 会让整套机制在玩家眼里等于不存在。
+        let flame_cfg = &data.config.rooms.flame;
+        if flame_cfg.ember_per_ignite > 0 && flame_cfg.cap() > flame_cfg.initial {
+            let ember = run.run.ember();
+            let need = flame_cfg.ember_per_ignite;
+            if ember >= need {
+                status.push_str(&format!("   薪火 {ember}/{need} · 按 H 添薪"));
+            } else {
+                status.push_str(&format!("   薪火 {ember}/{need}"));
+            }
         }
     }
     if let Some(s) = &session {
