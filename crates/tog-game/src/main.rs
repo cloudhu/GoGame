@@ -33,6 +33,7 @@ mod ctx;
 mod data;
 mod deploy;
 mod flags;
+mod forge;
 mod gear;
 mod hud;
 mod input_sim;
@@ -49,6 +50,7 @@ use board::BoardPlugin;
 use cards::CardPlugin;
 use data::GameData;
 use deploy::DeployPlugin;
+use forge::ForgePlugin;
 use gear::GearPlugin;
 use hud::HudPlugin;
 use state::FlowPlugin;
@@ -104,6 +106,10 @@ fn main() -> AppExit {
             CardPlugin,
             DeployPlugin,
             GearPlugin,
+            // 铸造台排在装备之后：它写 `GearPool`，而 `GearPlugin` 的
+            // `auto_equip` 排在同一帧的 `SimSet::Equip`——顺序由 `SimSet` 决定，
+            // 插件注册先后不影响。放在这里只是为了读起来"先有装备、再谈铸造"。
+            ForgePlugin,
             unit_plate::UnitPlatePlugin,
             // 开发期指针模拟：只在 `TOG_SIM_INPUT` 存在时生效，
             // 用来把"双击 / 拖拽出牌"跑成一条可复现的日志。

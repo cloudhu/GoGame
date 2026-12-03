@@ -77,7 +77,11 @@ fn gear_pv(tier: u8) -> f64 {
     f64::from(config().equipment.pv_by_tier.get(tier))
 }
 
-/// 升到该阶的累计淬炼石消耗
+/// 升到该阶的累计淬炼石消耗。
+///
+/// 只用于显示"这局一共能攒多少石"；真正的扣费走
+/// `equipment.upgrade_cost`，与实机同一份实现——见 `apply_upgrades`。
+#[allow(dead_code)]
 fn tier_cumulative_cost(tier: u8) -> u32 {
     config()
         .equipment
@@ -1127,7 +1131,8 @@ fn simulate(p: &Params, lo: &Loadout, rng: &mut Rng) -> RunResult {
     let rooms = room_table();
     let mut gods = [GodState::new(); 6];
     let mut tags: Vec<Tag> = Vec::new();
-    let mut gear = [1u8; 3];
+    // 0 = 未拥有。与实机 `GearPool` 同口径：开局一件都没有，靠整房清空掉。
+    let mut gear = [0u8; 3];
     let mut faith_pool = 0.0f64;
     let mut total_faith = 0.0f64;
     let mut stones = 0u32;
@@ -1286,6 +1291,20 @@ fn simulate(p: &Params, lo: &Loadout, rng: &mut Rng) -> RunResult {
         };
         for _ in 0..drops {
             draft_tag(&mut tags, lo, room.ty, p, rng);
+        }
+        // 基础件掉落：与实机 `forge::grant_room_drops` 同一份规则——
+        // 整房清空给 1 件，BOSS 与商店/事件房不给（`rooms.ron` 的 `grants`）。
+        //
+        // 量具不区分"掉的是哪种材质"：它的装备只有阶位一个维度，
+        // 二十件之间的差别（白值形状、条件）在 `team_pv` 这个抽象刻度上
+        // 表达不出来。于是这里只回答"填了几个槽"。
+        //
+        // **2026-12-03 之前是开局三件 T1**：那等于白送 150 PV，
+        // 而实机要打完第一房才有第一件。这个差在幕一就是 20% 的战力。
+        if matches!(room.ty, RoomType::Battle | RoomType::Elite)
+            && let Some(slot) = gear.iter_mut().find(|t| **t == 0)
+        {
+            *slot = 1;
         }
         if p.prep_stone_per_wave > 0 {
             stones += p.prep_stone_per_wave * room.ty.waves() as u32;
@@ -1447,17 +1466,24 @@ fn check_formed(tags: &[Tag], lo: &Loadout, room: u8, formed_room: &mut Option<u
     }
 }
 
-/// 装备升阶：优先铺 T3，再集中升第 1 件
+/// 装备升阶：优先铺 T3，再集中升第 1 件。
+///
+/// 费用走 `equipment.upgrade_cost`——与实机 `forge_hotkeys` 的 `T` 键
+/// 同一份实现。原来这里用"两阶累计相减"，实机若用"直取 cost"，
+/// 在当前配置下相等（`cost` 就是非累计值），但只要有人改语义，
+/// 两边就会分叉，而症状只是"量具的曲线比实机穷一点"。
 fn apply_upgrades(gear: &mut [u8; 3], stones: &mut u32) {
     let mut progress = true;
     while progress {
         progress = false;
         for i in 0..3 {
-            if gear[i] >= 5 {
+            // 0 阶是"还没铸出来"，不是"T0 装备"——它不参与升阶。
+            if gear[i] == 0 || gear[i] >= 5 {
                 continue;
             }
-            let next = gear[i] + 1;
-            let cost = tier_cumulative_cost(next) - tier_cumulative_cost(gear[i]);
+            let Some(cost) = config().equipment.upgrade_cost(gear[i]) else {
+                continue;
+            };
             if *stones >= cost {
                 let priority = if gear[i] < 3 {
                     true
@@ -1466,7 +1492,7 @@ fn apply_upgrades(gear: &mut [u8; 3], stones: &mut u32) {
                 };
                 if priority {
                     *stones -= cost;
-                    gear[i] = next;
+                    gear[i] += 1;
                     progress = true;
                 }
             }
@@ -4506,45 +4532,96 @@ fn run_run() {
         per_team: u8::try_from(team_cap).unwrap_or(cfg.equipment.slots.per_team),
         ..cfg.equipment.slots
     };
-    // 每尊神分到的装备下标；`SIM_NO_GEAR=1` 时全空（量"最原始起手"用）。
-    let mut owned: Vec<Vec<usize>> = vec![Vec::new(); starters.len()];
-    if !no_gear {
-        let god_protos: Vec<ProtoKeyCfg> = starters.iter().map(|s| s.proto).collect();
-        let mut taken = vec![false; gear_protos.len()];
-        loop {
-            let god_worn: Vec<u8> = owned
-                .iter()
-                .map(|v| u8::try_from(v.len()).unwrap_or(u8::MAX))
-                .collect();
-            let Some((gear, god)) = tog_config::equipment::next_auto_equip(
-                &god_protos,
-                &god_worn,
-                &gear_protos,
-                &taken,
-                &slots,
-            ) else {
-                break;
-            };
-            taken[gear] = true;
-            owned[god].push(gear);
+    // 每尊神分到的装备：`(装备下标, 阶位)`。`SIM_NO_GEAR=1` 时全空（量"最原始起手"用）。
+    //
+    // # 2026-12-03：从"开局三件 T1"改成"逐房获得 + 可升阶"
+    //
+    // 原来这里一上来就跑 `next_auto_equip` 把三件穿满，且没有阶位概念。
+    // 而实机（同一天接通）是：开局 0 件，整房清空掉一件基础件，
+    // 玩家按 F 定向铸造、按 T 花淬炼石升阶。
+    //
+    // 两边的差别在幕一就是 20% 的战力（三件 T1 = 150 PV，而第一房打完才有第一件），
+    // 更别说量具永远不会升阶、而实机会。**量具量的必须和玩家玩的是同一个游戏**——
+    // 这条是 `docs/18 §6.3` 反复出现的那句话。
+    //
+    // 量具不做"选铸造方向"（那是玩家操作），它用 `next_auto_equip` 直接分配，
+    // 与 `TOG_GEAR_ALL` 路径下的实机行为同构。
+    //
+    // 状态（`owned` / `stones` / `granted_rooms`）在 `sim` 闭包里**每局重建**：
+    // 放在这里会让闭包捕获 `&mut`，而它要被 k 扫描调用十几次。
+
+    /// 一件装备在某阶的 `(属性倍率, 特效倍率)`。
+    fn tier_mults(t: u8) -> (f32, f32) {
+        config()
+            .equipment
+            .tier_cfg(t)
+            .map_or((1.0, 1.0), |c| (c.stat_mult, c.effect_mult))
+    }
+
+    /// 给队伍补一件基础件（量具里直接铸成 T1 并穿给最缺的那尊）。
+    fn grant_one(
+        owned: &mut [Vec<(usize, u8)>],
+        god_protos: &[ProtoKeyCfg],
+        gear_protos: &[ProtoKeyCfg],
+        slots: &tog_config::equipment::GearSlotsCfg,
+    ) {
+        let taken: Vec<bool> = (0..gear_protos.len())
+            .map(|i| owned.iter().any(|v| v.iter().any(|(g, _)| *g == i)))
+            .collect();
+        let god_worn: Vec<u8> = owned
+            .iter()
+            .map(|v| u8::try_from(v.len()).unwrap_or(u8::MAX))
+            .collect();
+        // 量具里"已拥有"与"已穿"是同一件事（拿到就穿上），于是 `taken` 的个数
+        // 恰好等于已穿件数。仍然显式传 `worn_now`：两边共用这条规则，
+        // 实机那边两者不同源，靠巧合相等的地方迟早会分叉。
+        let worn_now = owned.iter().map(Vec::len).sum();
+        if let Some((gear, god)) = tog_config::equipment::next_auto_equip(
+            god_protos,
+            &god_worn,
+            gear_protos,
+            &taken,
+            worn_now,
+            slots,
+        ) {
+            owned[god].push((gear, 1));
         }
     }
-    let worn: Vec<Vec<Standing>> = owned
-        .iter()
-        .map(|v| {
-            v.iter()
-                .flat_map(|&g| gear_white[g].iter().copied())
-                .collect()
-        })
-        .collect();
-    let gear_trig: Vec<Vec<tog_core::gear::GearTrigger>> = owned
-        .iter()
-        .map(|v| {
-            v.iter()
-                .flat_map(|&g| gear_triggers[g].iter().copied())
-                .collect()
-        })
-        .collect();
+
+    /// 花淬炼石升阶：先把每件铺到 T3，再往上升。
+    ///
+    /// 顺序不是随手定的：`docs/04 §4.3` 的预算表里"均衡三件 3×T3 = 600 石"
+    /// 与"集中单件 T5"是同一笔钱的两种花法，而 T3 是性价比拐点
+    /// （`stat_mult` 从 1.30 跳到 1.75）。先铺底盘再集中，
+    /// 正是那张表里"主副搭配"那一行的做法。
+    ///
+    /// 费用走 `equipment.upgrade_cost`，与实机 `forge_hotkeys` 同一份实现。
+    fn raise(owned: &mut [Vec<(usize, u8)>], stones: &mut u32) {
+        let max = config().equipment.max_tier();
+        let mut progress = true;
+        while progress {
+            progress = false;
+            // 借用要分开：`floor_done` 在 `iter_mut` 之前算完，
+            // 否则同一份 `owned` 会同时被只读与可变借用。
+            let floor_done = owned.iter().flatten().all(|(_, t)| *t >= 3);
+            for v in owned.iter_mut() {
+                for slot in v.iter_mut() {
+                    let t = slot.1;
+                    if t >= max || (t >= 3 && !floor_done) {
+                        continue;
+                    }
+                    let Some(cost) = config().equipment.upgrade_cost(t) else {
+                        continue;
+                    };
+                    if *stones >= cost {
+                        *stones -= cost;
+                        slot.1 = t + 1;
+                        progress = true;
+                    }
+                }
+            }
+        }
+    }
 
     /// 一波的记录。
     struct Row {
@@ -4663,7 +4740,42 @@ fn run_run() {
         run.set_faith_bonus_per_wave(talent_faith);
         let mut rows = Vec::new();
         let mut retries = 0u32;
+        // 这一局的装备线：开局 0 件，整房清空发 1 件，淬炼石按房型入账。
+        // `no_gear` 时三者都不动，等价于 `SIM_GEAR=0`。
+        let mut owned: Vec<Vec<(usize, u8)>> = vec![Vec::new(); starters.len()];
+        let mut stones: u32 = 0;
+        let mut granted_rooms: Vec<u8> = Vec::new();
+        let god_protos: Vec<ProtoKeyCfg> = starters.iter().map(|s| s.proto).collect();
+        // 起手一件基础件——与实机 `Forge::starting_counts` 同一条理由：
+        // 零起手时第 1 波血线 23%，那已经不是"教学波"了。
+        if !no_gear {
+            grant_one(&mut owned, &god_protos, &gear_protos, &slots);
+        }
         while let Some(w) = run.current().copied() {
+            // 每波按**当前**拥有情况重算一次白值与触发器：装备会在房与房之间变化，
+            // 在循环外算一次等于"整局都穿开局那三件"——那正是改掉的那个口径。
+            let worn: Vec<Vec<Standing>> = owned
+                .iter()
+                .map(|v| {
+                    v.iter()
+                        .flat_map(|&(g, t)| {
+                            let (sm, _) = tier_mults(t);
+                            tog_core::gear::scale_standing(&gear_white[g], sm)
+                        })
+                        .collect()
+                })
+                .collect();
+            let gear_trig: Vec<Vec<tog_core::gear::GearTrigger>> = owned
+                .iter()
+                .map(|v| {
+                    v.iter()
+                        .flat_map(|&(g, t)| {
+                            let (_, em) = tier_mults(t);
+                            tog_core::gear::scale_triggers(&gear_triggers[g], em)
+                        })
+                        .collect()
+                })
+                .collect();
             let lv = run.level();
             let mult = rules.level.mult(lv);
             let n = starters.len();
@@ -4861,6 +4973,34 @@ fn run_run() {
                 }
                 break;
             }
+
+            // 整房清空：发基础件 + 入淬炼石 + 试着升阶。
+            //
+            // 与实机 `settle_battle` 里 `step.room_cleared` 那一支是同一个时机。
+            // `granted_rooms` 挡重打：输了退回房首再打赢时 `room_cleared` 会
+            // 再报一次，不记账就等于"烧神火刷装备"。
+            if let Some(room) = step.room_cleared
+                && !granted_rooms.contains(&room)
+            {
+                granted_rooms.push(room);
+                let kind = cfg
+                    .enemies
+                    .rooms
+                    .iter()
+                    .find(|r| r.room == room)
+                    .map_or("", |r| r.kind.as_str());
+                stones += match kind {
+                    "elite" => cfg.economy.forge_stone.room_rewards.elite,
+                    "boss" => cfg.economy.forge_stone.room_rewards.boss,
+                    _ => 0,
+                };
+                if !no_gear && matches!(kind, "battle" | "elite") {
+                    grant_one(&mut owned, &god_protos, &gear_protos, &slots);
+                }
+                if !no_gear {
+                    raise(&mut owned, &mut stones);
+                }
+            }
         }
         export_done.set(true);
         (rows, run.outcome(), retries)
@@ -4872,8 +5012,12 @@ fn run_run() {
     // 而它是**假的**：实机的 `TOG_AUTO_EQUIP=n` 是**全队** n 件
     // （`equipment.ron` 的 `slots.per_team`），不是每神 n 件。
     // 现在两边调同一个 `next_auto_equip`，这里直接打真实件数。
+    //
+    // "至多"两个字是装备线接通之后补的：这里是**上限**，不是开局持有量。
+    // 开局只有一件基础件，其余靠房间掉落 + 淬炼升阶——写成"全队 3 件装备"
+    // 会让人以为量具抄了近路，而它抄没抄近路恰恰是这条曲线唯一要说明的事。
     println!(
-        "单局推进 · {scope} · {shape_note} + 全队 {team_cap} 件装备（= slots.per_team，与 TOG_AUTO_EQUIP 同口径）"
+        "单局推进 · {scope} · {shape_note} + 全队至多 {team_cap} 件装备（= slots.per_team；起手 1 件，其余来自房间掉落与升阶）"
     );
     println!(
         "  起手香火 {}（economy.ron 的 faith.start_faith）· 敌人曲线来自 enemies.ron",
@@ -5147,8 +5291,22 @@ fn run_run() {
 
     println!();
     println!("【起手香火扫描】k = 1.0 固定");
+    // 表头与数据行**共用同一个格式串**。
+    //
+    // 原来两处各写一份 `{:>10}{:>5}{:>5}{:>14}{:>8}`，列之间没有分隔符：
+    // 波数是两位数、血线也是两位数时，两组数字会直接粘起来——
+    // 输出里出现过 `2825%（第 15 波）`，读起来像"血线 2825%"。
+    // 一份格式串写两遍，等于下一次加列时必然只改到其中一处。
+    //
+    // 写成宏而不是 `const &str`：`println!` 的格式参数必须是**字面量**，
+    // 宏展开后正好是字面量，而 `const` 会在编译期被拒。
+    macro_rules! fire_scan_fmt {
+        () => {
+            "  {:>10}  {:>5}  {:>6}   {}  {:>8}"
+        };
+    }
     println!(
-        "  {:>10}  {:>5}{:>5}{:>14}{:>8}",
+        fire_scan_fmt!(),
         "起手香火", "起点", "波数", "最低血线（除 BOSS）", "终局Lv"
     );
     for start in [0u64, 500, 1000, 1500, 2000, 3000] {
@@ -5158,7 +5316,7 @@ fn run_run() {
         let picked: Vec<&Row> = rows.iter().filter(|r| r.room % 5 != 0).collect();
         let (non_boss, at) = lowest_win(&picked);
         println!(
-            "  {:>10}  {:>5}{:>5}{:>14}{:>8}",
+            fire_scan_fmt!(),
             start,
             rows.first().map_or(0, |r| r.level),
             rows.len(),

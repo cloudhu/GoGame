@@ -67,7 +67,7 @@
 
 use bevy::prelude::*;
 use tog_config::Config;
-use tog_config::equipment::{GearCfg, GearSlotsCfg};
+use tog_config::equipment::{GearCfg, GearSlotsCfg, TierCfg};
 use tog_core::gear::{GearTrigger, Standing};
 
 use crate::board::Roster;
@@ -75,12 +75,24 @@ use crate::board::Roster;
 /// 一件装备在本局里的状态。
 ///
 /// 白值与触发器在构造时就从配置翻译好，运行期零解析：
-/// 它们只会因"配置改了"而变化，而配置在进程生命周期里是常量。
+/// 它们只会因"配置改了"或"这件升了阶"而变化。
 #[derive(Debug, Clone)]
 pub struct GearEntry {
     /// 配置原文（名字、目标原型、适配神系、条件原文都在这里）。
     pub cfg: GearCfg,
-    /// 白值 + 代价的等效加成，**不含条件**。
+    /// 是否已经到玩家手里。
+    ///
+    /// # 为什么库存不再是"20 件全在"
+    ///
+    /// 第一版 `from_config` 把 20 件全部塞进库存，于是"装备从哪来"
+    /// 这个问题被跳过了——玩家开局就能穿满三件，铸造、掉落、精英房
+    /// 全都没有存在的必要。那是**用一个假的库存掩盖了零入口**。
+    ///
+    /// 现在只有铸造出来的才算拥有。`equip` 与 `auto_equip` 都读这一个字段。
+    pub owned: bool,
+    /// 淬炼阶位，1..=5。
+    pub tier: u8,
+    /// 白值 + 代价的等效加成，**不含条件**，已按 [`Self::tier`] 放大。
     ///
     /// # 为什么不是"全部等效加成"
     /// 条件在引擎里是真的会触发的（`triggers` → `Unit::with_gear`），
@@ -95,10 +107,30 @@ pub struct GearEntry {
     /// 文档的第二条。这里不留 `kind` 字段是刻意的：留了就会有人按它去换算，
     /// 而那正是写错的那个方向。
     pub white: Vec<Standing>,
-    /// 条件触发器（给 `Unit::with_gear`）。
+    /// 条件触发器（给 `Unit::with_gear`），已按 [`Self::tier`] 放大。
     pub triggers: Vec<GearTrigger>,
     /// 穿在谁身上（`GodEntry::id`）。`None` 表示还在库存里。
     pub wearer: Option<u32>,
+}
+
+impl GearEntry {
+    /// 按当前阶位重算白值与触发器。
+    ///
+    /// 阶位一变就必须调它：`white` / `triggers` 是**派生缓存**，
+    /// 缓存过期不会报错，只会让"这件我升到 T4 了"在战斗里还是 T2 的数值。
+    /// 2026-12-03 之前的 `standing_for_god` 就是这类缓存的一种：
+    /// 它每次从头算，所以不会有这个问题——代价是每次开战重解析一遍配置。
+    /// 现在阶位是运行时数据，缓存是必要的，于是"什么时候失效"必须写在一处。
+    fn derive(&mut self, tiers: &[TierCfg]) {
+        let (stat_mult, effect_mult) = tiers
+            .iter()
+            .find(|t| t.tier == self.tier)
+            .map_or((1.0, 1.0), |t| (t.stat_mult, t.effect_mult));
+        let base = self.cfg.base_pool().unwrap_or_default();
+        self.white = tog_core::gear::scale_standing(&base, stat_mult);
+        self.triggers =
+            tog_core::gear::scale_triggers(&self.cfg.triggers(), effect_mult);
+    }
 }
 
 /// 适配度。只影响提示文案，不影响数值——数值的差异由 `standing` 自己表达。
@@ -118,6 +150,11 @@ pub enum EquipError {
     NoSuchGear,
     /// 阵容里没有这个 id。
     NoSuchGod,
+    /// 这件还没有到玩家手里。
+    ///
+    /// 与 [`Self::NoSuchGear`] 分开：越界是"程序问了一件不存在的东西"，
+    /// 没到手是"这件存在，但你还没铸出来"。两者对玩家是两种完全不同的信息。
+    NotOwned(String),
     /// 这件已经被别人穿着。
     AlreadyWorn(String),
     /// 该神已穿同名装备（`same_name_stacking = false` 时）。
@@ -135,6 +172,7 @@ impl EquipError {
         match self {
             Self::NoSuchGear => "没有这件装备".to_string(),
             Self::NoSuchGod => "这尊神不在阵容里".to_string(),
+            Self::NotOwned(n) => format!("{n} 还没铸出来"),
             Self::AlreadyWorn(by) => format!("这件正穿在{by}身上，先卸下来"),
             Self::SameName(n) => format!("同名装备不叠加：{n} 已有一件"),
             Self::GodFull(n) => format!("该神 {n} 个槽已满"),
@@ -154,7 +192,16 @@ pub struct GearPool {
 }
 
 impl GearPool {
-    /// 从配置构造。20 件全部进库存，无人穿戴。
+    /// 从配置构造。20 件全部**未拥有**，无人穿戴。
+    ///
+    /// # 2026-12-03：库存不再是满的
+    ///
+    /// 原来这里把 20 件全部塞进库存。那让"装备从哪来"这个问题根本不存在——
+    /// 玩家开局就能穿三件，铸造与精英房的存在意义一起消失。
+    /// 现在开局是 0 件，第一件来自第 1 房的掉落。
+    ///
+    /// 调试用 `TOG_GEAR_ALL=1` 可以把 20 件全部标为已拥有，
+    /// 那是给"三件 vs 裸装"对照实验用的（见 `flags.rs`）。
     ///
     /// # Panics
     /// 装备的 `target_proto` 查不到、或条件不可定价时 panic。
@@ -162,32 +209,66 @@ impl GearPool {
     /// 有人改了配置却跳过了校验——那种情况下"带着半份数值开打"比崩溃更糟。
     #[must_use]
     pub fn from_config(config: &Config) -> Self {
+        let tiers = &config.equipment.tiers;
         let entries = config
             .equipment
             .gear
             .iter()
             .map(|g| {
-                // 白值 + 代价，**不含条件**：条件走 `triggers` 真兑现。
-                // 两样都取 `standing_pool` 的话，同一条件吃两遍——见 `GearEntry::white`。
-                //
-                // 这里不再查 `target_proto` 换算伤害腿：白值只做百分比缩放，
-                // 与"这件的腿是哪条"无关。`check_equipment` 仍然按腿给它定价，
-                // 那是两件事。
-                let white = g.base_pool().unwrap_or_else(|| {
-                    panic!(
-                        "{} 的白值里有引擎不认识的属性：check_equipment 本应拦住",
-                        g.name
-                    )
-                });
-                GearEntry {
+                let mut e = GearEntry {
                     cfg: g.clone(),
-                    white,
-                    triggers: g.triggers(),
+                    owned: false,
+                    // 铸造即 T1。`tiers` 里 T1 的 `stat_mult` / `effect_mult`
+                    // 都是 1.0，所以这里的 `derive` 恰好等于 `base_pool` 原样。
+                    tier: 1,
+                    white: Vec::new(),
+                    triggers: Vec::new(),
                     wearer: None,
-                }
+                };
+                e.derive(tiers);
+                e
             })
             .collect();
         Self { entries }
+    }
+
+    /// 把一件登记为已拥有（铸造产出）。返回 `false` 表示它本来就有。
+    ///
+    /// 阶位取 `tier`，超出阶梯范围时夹到合法区间——不静默接受一个
+    /// 不存在的阶位，那会让 `derive` 找不到 `TierCfg` 而退回 1.0，
+    /// 症状是"铸出来的 T4 和 T1 一样强"。
+    pub fn grant(&mut self, idx: usize, tier: u8, tiers: &[TierCfg]) -> bool {
+        let max = tiers.iter().map(|t| t.tier).max().unwrap_or(1);
+        let Some(entry) = self.entries.get_mut(idx) else {
+            return false;
+        };
+        if entry.owned {
+            return false;
+        }
+        entry.owned = true;
+        entry.tier = tier.clamp(1, max);
+        entry.derive(tiers);
+        true
+    }
+
+    /// 升一阶。返回新阶位；`None` 表示满阶或未拥有。
+    ///
+    /// 花不花得起由调用方判断——这里只管记账。价格与阶位表在
+    /// `equipment.ron`，`GearPool` 不该有第二个真源。
+    pub fn raise_tier(&mut self, idx: usize, max: u8, tiers: &[TierCfg]) -> Option<u8> {
+        let entry = self.entries.get_mut(idx)?;
+        if !entry.owned || entry.tier >= max {
+            return None;
+        }
+        entry.tier += 1;
+        entry.derive(tiers);
+        Some(entry.tier)
+    }
+
+    /// 已拥有的件数。
+    #[must_use]
+    pub fn owned_count(&self) -> usize {
+        self.entries.iter().filter(|e| e.owned).count()
     }
 
     /// 全部装备。
@@ -257,6 +338,11 @@ impl GearPool {
         let Some(god) = roster.gods.iter().find(|g| g.id == god_id) else {
             return Err(EquipError::NoSuchGod);
         };
+        // 没到手排在"神在不在"之后：玩家点的是"给这尊神穿"，
+        // 神都不在阵容里时，说"这件还没铸出来"会把他引到错误的下一步。
+        if !entry.owned {
+            return Err(EquipError::NotOwned(entry.cfg.name.clone()));
+        }
         if let Some(by) = entry.wearer {
             let who = roster
                 .gods
@@ -303,17 +389,38 @@ impl GearPool {
         entry.wearer.take()
     }
 
-    /// 卸下全部装备，返回卸下的件数。
+    /// 卸下全部装备并清空本局的铸造进度，返回卸下的件数。
     ///
-    /// 重开一局时用。**不能靠"重建 `GearPool`"来达到同样效果**：
-    /// 重建会把库存也重置成初始状态，而玩家这一局里已经打造的进度
-    /// （将来会有铸造）不该因为重开而被悄悄抹掉。卸下 ≠ 清空库存。
-    pub fn unequip_all(&mut self) -> usize {
+    /// # 这条的语义在 2026-12-03 反了一次
+    ///
+    /// 上一版叫 `unequip_all`，注释写着"重建 `GearPool` 会把库存重置成初始状态，
+    /// 而玩家这一局已经打造的进度不该因为重开被悄悄抹掉，卸下 ≠ 清空库存"。
+    ///
+    /// 那时的"库存"是 `from_config` 塞满的 20 件——**开局就满**，
+    /// 所以"重开保留库存"等于什么都没变，而"清空库存"会让第二局一件装备都没有。
+    /// 铸造接通之后，库存不再是一个常量，而是**这一局铸出来的东西**：
+    /// `owned` 与 `tier` 和 `Forge` 里的基础件篮、淬炼石是同一笔资产。
+    ///
+    /// 于是正确的语义正好相反：重开必须把 `owned` 与 `tier` 一起清掉。
+    /// 只卸不铸位（把 `wearer` 清掉、`owned` 留着）的症状是
+    /// **第二局开局就有一件 T3 破军在库存里**——它比第一局还强，
+    /// 而 `docs/22` 的整张第一局表都建立在"起手一件基础件、零淬炼石"上。
+    ///
+    /// 与 [`crate::forge::Forge::reset`] 必须成对调用：两者清的是同一笔账，
+    /// 只清一边会让"局内资源"这个概念裂成两半。
+    pub fn reset_run(&mut self, tiers: &[TierCfg]) -> usize {
         let mut n = 0;
         for entry in &mut self.entries {
             if entry.wearer.take().is_some() {
                 n += 1;
             }
+            entry.owned = false;
+            entry.tier = 1;
+            // 白值与触发器是按阶位算出来的**缓存**，阶位回到 1 就必须一起重算，
+            // 否则面板上是一件 T1、打起来是 T3。
+            // 调 `derive` 而不是在这里写一遍 T1 的倍率：T1 的 `stat_mult` 现在是 1.0，
+            // 但这种"当前配置下恰好相等"的实现，正是它在配置改动时变成两条规则的地方。
+            entry.derive(tiers);
         }
         n
     }
@@ -339,7 +446,19 @@ impl GearPool {
         let gear_protos: Vec<_> = self.entries.iter().map(|e| e.cfg.target_proto).collect();
         let mut worn = 0;
         while self.total_worn() < cap {
-            let taken: Vec<bool> = self.entries.iter().map(|e| e.wearer.is_some()).collect();
+            // `unavailable` 的含义是"这件不要再分配了"，于是它要同时覆盖两件事：
+            // 已经被别人穿着，以及**根本还没到手**。只写前者的话，
+            // 自动装备会把库存里 20 件全都当成候选，其中 17 件是空气。
+            //
+            // 但"已经穿了几件"必须**单独**传（`total_worn()`）：把这个布尔量
+            // 里 `true` 的个数当成件数，17 件空气会被数成 17 件已穿，
+            // 分配规则当场判定"全队已满"、一件都不给穿。见
+            // `next_auto_equip` 的文档。
+            let unavailable: Vec<bool> = self
+                .entries
+                .iter()
+                .map(|e| !e.owned || e.wearer.is_some())
+                .collect();
             let per_god: Vec<u8> = god_ids
                 .iter()
                 .map(|id| u8::try_from(self.worn_on(*id).len()).unwrap_or(u8::MAX))
@@ -348,7 +467,8 @@ impl GearPool {
                 &god_protos,
                 &per_god,
                 &gear_protos,
-                &taken,
+                &unavailable,
+                self.total_worn(),
                 slots,
             ) else {
                 break;
@@ -362,12 +482,22 @@ impl GearPool {
     }
 
     /// 一尊神身上的装备名，给 HUD 用。没有则返回 `—`。
+    ///
+    /// 带阶位（`破军II`）：装备的强度有一半在阶位上，只写名字会让
+    /// "我这件升到 T4 了"在面板上完全看不出来。
     #[must_use]
     pub fn describe(&self, god_id: u32) -> String {
-        let names: Vec<&str> = self
+        let names: Vec<String> = self
             .worn_on(god_id)
             .iter()
-            .map(|&i| self.entries[i].cfg.name.as_str())
+            .map(|&i| {
+                let e = &self.entries[i];
+                if e.tier > 1 {
+                    format!("{}{}", e.cfg.name, roman(e.tier))
+                } else {
+                    e.cfg.name.clone()
+                }
+            })
             .collect();
         if names.is_empty() {
             "—".to_string()
@@ -375,6 +505,33 @@ impl GearPool {
             names.join("·")
         }
     }
+
+    /// 全队已穿装备的总战力当量（按阶位查 `pv_by_tier`）。
+    ///
+    /// 给 HUD 的"装备 150 PV"用。**它不是战斗数值**——战斗里的装备是
+    /// 白值乘进属性 + 触发器真兑现。这个数只是让玩家知道"我这三件值多少"，
+    /// 与 `docs/04 §4.2` 的当量口径同源。
+    #[must_use]
+    pub fn pv_total(&self, pv: &tog_config::equipment::PvByTierCfg) -> u32 {
+        self.entries
+            .iter()
+            .filter(|e| e.wearer.is_some())
+            .map(|e| pv.get(e.tier))
+            .sum()
+    }
+}
+
+/// 阶位的中文数字（1..=5）。超出范围原样返回阿拉伯数字。
+fn roman(tier: u8) -> String {
+    match tier {
+        1 => "I",
+        2 => "II",
+        3 => "III",
+        4 => "IV",
+        5 => "V",
+        _ => return tier.to_string(),
+    }
+    .to_string()
 }
 
 /// 装备插件：只有键盘交互，没有渲染。
@@ -405,11 +562,22 @@ impl Plugin for GearPlugin {
 }
 
 /// 启动时把配置里的 20 件搬进资源。
+///
+/// `TOG_GEAR_ALL` 会让它们**立刻全部可穿**——那是给"裸装 vs 三件"
+/// 对照实验用的，理由见 `flags::Flags::gear_all`。
 fn init_pool(mut commands: Commands, data: Res<crate::data::GameData>) {
-    let pool = GearPool::from_config(&data.config);
+    let mut pool = GearPool::from_config(&data.config);
+    if crate::flags::get().gear_all {
+        let n = pool.entries().len();
+        for i in 0..n {
+            pool.grant(i, 1, &data.config.equipment.tiers);
+        }
+        println!("▶ TOG_GEAR_ALL：20 件全部标为已拥有（仅用于对照实验）");
+    }
     println!(
-        "▶ 装备池就绪：{} 件，全队 {} 槽 / 每神 {} 槽",
+        "▶ 装备池就绪：{} 件定义 / {} 件已拥有，全队 {} 槽 / 每神 {} 槽",
         pool.entries().len(),
+        pool.owned_count(),
         data.config.equipment.slots.per_team,
         data.config.equipment.slots.per_god
     );
@@ -541,18 +709,23 @@ fn gear_hotkeys(
             return;
         }
 
-        // 找下一件没被穿的。全穿完了就绕回第一件——不绕回的话按到第 20 下
-        // 之后按键永久失效，玩家会以为坏了。
+        // 找下一件**已拥有**且没被穿的。全穿完了就绕回第一件——不绕回的话
+        // 按到第 20 下之后按键永久失效，玩家会以为坏了。
+        //
+        // `owned` 这一条是 2026-12-03 补的：库存里 20 件、手里只有 3 件，
+        // 只按 `wearer.is_none()` 找会把"还没铸出来"的 17 件也算成候选，
+        // 于是玩家按 G 得到的永远是 `X 还没铸出来`——而真正能穿的那件
+        // 排在后面，任何一次按键都到不了。
         let next = pool
             .entries()
             .iter()
-            .position(|e| e.wearer.is_none())
+            .position(|e| e.owned && e.wearer.is_none())
             .or_else(|| {
-                // 全都在穿：从头找一件属于这尊神的，先卸掉它再穿
+                // 已拥有的都在穿：从头找一件属于这尊神的，先卸掉它再穿
                 pool.worn_on(god_id).first().copied()
             });
         let Some(index) = next else {
-            toast.show("20 件都已穿在别人身上，先 Shift+G 卸一件");
+            toast.show("手里没有装备：先在整备页按 F 用基础件铸一件");
             return;
         };
         if pool.entries()[index].wearer.is_some() {
@@ -590,8 +763,21 @@ mod tests {
     }
 
     /// 用真实配置构造池子——装备数值是配置的属性，夹具另写一份等于测了个假系统。
+    ///
+    /// **夹具里 20 件全部标为已拥有**。这是刻意的：下面这些测的是
+    /// "穿上之后对不对"（上限、同名、白值、触发器），而"装备从哪来"
+    /// 由 `forge::tests` 负责。让每个穿戴测试都先走一遍掉落，
+    /// 只会让它们因为掉落规则变化而一起红——那是两条不同的失败。
+    ///
+    /// `未拥有的装备穿不上` 单独测拥有这一位的语义。
     fn pool() -> GearPool {
-        GearPool::from_config(&crate::data::GameData::load().expect("配置可加载").config)
+        let d = crate::data::GameData::load().expect("配置可加载");
+        let mut p = GearPool::from_config(&d.config);
+        let n = p.entries().len();
+        for i in 0..n {
+            p.grant(i, 1, &d.config.equipment.tiers);
+        }
+        p
     }
 
     fn god(id: u32, proto: ProtoKeyCfg) -> GodEntry {
@@ -882,5 +1068,150 @@ mod tests {
             !p.triggers_for_god(r.gods[0].id).is_empty(),
             "条件必须留在触发器上，否则它从'吃两遍'变成'一遍都不吃'"
         );
+    }
+
+    /// 重开一局必须把"铸出来了什么、升到几阶"一起清掉。
+    ///
+    /// # 这条防的是"第二局比第一局强"
+    ///
+    /// 只把手上的装备卸下来（清 `wearer`）、不清 `owned` / `tier` 的症状极其隐蔽：
+    /// 第二局开局库存里躺着一件 T3 破军，玩家一按 `G` 就能穿，
+    /// 而面板上"淬炼石 0、已铸 0 件"看起来完全正常。
+    ///
+    /// 后果不是"第二局简单 5%"，是 `docs/22` 的整张第一局表作废——
+    /// 那张表每一个数都建立在"起手一件基础件、零淬炼石"上。
+    #[test]
+    fn 重开把库存和阶位一起清掉() {
+        let d = crate::data::GameData::load().expect("配置可加载");
+        let tiers = &d.config.equipment.tiers;
+        let mut p = pool();
+        let w = gear_for(&p, ProtoKeyCfg::Warrior);
+        let r = roster(&[ProtoKeyCfg::Warrior]);
+        let s = slots(3, 3);
+        p.equip(w, r.gods[0].id, &r, &s).expect("能穿上");
+        let t1_white = p.entries()[w].white.clone();
+        p.raise_tier(w, d.config.equipment.max_tier(), tiers)
+            .expect("T1 能升");
+        assert_ne!(
+            p.entries()[w].white, t1_white,
+            "升阶必须改白值缓存——否则下面\"重开回到 T1\"就成了一条空断言"
+        );
+
+        let off = p.reset_run(tiers);
+        assert_eq!(off, 1, "重开要报出卸下了几件");
+        assert_eq!(p.total_worn(), 0);
+        assert_eq!(p.owned_count(), 0, "重开后一件都不该还留在库存里");
+        assert_eq!(p.entries()[w].tier, 1, "阶位要回到 T1");
+        assert_eq!(
+            p.entries()[w].white, t1_white,
+            "白值缓存要跟着阶位一起退回 T1，否则面板写 T1、打起来是 T2"
+        );
+        assert_eq!(
+            p.entries()[w].white,
+            p.entries()[w].cfg.base_pool().unwrap_or_default(),
+            "T1 的白值就是配置原值"
+        );
+    }
+
+    /// 没铸出来的装备穿不上。
+    ///
+    /// # 这条是"零入口"的护栏
+    ///
+    /// `from_config` 把 20 件全塞进库存的那一版里，这个状态根本不存在——
+    /// 玩家开局就能穿三件，于是掉落、铸造、精英房全都没有存在的必要。
+    /// 现在库存是空的，`equip` 必须给出"还没铸出来"而不是"穿上了"。
+    #[test]
+    fn 未拥有的装备穿不上() {
+        let d = crate::data::GameData::load().expect("配置可加载");
+        let mut p = GearPool::from_config(&d.config);
+        assert_eq!(p.owned_count(), 0, "开局一件都不该有");
+        let r = roster(&[ProtoKeyCfg::Warrior]);
+        let s = slots(3, 3);
+        let w = gear_for(&p, ProtoKeyCfg::Warrior);
+        let name = p.entries()[w].cfg.name.clone();
+        assert_eq!(
+            p.equip(w, r.gods[0].id, &r, &s),
+            Err(EquipError::NotOwned(name)),
+            "没铸出来的装备要说清楚是没铸，不是不存在"
+        );
+        assert_eq!(p.total_worn(), 0, "失败不能留下痕迹");
+    }
+
+    /// 铸造产出是 T1，且 T1 的白值就是配置白值（阶位表 T1 的倍数都是 1.0）。
+    ///
+    /// 若 `derive` 漏了乘 `stat_mult`，T1 恰好还是对的——所以这条只能证明
+    /// "T1 没被多乘一次"。真正的缩放验证在下面那条升阶的测试里。
+    #[test]
+    fn 铸造产出是未放大的_T1() {
+        let d = crate::data::GameData::load().expect("配置可加载");
+        let mut p = GearPool::from_config(&d.config);
+        let w = gear_for(&p, ProtoKeyCfg::Warrior);
+        assert!(p.grant(w, 1, &d.config.equipment.tiers));
+        assert!(p.entries()[w].owned);
+        assert_eq!(p.entries()[w].tier, 1);
+        let base = p.entries()[w].cfg.base_pool().expect("白值恒可定价");
+        let got = &p.entries()[w].white;
+        assert_eq!(got.len(), base.len());
+        for (a, b) in got.iter().zip(base.iter()) {
+            assert!(
+                (a.pct - b.pct).abs() < 1e-6,
+                "T1 不该放大白值：{:?} vs {:?}",
+                a,
+                b
+            );
+        }
+    }
+
+    /// 升阶后白值与触发器**同时**变强。
+    ///
+    /// # 为什么两样都要断言
+    ///
+    /// `derive` 里白值走 `stat_mult`、触发器走 `effect_mult`，
+    /// 只乘其中一个是最容易发生的半成品：白值涨了而条件不动，
+    /// 玩家会看到"攻击变高了，但那一下好像没变多"——
+    /// 而 `equipment.ron` 的 `effect_mult` 那一列就变成了装饰。
+    #[test]
+    fn 升阶同时放大白值与触发器() {
+        let d = crate::data::GameData::load().expect("配置可加载");
+        let mut p = GearPool::from_config(&d.config);
+        let r = roster(&[ProtoKeyCfg::Warrior]);
+        let s = slots(3, 3);
+        let w = gear_for(&p, ProtoKeyCfg::Warrior);
+        p.grant(w, 1, &d.config.equipment.tiers);
+        p.equip(w, r.gods[0].id, &r, &s).expect("穿得上");
+
+        let t1_hp: f32 = p
+            .white_for_god(r.gods[0].id)
+            .iter()
+            .filter(|m| m.stat == tog_core::gear::GearStat::Hp)
+            .map(|m| m.pct)
+            .sum();
+        let t1_hit = p.entries()[w].triggers.first().map(|t| t.burst);
+
+        let max = d.config.equipment.max_tier();
+        assert_eq!(
+            p.raise_tier(w, max, &d.config.equipment.tiers),
+            Some(2),
+            "T1 应能升到 T2"
+        );
+
+        let t2_hp: f32 = p
+            .white_for_god(r.gods[0].id)
+            .iter()
+            .filter(|m| m.stat == tog_core::gear::GearStat::Hp)
+            .map(|m| m.pct)
+            .sum();
+        assert!(
+            t2_hp > t1_hp * 1.2,
+            "T2 的白值该按 stat_mult 1.30 涨：{t1_hp:.3} → {t2_hp:.3}"
+        );
+        assert_ne!(
+            p.entries()[w].triggers.first().map(|t| t.burst),
+            t1_hit,
+            "条件效果该按 effect_mult 1.10 涨，实际没变"
+        );
+
+        // 满阶之后升不上去，且返回 None 而不是"成功但没变"。
+        assert_eq!(p.raise_tier(w, 2, &d.config.equipment.tiers), None);
     }
 }

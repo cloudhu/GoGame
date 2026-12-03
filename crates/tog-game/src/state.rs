@@ -329,7 +329,11 @@ fn restart_run(
         &mut table.stamina,
         &mut table.shop,
     );
-    let off = table.gear.unequip_all();
+    let off = table.gear.reset_run(&data.config.equipment.tiers);
+    // 铸造台也要回到起手：基础件与淬炼石都是局内资源，
+    // 留着就等于第二局开局白送 500 淬炼石——而"精英房值不值得打"
+    // 恰恰是第一局唯一的装备层决策。
+    table.forge.reset(&data);
     table.log.fights = 0;
     table.log.wins = 0;
     table.log.push(format!(
@@ -900,12 +904,16 @@ fn settle_battle(
     // 装备触发次数。条件效果的强度全靠"一局触发几次"，而这个数在战报里
     // 看不到的话，玩家只会觉得"这件装备好像有点用"——
     // 那和"它其实一次没触发"是两种完全不同的体验，长得却一模一样。
+    //
+    // 从下标 1 起算：下标 0 是这尊神自己的战技（见 `with_gear`），
+    // 把它算进来，一件装备没穿上时也会报出一个漂亮的数字。**不是**四舍五入的偏差，
+    // 是让"装备没生效"彻底没有观测面——这个 bug 就这样躲过了一整局实机。
     let procs: u32 = battle
         .battle
         .units
         .iter()
         .filter(|u| u.side == Side::Player)
-        .map(|u| u.gear.total_fired())
+        .map(|u| u.gear.fired_since(1))
         .sum();
     if procs > 0 {
         table.log.push(format!("> 装备触发 {procs} 次"));
@@ -940,6 +948,23 @@ fn settle_battle(
     }
     if let Some(room) = step.room_cleared {
         table.log.push(format!("> 房 {room} 清空"));
+        // 装备产出挂在**整房清空**上，与香火的整房奖励同一个时机。
+        // 波次给会让"三波房"给三次、而"一波 BOSS"只给一次——
+        // 那让"打长房"变成刷装备的最优解，与 `rooms.ron` 的房型设计无关。
+        //
+        // 房型决定给什么（`grants`），房号决定给哪一种材质（确定性掉落）。
+        let kind = data
+            .config
+            .enemies
+            .rooms
+            .iter()
+            .find(|r| r.room == room)
+            .map(|r| r.kind.clone())
+            .unwrap_or_default();
+        let drops = crate::forge::grant_room_drops(room, &kind, &data, &mut table.forge);
+        for line in drops {
+            table.log.push(line);
+        }
     }
 
     // 控制台也打一行。截图里看得到战报，但无头环境（`TOG_AUTOBATTLE` +

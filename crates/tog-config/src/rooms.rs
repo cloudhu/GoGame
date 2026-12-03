@@ -38,12 +38,120 @@ pub struct RoomTypeCfg {
     pub waves: u8,
     /// 决策类型，`None` 表示无决策。
     pub decision_type: Option<DecisionCfg>,
+    /// 这类房会给什么。
+    ///
+    /// # 这个字段曾经是死数据
+    ///
+    /// `rooms.ron` 的每个房型都写了 `grants: [Faith, BasicGearForge]`，
+    /// 而 `RoomTypeCfg` 里没有这一项——serde 忽略未知字段，于是
+    /// "战斗房给基础件、精英房给成装、事件房给词条"这些设计意图
+    /// 从来没有一行代码读过。装备零入口的直接原因就在这里：
+    /// 装备的获取入口不是没写，是**写了但没人读**。
+    ///
+    /// 补建模之后每一条都必须有消费者，或是 [`GrantCfg::is_wired`]
+    /// 明确列为"未接线"。`check_rooms` 会拦，理由见那个函数的注释。
+    pub grants: Vec<GrantCfg>,
     /// 奖励。
     pub reward: RewardCfg,
     /// 选择理由。
     pub why_choose: String,
     /// 错过的代价。
     pub miss_out: String,
+}
+
+/// 一类房给什么。与 `rooms.ron` 的 `grants` 数组一一对应。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum GrantCfg {
+    /// 香火。**由 `economy.ron` 投放**，这里只是声明，不重复给。
+    Faith,
+    /// 基础件：拿到后由玩家定向铸造。
+    BasicGearForge,
+    /// 已成装：跳过铸造直接穿。
+    AdvancedGear,
+    /// 淬炼石。**由 `economy.ron` 投放**，这里只是声明。
+    ForgeStones,
+    /// 带诅咒的成装（`docs/04 §5` 的负和件）。
+    CursedGear,
+    /// 一张神祇牌。
+    God,
+    /// 一个词条。
+    Tag,
+    /// 可以用体力购买（商店）。
+    BuyWithStamina,
+    /// 献祭换全队等级。
+    AltarSacrifice,
+    /// 三选一神祇（神谕房）。
+    GodChoice3,
+}
+
+impl GrantCfg {
+    /// 全部取值，按枚举声明顺序。
+    ///
+    /// 存在的理由是"清单要稳定"：[`crate::Config::unwired_grants`] 的返回顺序
+    /// 若跟着房型遍历顺序走，删掉一个房型就会让一条断言红——
+    /// 而那次删除跟"哪个产出没接线"毫无关系。把顺序钉在这里，
+    /// 断言只对内容敏感。
+    pub const ALL: [Self; 10] = [
+        Self::Faith,
+        Self::BasicGearForge,
+        Self::AdvancedGear,
+        Self::ForgeStones,
+        Self::CursedGear,
+        Self::God,
+        Self::Tag,
+        Self::BuyWithStamina,
+        Self::AltarSacrifice,
+        Self::GodChoice3,
+    ];
+
+    /// 这一类产出在当前代码里**有没有消费者**。
+    ///
+    /// # 为什么要一张显式的表，而不是"实现了就自然有"
+    ///
+    /// 这张表就是 `docs/18` 那份断链清单的机器可读版本。没有它，
+    /// 补一个字段的人无法回答"我现在补的这条到底算不算接上了"——
+    /// 而"看起来接上了、其实没人读"正是这一版反复撞的那堵墙
+    /// （`standing_pool` 被当白值用、`grants` 躺了两个 schema）。
+    ///
+    /// 返回 `false` 不是错误，是**声明**：`check_rooms` 会要求
+    /// 未接线的项数与 `docs/18` 的债务表对得上，于是"实现了一部分却忘了
+    /// 改这张表"会红——那正是最容易发生的事。
+    #[must_use]
+    pub fn is_wired(self) -> bool {
+        match self {
+            // 香火与淬炼石走 `economy.ron` 的 `room_rewards`，
+            // 这里只是把它写在了房型上——两处必须一致，`check_rooms` 会验。
+            Self::Faith | Self::ForgeStones => true,
+            // 2026-12-03 接通：战斗/精英房掉基础件，整备页可定向铸造。
+            Self::BasicGearForge => true,
+            // 以下六项在 `tog-game` 里仍是零消费者。列出来是为了让
+            // "还差什么"有一个可数的答案，而不是每次都要 grep 一遍。
+            Self::AdvancedGear
+            | Self::CursedGear
+            | Self::God
+            | Self::Tag
+            | Self::BuyWithStamina
+            | Self::AltarSacrifice
+            | Self::GodChoice3 => false,
+        }
+    }
+
+    /// 中文名，日志与面板用。
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Faith => "香火",
+            Self::BasicGearForge => "基础件",
+            Self::AdvancedGear => "成装",
+            Self::ForgeStones => "淬炼石",
+            Self::CursedGear => "诅咒成装",
+            Self::God => "神祇",
+            Self::Tag => "词条",
+            Self::BuyWithStamina => "体力购买",
+            Self::AltarSacrifice => "献祭",
+            Self::GodChoice3 => "神祇三选一",
+        }
+    }
 }
 
 /// 房间决策类型。

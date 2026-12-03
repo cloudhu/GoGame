@@ -42,6 +42,7 @@ use crate::board::{BoardShape, GodAssets, GodRoot, Roster};
 use crate::cards::{CardPool, Hand, Shop, Stamina, Toast};
 use crate::data::GameData;
 use crate::deploy::Deploy;
+use crate::forge::Forge;
 use crate::gear::GearPool;
 use crate::pilot::Pilot;
 use crate::run::Session;
@@ -93,6 +94,12 @@ pub struct Table<'w> {
     pub toast: ResMut<'w, Toast>,
     /// 装备穿戴状态。
     pub gear: ResMut<'w, GearPool>,
+    /// 铸造台：基础件篮 + 淬炼石。
+    ///
+    /// 与 `gear` 相邻而不是合并成一个资源：上一局的基础件与这一局的
+    /// 基础件是两个不同的东西（前者已经在铸造里消耗掉），
+    /// 而它们"要不要一起清空"恰好是同一个答案——所以一起放进 [`Table`]。
+    pub forge: ResMut<'w, Forge>,
     /// 棋手等级与天赋。
     pub pilot: ResMut<'w, Pilot>,
     /// 待放置的手牌槽位。
@@ -152,6 +159,8 @@ pub struct HudWorld<'w> {
     pub roster: Res<'w, Roster>,
     /// 装备（启动期插入，必然存在）。
     pub gear: Res<'w, GearPool>,
+    /// 铸造台（启动期插入，必然存在）。
+    pub forge: Res<'w, Forge>,
     /// 战报。
     pub log: Res<'w, BattleLog>,
     /// 顶层状态。

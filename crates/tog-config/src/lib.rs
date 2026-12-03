@@ -207,6 +207,7 @@ impl Config {
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.check_enemy_curve()?;
         self.check_equipment()?;
+        self.check_rooms()?;
         self.check_prototypes()?;
         self.check_factions()?;
         self.check_economy()?;
@@ -821,6 +822,10 @@ impl Config {
     /// 白值段回答"这件的静态强度对不对"，条件段回答"这件的动态强度能不能定价"。
     /// 两段都能独立失败，报错时才看得清是哪一半坏了——合成一段的话，
     /// "条件不可定价"会被误读成"数值写错"。
+    ///
+    /// # 2026-12-03：`check_rooms` 是与它配套的另一半
+    /// 这一段只回答"20 件本身对不对"，不回答"它们怎么到玩家手里"。
+    /// 后者是 [`Self::check_rooms`]——装备的获取入口在那一边。
     fn check_equipment(&self) -> Result<(), ConfigError> {
         use crate::combat::DamageKindCfg;
         use crate::equipment::GearStatCfg;
@@ -1117,6 +1122,162 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    /// 房型产出与装备获取入口。
+    ///
+    /// # 这一节存在的理由
+    ///
+    /// `docs/18` 第 13 条债务是"装备铸造 / 淬炼：`equipment.ron` 有 6 基础件 +
+    /// 20 成装，无铸造代码"。查到底，根因不是"没写铸造"，
+    /// 是**两处声明从来没被读过**：
+    ///
+    /// - `equipment.ron` 的 `materials[].drops`（哪种房掉哪种基础件）
+    /// - `rooms.ron` 的 `room_types[].grants`（这种房给什么）
+    ///
+    /// 两者都在 RON 里，都不在 Rust 结构里，于是 serde 静默忽略。
+    /// 补了结构之后，这一节负责回答"补得对不对"——它验五件事：
+    ///
+    /// 1. 房型 id 唯一
+    /// 2. `materials[].drops` 里的每个 id 都真实存在（写错 = 那种材质永远不掉）
+    /// 3. `forge_dirs` 等于该材质下的成装数（写多 = 有一个方向是空的）
+    /// 4. 声明了 `Faith` / `ForgeStones` 的房型，`reward` 必须与 `economy.ron` 一致
+    /// 5. 声明了 `BasicGearForge` 的房型，必须真的有材质会在那里掉
+    ///
+    /// 第 4 条抓的是"两个字段都在、只有一个被读"。BOSS 房的
+    /// `reward.forge_stones` 原来是 0 而 `economy.forge_stone.room_rewards.boss`
+    /// 是 150——两处差了整整一整档，而两份配置都没错，只是有一份没人看。
+    fn check_rooms(&self) -> Result<(), ConfigError> {
+        use crate::rooms::GrantCfg;
+        use std::collections::HashSet;
+
+        let mut ids: HashSet<&str> = HashSet::new();
+        for r in &self.rooms.room_types {
+            if !ids.insert(r.id.as_str()) {
+                return Err(ConfigError::Validation(format!(
+                    "房型 id 重复：{}（`materials[].drops` 按 id 引用它，重复后无法定位）",
+                    r.id
+                )));
+            }
+        }
+
+        // ② + ③ 基础件的掉落与铸造方向
+        for m in &self.equipment.materials {
+            for d in &m.drops {
+                if !ids.contains(d.as_str()) {
+                    return Err(ConfigError::Validation(format!(
+                        "{} 的 drops 里有 `{d}`，而 rooms.ron 没有这个房型：\
+                         这种基础件在那类房里永远不会掉，且不会有任何报错",
+                        m.name
+                    )));
+                }
+            }
+            let dirs = self.equipment.forge_targets(&m.id);
+            if dirs.is_empty() {
+                return Err(ConfigError::Validation(format!(
+                    "{} 没有任何成装可铸：拿到它等于拿到一块废铁",
+                    m.name
+                )));
+            }
+            if usize::from(m.forge_dirs) != dirs.len() {
+                return Err(ConfigError::Validation(format!(
+                    "{} 的 forge_dirs 写 {}，而该材质下有 {} 件成装：\
+                     多出来的方向是空的（玩家看得到选项、铸不出东西），\
+                     少写则有一件永远铸不出来",
+                    m.name,
+                    m.forge_dirs,
+                    dirs.len()
+                )));
+            }
+        }
+
+        // ④ 房型奖励与 economy.ron 一致
+        for r in &self.rooms.room_types {
+            if r.grants.contains(&GrantCfg::Faith)
+                && let Some(expect) = self.expected_room_faith(&r.id)
+                && r.reward.faith != expect
+            {
+                return Err(ConfigError::Validation(format!(
+                    "{} 的 reward.faith = {}，而 economy.faith.room_rewards 是 {expect}：\
+                     两个字段都在，只有一个会被读",
+                    r.name, r.reward.faith
+                )));
+            }
+            if r.grants.contains(&GrantCfg::ForgeStones)
+                && let Some(expect) = self.expected_room_stones(&r.id)
+                && r.reward.forge_stones != expect
+            {
+                return Err(ConfigError::Validation(format!(
+                    "{} 的 reward.forge_stones = {}，而 economy.forge_stone.room_rewards 是 {expect}",
+                    r.name, r.reward.forge_stones
+                )));
+            }
+        }
+
+        // ⑤ "给基础件"必须真的接得上掉落表
+        for r in &self.rooms.room_types {
+            if r.grants.contains(&GrantCfg::BasicGearForge)
+                && self.equipment.materials_dropping(&r.id).is_empty()
+            {
+                return Err(ConfigError::Validation(format!(
+                    "{} 声明了 BasicGearForge，而 equipment.ron 里没有任何材质的 drops \
+                     含 `{}`：这个房型说它给基础件，实际什么都不会掉",
+                    r.name, r.id
+                )));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// 某房型按 `economy.ron` 该给多少香火。没有对应项时返回 `None`。
+    fn expected_room_faith(&self, room: &str) -> Option<u32> {
+        let r = &self.economy.faith.room_rewards;
+        match room {
+            "battle" => Some(r.battle),
+            "elite" => Some(r.elite),
+            "boss" => Some(r.boss),
+            _ => None,
+        }
+    }
+
+    /// 某房型按 `economy.ron` 该给多少淬炼石。没有对应项时返回 `None`。
+    ///
+    /// 非战斗房（商店/献祭/神谕）在 economy 里没有淬炼石投放，所以是 `None`——
+    /// `None` 不是"给 0"，是"这一项没有权威来源，不在这条校验里"。
+    fn expected_room_stones(&self, room: &str) -> Option<u32> {
+        let r = &self.economy.forge_stone.room_rewards;
+        match room {
+            "elite" => Some(r.elite),
+            "boss" => Some(r.boss),
+            "event" => Some(r.event_option),
+            _ => None,
+        }
+    }
+
+    /// 当前**声明了但还没有消费者**的 `grants` 种类，按枚举声明顺序去重。
+    ///
+    /// 这不是"统计信息"，是 `docs/18` 债务表的可执行版本：
+    /// `未接线产出清单与债务表对得上` 断言它的内容，于是"实现了一条却没更新
+    /// 债务表"会红——而"实现了却仍被列为未实现"同样会红。
+    ///
+    /// 顺序按 [`GrantCfg::ALL`]，不按房型遍历顺序：后者会让
+    /// "删掉一个房型"也把这条断言弄红，而那次删除与"哪个产出没接线"无关。
+    #[must_use]
+    pub fn unwired_grants(&self) -> Vec<crate::rooms::GrantCfg> {
+        use crate::rooms::GrantCfg;
+        GrantCfg::ALL
+            .iter()
+            .copied()
+            .filter(|g| {
+                !g.is_wired()
+                    && self
+                        .rooms
+                        .room_types
+                        .iter()
+                        .any(|r| r.grants.contains(g))
+            })
+            .collect()
     }
 
     fn check_factions(&self) -> Result<(), ConfigError> {

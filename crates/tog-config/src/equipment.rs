@@ -70,7 +70,94 @@ pub struct MaterialCfg {
     /// 基础值。
     pub base: u32,
     /// 可铸造方向数。
+    ///
+    /// **它必须等于该材质下的成装数**，`check_equipment` 会验。
+    /// 这条不是形式约束：`forge_dirs: 4` 而该材质只有 3 件成装，
+    /// 意味着配置表说"四选一"而玩家只能看到三个选项——
+    /// 少的那一个永远不会出现，也不会有任何报错。
     pub forge_dirs: u8,
+    /// 掉落的房型 id（`rooms.ron` 的 `room_types[].id`）。
+    ///
+    /// # 这个字段曾经是死数据
+    ///
+    /// RON 里六种基础件都认认真真写了 `drops: ["battle", "elite"]`，
+    /// 而 `MaterialCfg` 里没有这一项——serde 默认忽略未知字段，
+    /// 于是它躺了不知道多久，`docs/04 §2` 那张"掉落房间"列
+    /// 一直在描述一件代码不知道的事。
+    ///
+    /// 补建模的唯一理由是：**建模了才可能被校验**。`check_equipment`
+    /// 现在会验每个 id 都真实存在于 `rooms.ron`，写错一个是加载期错误，
+    /// 而不是"这个房型永远不掉东西"。
+    pub drops: Vec<String>,
+}
+
+impl MaterialCfg {
+    /// 这种基础件是否会在 `room` 这种房里掉。
+    #[must_use]
+    pub fn drops_in(&self, room: &str) -> bool {
+        self.drops.iter().any(|r| r == room)
+    }
+}
+
+impl EquipmentFile {
+    /// 某材质能铸出的成装下标，按配置顺序。
+    ///
+    /// 顺序即铸造面板的方向顺序。用配置顺序而不是按 id 排序：
+    /// 陨铁系的四件是按"输出→生存"的意图排的（破军/弑神/斩业/逐日），
+    /// 按 id 排会把这个意图打散。
+    #[must_use]
+    pub fn forge_targets(&self, material: &str) -> Vec<usize> {
+        self.gear
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.material == material)
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// 会在 `room` 这种房里掉落的材质下标。
+    #[must_use]
+    pub fn materials_dropping(&self, room: &str) -> Vec<usize> {
+        self.materials
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.drops_in(room))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// 第 `tier` 阶的配置。越界返回 `None`。
+    #[must_use]
+    pub fn tier_cfg(&self, tier: u8) -> Option<&TierCfg> {
+        self.tiers.iter().find(|t| t.tier == tier)
+    }
+
+    /// 从 `from` 阶升到 `from + 1` 要花多少淬炼石。
+    ///
+    /// 已满阶（或阶位不存在）返回 `None`——**不是 0**。
+    /// 返回 0 会让"已经 T5 了"和"升阶免费"这两件完全不同的事
+    /// 在调用点长得一模一样，而调用点正是决定"能不能点这个按钮"的地方。
+    ///
+    /// # 为什么必须收在这里
+    ///
+    /// 量具（`tools/sim`）有自己的 `tier_cumulative_cost` + 相减，
+    /// 实机若再写一遍"查 `tiers` 找 `cost`"，两边就有两个实现。
+    /// 相减与直取在**当前**配置下恰好相等（`cost` 就是非累计值），
+    /// 但只要有人把 `cost` 改成累计值，量具会静默地贵一倍——
+    /// 而那是一条曲线，跑出来不像错，只像"这一版变难了"。
+    #[must_use]
+    pub fn upgrade_cost(&self, from: u8) -> Option<u32> {
+        if from == 0 || from >= 5 {
+            return None;
+        }
+        self.tier_cfg(from + 1).map(|t| t.cost)
+    }
+
+    /// 满阶是几阶。铸造出来的装备从 T1 起，最多升到这里。
+    #[must_use]
+    pub fn max_tier(&self) -> u8 {
+        self.tiers.iter().map(|t| t.tier).max().unwrap_or(1)
+    }
 }
 
 /// 一条百分比加成。
@@ -449,16 +536,31 @@ pub struct GearSlotsCfg {
 /// 3. 给它挑一件**没人穿且原型相同**的；同原型没货就借第一件没人穿的。
 ///    兜底不是仁慈——`combat.ron` 里某个原型没有装备时，"宁可空着"会让
 ///    自动路径永远少一件，而日志上只会看到"穿得比预期少"，看不出为什么。
+///
+/// # `gear_unavailable` 与 `worn_now` 为什么必须是两个参数
+///
+/// 它们原本是一个：`taken` 里 `true` 的个数被当成"已经穿了几件"。
+/// 装备系统接通后 `taken` 的含义扩成"**未拥有，或已被穿**"——一件装备
+/// 没铸造出来，它同样不可分配。于是 20 件里 17 件未拥有时，
+/// 规则 1 读到"已穿 17 件 ≥ 3"，**当场返回 `None`，一件都不给穿**。
+///
+/// 而失败是静默的：`auto_equip` 只是返回 0，日志上什么都不打；战报里那句
+/// "装备触发 N 次"又在数战技（`with_gear` 的第 0 条永远是 `god.art.trigger()`），
+/// 于是整局看起来一切正常。（2026-12-03 实机第一局：三件都铸了、淬炼石 350、
+/// 一次升阶都没有，查到最后是这里。）
+///
+/// 分开之后，`gear_unavailable` 只回答"这件能不能分配"，
+/// `worn_now` 只回答"全队穿了几件"。两个问题不会再被同一个布尔量回答。
 #[must_use]
 pub fn next_auto_equip(
     god_protos: &[ProtoKeyCfg],
     god_worn: &[u8],
     gear_protos: &[ProtoKeyCfg],
-    gear_taken: &[bool],
+    gear_unavailable: &[bool],
+    worn_now: usize,
     slots: &GearSlotsCfg,
 ) -> Option<(usize, usize)> {
-    let worn = gear_taken.iter().filter(|t| **t).count();
-    if worn >= usize::from(slots.per_team) {
+    if worn_now >= usize::from(slots.per_team) {
         return None;
     }
     // 挑"穿得最少"的那一尊；`god_worn` 比 `god_protos` 短时按 0 算，
@@ -473,9 +575,11 @@ pub fn next_auto_equip(
     let pick = gear_protos
         .iter()
         .enumerate()
-        .find(|(i, p)| !gear_taken.get(*i).copied().unwrap_or(true) && **p == proto)
+        .find(|(i, p)| {
+            !gear_unavailable.get(*i).copied().unwrap_or(true) && **p == proto
+        })
         .map(|(i, _)| i)
-        .or_else(|| gear_taken.iter().position(|t| !t))?;
+        .or_else(|| gear_unavailable.iter().position(|t| !t))?;
     Some((pick, thinnest))
 }
 
@@ -513,9 +617,12 @@ mod tests {
         let mut taken = [false; 4];
         let mut worn = [0u8; 4];
         let mut got = Vec::new();
-        while let Some((g, god)) = next_auto_equip(&gods, &worn, &gears, &taken, &SLOTS) {
+        let mut worn_total = 0usize;
+        while let Some((g, god)) = next_auto_equip(&gods, &worn, &gears, &taken, worn_total, &SLOTS)
+        {
             taken[g] = true;
             worn[god] += 1;
+            worn_total += 1;
             got.push((g, god));
         }
         assert_eq!(got.len(), 3, "全队三件就是三件：{got:?}");
@@ -536,7 +643,7 @@ mod tests {
         let taken = [false; 2];
         // 第一尊已经穿了 1 件
         let worn = [1u8, 0];
-        let (gear, god) = next_auto_equip(&gods, &worn, &gears, &taken, &SLOTS).expect("还有槽");
+        let (gear, god) = next_auto_equip(&gods, &worn, &gears, &taken, 1, &SLOTS).expect("还有槽");
         assert_eq!(god, 1, "第二尊穿得少，该轮到它");
         assert_eq!(gear, 0);
     }
@@ -548,7 +655,7 @@ mod tests {
         let gears = [ProtoKeyCfg::Tank, ProtoKeyCfg::Mage];
         let taken = [false; 2];
         let worn = [0u8; 1];
-        let (gear, _) = next_auto_equip(&gods, &worn, &gears, &taken, &SLOTS).expect("能穿");
+        let (gear, _) = next_auto_equip(&gods, &worn, &gears, &taken, 0, &SLOTS).expect("能穿");
         assert_eq!(gear, 1, "应当挑法师件，而不是库存里第一件坦克件");
     }
 
@@ -564,11 +671,54 @@ mod tests {
         let taken = [false; 2];
         let worn = [1u8];
         assert_eq!(
-            next_auto_equip(&gods, &worn, &gears, &taken, &slots),
+            next_auto_equip(&gods, &worn, &gears, &taken, 1, &slots),
             None,
             "per_god=1 时这尊神已经满了，而队伍里没有第二尊"
         );
     }
+
+    /// 未拥有的装备**不能**被算成"已经穿了几件"。
+    ///
+    /// 这条钉的是 2026-12-03 实机第一局的那个 bug：`taken` 的语义从
+    /// "已被穿"扩成"未拥有或已被穿"之后，规则 1 把 17 件未拥有的装备
+    /// 数成了 17 件已穿，于是 `worn >= per_team` 立刻成立、一件都不给穿。
+    ///
+    /// 断言写成"三件全穿满"而不是"能返回一个 Some"：只断言不返回 `None`
+    /// 的话，一个"永远只给第一件"的实现也能过，而那正是这条 bug 降级之后的样子。
+    #[test]
+    fn 未拥有的装备不算已穿() {
+        // 20 件定义，只有 3 件到手，其余 17 件仍是空气。
+        let mut gears = [ProtoKeyCfg::Warrior; 20];
+        gears[1] = ProtoKeyCfg::Tank;
+        gears[2] = ProtoKeyCfg::Mage;
+        let gods = [
+            ProtoKeyCfg::Warrior,
+            ProtoKeyCfg::Tank,
+            ProtoKeyCfg::Mage,
+        ];
+        let mut unavailable = [true; 20];
+        unavailable[0] = false;
+        unavailable[1] = false;
+        unavailable[2] = false;
+
+        let mut worn = [0u8; 3];
+        let mut worn_total = 0usize;
+        let mut got = Vec::new();
+        while let Some((g, god)) =
+            next_auto_equip(&gods, &worn, &gears, &unavailable, worn_total, &SLOTS)
+        {
+            unavailable[g] = true;
+            worn[god] += 1;
+            worn_total += 1;
+            got.push((g, god));
+        }
+        assert_eq!(got.len(), 3, "三件到手就该穿上三件：{got:?}");
+        assert!(
+            got.iter().any(|(g, _)| *g == 1),
+            "坦克件不该被 17 件空气埋掉：{got:?}"
+        );
+    }
+
 
     /// 引擎口径不含条件：`base_pool` 必须比 `standing_pool` 少掉条件那一份。
     ///

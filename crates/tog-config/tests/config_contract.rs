@@ -2206,3 +2206,82 @@ fn 天赋池排除已拿但保留待实装() {
          而彩档会一张都抽不出来——那等于告诉玩家\"你的升级没了\""
     );
 }
+
+/// 房型产出与装备获取入口必须真的接得上。
+///
+/// # 这条测的是"声明有没有人读"
+///
+/// 补这一节之前，`rooms.ron` 的 `grants` 和 `equipment.ron` 的 `materials[].drops`
+/// 都只是 RON 里的字：结构体里没有对应字段，serde 静默忽略，
+/// 于是"装备零入口"这件事在配置里看起来完全正常——每个房型都写着它给什么。
+///
+/// 所以这里不测数值，测**通路**：每一种材质都必须至少有一个房型会掉它，
+/// 且每一个"给基础件"的房型都必须真的能在掉落表里找到东西。
+#[test]
+fn 每种材质都进得了游戏() {
+    use std::collections::HashSet;
+    let c = config();
+    let rooms: HashSet<&str> = c.rooms.room_types.iter().map(|r| r.id.as_str()).collect();
+
+    for m in &c.equipment.materials {
+        assert!(!m.drops.is_empty(), "{} 没有任何掉落房型", m.name);
+        for d in &m.drops {
+            assert!(
+                rooms.contains(d.as_str()),
+                "{} 的 drops 写着 `{d}`，而 room_types 里没有这个房型",
+                m.name
+            );
+        }
+        let targets = c.equipment.forge_targets(&m.id);
+        assert_eq!(
+            targets.len(),
+            usize::from(m.forge_dirs),
+            "{} 的 forge_dirs = {}，成装却 {} 件",
+            m.name,
+            m.forge_dirs,
+            targets.len()
+        );
+    }
+
+    // 反过来：写了"给基础件"的房型，必须真有材质在那里掉。
+    for r in &c.rooms.room_types {
+        if r.grants.contains(&tog_config::rooms::GrantCfg::BasicGearForge) {
+            assert!(
+                !c.equipment.materials_dropping(&r.id).is_empty(),
+                "{} 声明给基础件，但没有任何材质写它会在这里掉",
+                r.name
+            );
+        }
+    }
+}
+
+/// 未接线的产出清单必须与 `docs/18 §6` 的债务表逐条对得上。
+///
+/// # 为什么用一条硬编码的断言
+///
+/// 这条看起来像"把实现抄了一遍"，但它拦的正是最容易发生的事：
+/// **实现了一条产出，却没更新债务表**，或者反过来——债务表写着"未实现"，
+/// 而代码其实已经接了。两种都会让人按错误的现状做决定。
+///
+/// 白名单变更时这里会红，于是改的人必须同时改 `docs/18 §6` 第 13 条。
+/// 这不是形式主义：`docs/18` 的 21 条断链里有好几条就是"文档说已闭合、
+/// 代码里其实还是死的"。
+#[test]
+fn 未接线产出清单与债务表对得上() {
+    use tog_config::rooms::GrantCfg;
+    let c = config();
+    let got = c.unwired_grants();
+    assert_eq!(
+        got,
+        vec![
+            GrantCfg::AdvancedGear,
+            GrantCfg::CursedGear,
+            GrantCfg::God,
+            GrantCfg::Tag,
+            GrantCfg::BuyWithStamina,
+            GrantCfg::AltarSacrifice,
+            GrantCfg::GodChoice3,
+        ],
+        "未接线产出的清单变了：先确认代码真的接了，再改 docs/18 §6 第 13 条"
+    );
+}

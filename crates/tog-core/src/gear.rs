@@ -396,6 +396,23 @@ impl GearState {
         self.fired.iter().sum()
     }
 
+    /// 从第 `from` 条开始，一共触发了多少次。
+    ///
+    /// # 为什么需要这个"半边求和"
+    ///
+    /// 战报里那句"装备触发 N 次"要数的是**装备**，而玩家的触发器列表
+    /// 下标 0 永远是战技本身（`state.rs` 的 `with_gear`：先 `god.art.trigger()`，
+    /// 再 `extend(gear.triggers_for_god(..))`）。
+    ///
+    /// 用 `total_fired()` 的后果不是数字偏大，是**谎报**：一件装备都没穿上时，
+    /// 战技照样在触发，战报照样写着"装备触发 8 次"——而它恰恰是这个 bug
+    /// 唯一的观测面。2026-12-03 实机第一局就是这样：整局 `total_worn() == 0`，
+    /// 九场战斗每一场都报着 7–11 次"装备触发"。
+    #[must_use]
+    pub fn fired_since(&self, from: usize) -> u32 {
+        self.fired.iter().skip(from).sum()
+    }
+
     /// 记一次触发。
     fn mark(&mut self, index: usize) {
         if let Some(c) = self.fired.get_mut(index) {
@@ -523,6 +540,60 @@ impl GearState {
         }
         out
     }
+}
+
+/// 淬炼阶位把一组白值放大。
+///
+/// `stat_mult` 来自 `equipment.ron` 的 `tiers[].stat_mult`（T1=1.00 … T5=3.40）。
+/// 白值是百分比，所以直接乘——**代价（负值）也一起乘**，
+/// 否则 T5 的 `-15% 生命` 会留在 T1 的量级，等于"越淬炼代价越轻"。
+#[must_use]
+pub fn scale_standing(standing: &[Standing], stat_mult: f32) -> Vec<Standing> {
+    standing
+        .iter()
+        .map(|s| Standing::new(s.stat, s.pct * stat_mult))
+        .collect()
+}
+
+/// 淬炼阶位把一条条件效果放大。
+///
+/// # 只有「增量」被放大，基准值不动
+///
+/// `HitMult(2.25)` 在 `effect_mult = 1.25` 下应当是 ×2.5625（额外那 125% 伤害
+/// 放大四分之一），不是 ×2.8125。后者会把 ×1.0 这个"什么都没加"的基准
+/// 也一起抬起来，于是 T5 的 `effect_mult = 1.80` 会把"每 3 击 ×1.75"
+/// 抬到 ×3.15——而 `HitMult(1.0)` 也会变成 ×1.0，看似无害，
+/// 实际是"所有条件的强度都随阶位漂移，而漂移量与条件本身无关"。
+///
+/// `HealSelf` 与 `Gain` 没有基准（0 就是没有效果），直接乘。
+/// `Dodge` 是布尔量，没有"更强"这回事——T4/T5 的"解锁第二特效"靠的是
+/// 第二条 `cond`，不是把免伤放大。
+#[must_use]
+pub fn scale_burst(burst: Burst, effect_mult: f32) -> Burst {
+    let lift = |increment: f32| increment * effect_mult;
+    match burst {
+        Burst::HitMult(m) => Burst::HitMult(1.0 + lift(m - 1.0)),
+        Burst::Dodge => Burst::Dodge,
+        Burst::HealSelf(p) => Burst::HealSelf(lift(p)),
+        Burst::Gain { stat, value } => Burst::Gain {
+            stat,
+            value: lift(value),
+        },
+    }
+}
+
+/// 一整组触发器按阶位放大。
+///
+/// 与 [`scale_standing`] 成对：两者吃的是同一份 `TierCfg` 的
+/// `stat_mult` 与 `effect_mult`。分成两个函数而不是一个，
+/// 是因为它们的输入类型不同，而"一次返回两样"会让调用方
+/// 每次都要拆一个只在两处用到的元组。
+#[must_use]
+pub fn scale_triggers(triggers: &[GearTrigger], effect_mult: f32) -> Vec<GearTrigger> {
+    triggers
+        .iter()
+        .map(|t| GearTrigger::new(t.when, scale_burst(t.burst, effect_mult)))
+        .collect()
 }
 
 #[cfg(test)]
@@ -858,5 +929,100 @@ mod price_tests {
             DamageKind::Physical,
         );
         assert!(bad.is_none());
+    }
+}
+
+/// 淬炼阶位的缩放：白值按 `stat_mult`，条件按 `effect_mult`。
+///
+/// # 为什么这两条必须分开测
+///
+/// 一个很自然的"优化"是只用 `stat_mult` 缩放一切——那样 T3 的
+/// "每 4 击 ×2.25" 会变成 ×2.69 而不是配置写的 1.25 倍特效。
+/// 数值上只差一点，但 `equipment.ron` 的 `effect_mult` 那一列
+/// 就变成了没人读的装饰，而它的存在意义正是"特效成长慢于属性成长"。
+#[cfg(test)]
+mod tier_tests {
+    use super::*;
+
+    /// 白值按阶位线性放大，**代价也一起放大**。
+    ///
+    /// 不放大代价的话，T5 的「-15% 生命」仍是 T1 的量级，
+    /// 于是高阶装备的负和部分被白值成长甩开——"越淬炼越没有代价"。
+    #[test]
+    fn 白值放大时代价同比例放大() {
+        let pool = [
+            Standing::new(GearStat::Atk, 0.30),
+            Standing::new(GearStat::Hp, -0.15),
+        ];
+        let t3 = scale_standing(&pool, 1.75);
+        assert!((t3[0].pct - 0.525).abs() < 1e-5, "{:?}", t3[0]);
+        assert!(
+            (t3[1].pct + 0.2625).abs() < 1e-5,
+            "代价必须跟着涨：{:?}",
+            t3[1]
+        );
+    }
+
+    /// `HitMult` 只放大增量，不动 ×1.0 的基准。
+    ///
+    /// 这条是本节最容易写错的地方。写成 `m * effect_mult` 时
+    /// `HitMult(2.25) × 1.25 = 2.81`，比正确值高 10%——
+    /// 而所有装备的条件都会同时偏高，且偏高量与 `m` 成正比，
+    /// 于是一件"每 3 击 ×1.75"的低频件会比"每 5 击 ×2.60"的高频件
+    /// 涨得更快，20 件的排序被悄悄改写。
+    #[test]
+    fn 伤害倍率只放大增量() {
+        let got = scale_burst(Burst::HitMult(2.25), 1.25);
+        match got {
+            Burst::HitMult(m) => assert!(
+                (m - 2.5625).abs() < 1e-5,
+                "应当是 1 + (2.25-1)×1.25 = 2.5625，实际 {m}"
+            ),
+            other => panic!("类型变了：{other:?}"),
+        }
+        // 基准点是不动点：×1.0 无论怎么淬炼还是 ×1.0。
+        match scale_burst(Burst::HitMult(1.0), 1.80) {
+            Burst::HitMult(m) => assert!((m - 1.0).abs() < 1e-6, "×1.0 不该被抬到 {m}"),
+            other => panic!("类型变了：{other:?}"),
+        }
+    }
+
+    /// 回血与加属性没有基准，直接乘；免伤是布尔量，阶位不改它。
+    #[test]
+    fn 回血加属性直乘免伤不变() {
+        match scale_burst(Burst::HealSelf(0.20), 1.45) {
+            Burst::HealSelf(p) => assert!((p - 0.29).abs() < 1e-5),
+            other => panic!("类型变了：{other:?}"),
+        }
+        match scale_burst(
+            Burst::Gain {
+                stat: GearStat::Atk,
+                value: 40.0,
+            },
+            1.45,
+        ) {
+            Burst::Gain { value, .. } => assert!((value - 58.0).abs() < 1e-5),
+            other => panic!("类型变了：{other:?}"),
+        }
+        assert_eq!(scale_burst(Burst::Dodge, 1.80), Burst::Dodge);
+    }
+
+    /// 触发器整组缩放时，时机不动、只有效果动。
+    ///
+    /// 时机被一起缩放的后果是 `EveryNthHit(4)` 变成 `EveryNthHit(5)`（截断后），
+    /// 触发变稀——那是"淬炼让装备变弱"，而且不会报错。
+    #[test]
+    fn 触发器整组缩放不动时机() {
+        let ts = [
+            GearTrigger::new(Trigger::EveryNthHit(4), Burst::HitMult(2.0)),
+            GearTrigger::new(Trigger::OnHpBelow(40), Burst::Dodge),
+        ];
+        let t5 = scale_triggers(&ts, 1.80);
+        assert_eq!(t5[0].when, Trigger::EveryNthHit(4));
+        assert_eq!(t5[1].when, Trigger::OnHpBelow(40));
+        match t5[0].burst {
+            Burst::HitMult(m) => assert!((m - 2.8).abs() < 1e-5, "{m}"),
+            other => panic!("类型变了：{other:?}"),
+        }
     }
 }

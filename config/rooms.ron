@@ -26,7 +26,10 @@
             name: "精英房",
             waves: 2,
             decision_type: Some(RiskPricing),
-            grants: [AdvancedGear, ForgeStones],
+            // 基础件是"打穿精英房的实物回报"：`equipment.ron` 的陨铁/神木/雷髓
+            // 三种材质都写了 `drops: [..., "elite"]`，这里必须有一条对应的产出声明，
+            // 否则那三个 `drops` 永远落不了地（2026-12-03 补）。
+            grants: [BasicGearForge, AdvancedGear, ForgeStones],
             reward: (faith: 800, forge_stones: 350, essence_mult: 2.0),
             why_choose: "打穿战力墙、拿质变件",
             miss_out: "缺质变件",
@@ -43,8 +46,13 @@
             name: "BOSS 房",
             waves: 1,
             decision_type: None,
-            grants: [],
-            reward: (faith: 1500, forge_stones: 0, essence_mult: 3.0),
+            // BOSS 不给基础件（它不是"清房间"，是"过墙"），
+            // 但给淬炼石——`economy.forge_stone.room_rewards.boss` 早就写着 150，
+            // 而这一行的 `reward.forge_stones` 是 0。两处对不上就是这份配置
+            // 最典型的一种病：两个字段都在，只有一个被读。
+            // 现在 `check_rooms` 会把两处钉死，写错一处加载期就炸。
+            grants: [ForgeStones],
+            reward: (faith: 1500, forge_stones: 150, essence_mult: 3.0),
             why_choose: "必打的墙，跨过去才能进下一幕",
             miss_out: "无（固定位次，没有不选的余地）",
         ),
@@ -53,7 +61,8 @@
             name: "事件房",
             waves: 0,
             decision_type: Some(Narrative),
-            grants: [God, Tag, CursedGear],
+            // 事件房的 `reward.forge_stones: 150` 对应 `economy.forge_stone.room_rewards.event_option`。
+            grants: [ForgeStones, God, Tag, CursedGear],
             reward: (faith: 0, forge_stones: 150, essence_mult: 1.0),
             why_choose: "构筑分叉",
             miss_out: "阵容单一",

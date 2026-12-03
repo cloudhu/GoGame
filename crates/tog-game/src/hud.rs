@@ -593,6 +593,7 @@ fn hud_dirty(
     roster: Res<Roster>,
     log: Res<BattleLog>,
     gear: Option<Res<GearPool>>,
+    forge: Option<Res<crate::forge::Forge>>,
     session: Option<Res<BattleSession>>,
     run: Option<Res<crate::run::Session>>,
 ) -> bool {
@@ -606,6 +607,7 @@ fn hud_dirty(
         || roster.is_changed()
         || log.is_changed()
         || gear.as_ref().is_some_and(|g| g.is_changed())
+        || forge.as_ref().is_some_and(|f| f.is_changed())
         || session.as_ref().is_some_and(|s| s.is_changed())
         || run.as_ref().is_some_and(|r| r.is_changed())
 }
@@ -627,6 +629,7 @@ fn refresh_hud(
         data,
         roster,
         gear,
+        forge,
         log,
         state,
         phase,
@@ -721,7 +724,18 @@ fn refresh_hud(
     // 装备名跟着神名一起列，每神一行。**不另开一块"装备区"**：
     // 装备的价值是"这尊神变强了多少"，脱离神去单独看一张装备表，
     // 玩家就得自己在脑子里做一次配对——而配对正是他刚才做的决定。
-    let mut team = format!("全队 {}/{}\n", roster.gods.len(), roster.capacity);
+    //
+    // 铸造台那一行放在最前：它回答"我现在能做什么"，而全队名单回答
+    // "我现在有什么"。玩家在整备页的下一步动作（按 F 铸、按 T 升、
+    // 按 G 穿）全都由这一行决定；没有它，F/T/G 三个键只能靠猜。
+    let mut team = format!(
+        "铸造台 {}（拥有 {} 件 · 上身 {} PV）\n全队 {}/{}\n",
+        forge.label(&data),
+        gear.owned_count(),
+        gear.pv_total(&data.config.equipment.pv_by_tier),
+        roster.gods.len(),
+        roster.capacity
+    );
     for (i, g) in roster.gods.iter().enumerate() {
         // 用 ASCII 的 `>` 而不是 `▶`：后者会被系统按彩色 emoji 渲染，在深色面板上很刺眼。
         let mark = if i == roster.selected { ">" } else { " " };
