@@ -41,7 +41,7 @@ use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 
 use crate::board::{BoardShape, GodEntry, PantheonView, Roster};
-use crate::cards::{Card, CardPool, Hand, HandCard, Toast};
+use crate::cards::{Card, CardPool, Hand, HandCard, HandSlot, Toast};
 use crate::data::GameData;
 use crate::deploy::Deploy;
 use crate::run::Session;
@@ -199,8 +199,8 @@ fn prime_awake(
     data: Res<GameData>,
 ) {
     // 起手卡组第一张就是本体，第二张是同名卡——正好用作"最后一手"。
-    let Some(card) = hand.take(0) else {
-        println!("[sim] 手牌是空的，觉醒预置跳过");
+    let Some(HandCard::Hero(card)) = hand.take(0) else {
+        println!("[sim] 手牌第一格不是英雄牌，觉醒预置跳过");
         return;
     };
     let god = entry_of(&card, FIRST_SEAT.0, FIRST_SEAT.1, session.run.level());
@@ -250,7 +250,7 @@ fn prime_full(
     }
     // 手里换成一张不在场上的牌：双击它 = 请求上阵 = 被人口上限拒绝。
     if let Some(card) = pool.by_name("秦明") {
-        hand.slots[0] = Some(card.clone());
+        hand.slots[0] = Some(HandCard::Hero(card.clone()));
     }
     println!(
         "[sim] 满员预置：场上 {} 尊 / 容量 {}，手里是场上没有的牌",
@@ -412,7 +412,7 @@ struct SimScreen<'w, 's> {
     /// 渲染目标（判断 UI 摊在哪个窗口上）。
     targets: Query<'w, 's, &'static RenderTarget>,
     /// 手牌节点（点哪一张）。
-    cards: Query<'w, 's, (&'static ComputedNode, &'static UiGlobalTransform), With<HandCard>>,
+    cards: Query<'w, 's, (&'static ComputedNode, &'static UiGlobalTransform), With<HandSlot>>,
     /// 己方格（点哪一格）。
     tiles: Query<'w, 's, Entity, With<crate::board::CellTile>>,
     /// 开战按钮。

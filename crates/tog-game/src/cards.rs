@@ -37,11 +37,15 @@ use crate::board::Roster;
 use crate::board::pantheon_color;
 use crate::data::GameData;
 use crate::deploy::{DRAG_SLOP, Deploy, DropAt, PlayRequest, cell_at_screen, trace};
+use crate::forge::Forge;
+use crate::gear::GearPool;
 use crate::hud::{INK, INK_DIM, INK_HOT, LINE, PANEL, text_style};
 use crate::pilot::Pilot;
+use crate::run::Session;
 use crate::state::AppState;
 use tog_config::Config;
 use tog_config::combat::{DamageKindCfg, ProtoKeyCfg};
+use tog_config::shop::EffectKind;
 use tog_core::shop::{CardKind, PityCfg, PityStreak, Request, ShopTable, Source};
 
 /// 面板圆角。
@@ -195,6 +199,110 @@ impl CardPool {
     }
 }
 
+/// 一张装备牌。
+///
+/// # 它不复制装备数据，只指向库存里的下标
+///
+/// 卡面要写的名字、适配原型、适配神系，`GearPool` 里那一条全都有。
+/// 存一份副本就等于允许"牌上写着破军、打出来给的是天书"——
+/// 而这种错不会报错，它只会让玩家觉得"我记错了"。
+#[derive(Clone, Debug)]
+pub struct GearCard {
+    /// `GearPool.entries` 的下标。
+    pub idx: usize,
+    /// 装备名（从配置抄一份，只为了不必每次都查库存）。
+    pub name: String,
+    /// 淬炼阶。起手一律 T1：给 T2 等于让开局白送一次淬炼。
+    pub tier: u8,
+    /// 适配原型：卡面要回答"给谁穿"。
+    pub target_proto: ProtoKeyCfg,
+    /// 适配神系（`factions.ron` 的 pantheon id）。
+    pub pantheon: String,
+}
+
+impl GearCard {
+    /// 卡面副行：`战士件 · 儒 · T1`。
+    fn subtitle(&self) -> String {
+        format!(
+            "{}件 · {} · T{}",
+            self.target_proto.name(),
+            self.pantheon,
+            self.tier
+        )
+    }
+}
+
+/// 一张效果牌。**只装已经有落点的那些**（见 `EffectKind`）。
+#[derive(Clone, Debug)]
+pub struct EffectCard {
+    /// 配置 id。
+    pub id: String,
+    /// 中文名。
+    pub name: String,
+    /// 一句话说明（卡面用）。
+    pub desc: String,
+    /// 真正会做的事。
+    pub kind: tog_config::shop::EffectKind,
+}
+
+/// 手牌上的一张牌。四态。
+///
+/// # 为什么不是一个带 `kind` 字段的大结构体
+///
+/// `Card` 有 15 个字段（名字、阵营、原型、战技、阶位……），装备牌要的是
+/// 另一组（指向库存哪一件、适配原型），锦囊**一个字段都不需要**。
+/// 塞进同一个结构体就必须给每一组都写 `Option`，于是"英雄牌没有 idx"
+/// 这种事只能靠 `expect` 或注释保证——而那正是本项目已经推翻过两次的形状
+/// （`PilotEffect` 的 7 个空转变体）。
+///
+/// # 锦囊为什么是 unit 变体
+///
+/// 它不带任何字段，因为"开出什么"由**开的那一刻的玩家等级**决定
+/// （1–2 阶 / 3–4 阶 / 5–6 阶对应三档效果牌）。若在发出时就定死档位，
+/// 玩家攒到 Lv5 才开的锦囊会退化成一张 Lv1 的牌——
+/// 而攒着不开本来就是"策略"，不该被惩罚。
+#[derive(Clone, Debug)]
+pub enum HandCard {
+    /// 英雄牌：上阵或同名转化。
+    Hero(Card),
+    /// 装备牌：打出即到手，并尝试穿给点中的那尊神。
+    Gear(GearCard),
+    /// 锦囊牌：打出翻成一张随机效果牌（同格替换，不消耗手牌位）。
+    Trick,
+    /// 效果牌：打出立即结算。
+    Effect(EffectCard),
+}
+
+impl HandCard {
+    /// 名字。手牌指纹与提示文案共用。
+    pub(crate) fn name(&self) -> &str {
+        match self {
+            Self::Hero(c) => &c.name,
+            Self::Gear(g) => &g.name,
+            Self::Trick => "锦囊",
+            Self::Effect(e) => &e.name,
+        }
+    }
+
+    /// 英雄牌就取出它，其余返回 `None`。
+    pub(crate) fn as_hero(&self) -> Option<&Card> {
+        match self {
+            Self::Hero(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// 这一类牌的名字（提示文案用）。
+    pub(crate) fn kind_label(&self) -> &'static str {
+        match self {
+            Self::Hero(_) => "英雄",
+            Self::Gear(_) => "装备",
+            Self::Trick => "锦囊",
+            Self::Effect(_) => "效果",
+        }
+    }
+}
+
 /// 卡牌栏。固定 `hand_slots` 格，空格用 `None` 表示。
 ///
 /// 存储仍是定长槽位：**槽位是规则，卡面是表现**。玩家看得见的只有手里那几张，
@@ -202,8 +310,8 @@ impl CardPool {
 /// 空槽不上屏（见 [`spawn_hand_row`]），这是表现层的选择，不是规则层的。
 #[derive(Resource)]
 pub struct Hand {
-    /// 槽位。
-    pub slots: Vec<Option<Card>>,
+    /// 槽位。四态见 [`HandCard`]。
+    pub slots: Vec<Option<HandCard>>,
 }
 
 impl Hand {
@@ -212,23 +320,32 @@ impl Hand {
         self.slots.iter().position(Option::is_none)
     }
 
-    /// 手里的实牌，按槽位顺序。
-    pub(crate) fn cards(&self) -> impl Iterator<Item = &Card> {
+    /// 手里的全部牌，按槽位顺序。
+    pub(crate) fn cards(&self) -> impl Iterator<Item = &HandCard> {
         self.slots.iter().filter_map(Option::as_ref)
     }
 
-    /// 已占用的格数。
+    /// 手里的**英雄牌**。
+    ///
+    /// 手牌指纹与"同名转化"都只关心英雄：装备牌同名不该被当成合成，
+    /// 而锦囊连名字都一样（都叫"锦囊"）——把它们的名字放进指纹，
+    /// 会让"打出一张锦囊"看起来像"手里的牌没变"。
+    pub(crate) fn heroes(&self) -> impl Iterator<Item = &Card> {
+        self.cards().filter_map(HandCard::as_hero)
+    }
+
+    /// 已占用的格数（含装备牌与锦囊）。
     pub(crate) fn len(&self) -> usize {
         self.cards().count()
     }
 
     /// 取走某一槽的卡（打出）。
-    pub(crate) fn take(&mut self, slot: usize) -> Option<Card> {
+    pub(crate) fn take(&mut self, slot: usize) -> Option<HandCard> {
         self.slots.get_mut(slot).and_then(Option::take)
     }
 
     /// 放回一张卡（下阵回收）。满时返回 `false`，卡不落地。
-    pub(crate) fn push(&mut self, card: Card) -> bool {
+    pub(crate) fn push(&mut self, card: HandCard) -> bool {
         match self.free_slot() {
             Some(slot) => {
                 self.slots[slot] = Some(card);
@@ -238,10 +355,15 @@ impl Hand {
         }
     }
 
+    /// 能不能再塞一张。给"发牌前先问一句"的地方用，避免先把牌造出来又丢掉。
+    pub(crate) fn has_room(&self) -> bool {
+        self.free_slot().is_some()
+    }
+
     /// 手牌的内容指纹。变了才重建卡面。
     fn signature(&self) -> String {
         self.cards()
-            .map(|c| c.name.as_str())
+            .map(|c| format!("{}:{}", c.kind_label(), c.name()))
             .collect::<Vec<_>>()
             .join("|")
     }
@@ -390,7 +512,7 @@ struct HandRoot;
 /// 带槽位索引：点击要回写"哪一格被选中"，而卡面是按实牌顺序铺的，
 /// 中间可能有空槽，不能用铺排序号当槽位。
 #[derive(Component)]
-pub(crate) struct HandCard(usize);
+pub(crate) struct HandSlot(usize);
 
 /// 卡牌的"未选中"描边色。
 ///
@@ -456,7 +578,7 @@ struct CardNodes<'w, 's> {
     /// 商店候选行的根节点。
     shop_row: Query<'w, 's, Entity, With<ShopRow>>,
     /// 已生成的手牌实体（重建时要删）。
-    hand_cards: Query<'w, 's, Entity, With<HandCard>>,
+    hand_cards: Query<'w, 's, Entity, With<HandSlot>>,
     /// 已生成的候选实体（重建时要删）。
     offer_cards: Query<'w, 's, Entity, With<OfferBg>>,
     /// 商店面板根节点（显隐）。
@@ -500,6 +622,7 @@ impl Plugin for CardPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(PreStartup, init_cards)
             .init_resource::<UiSig>()
+            .add_message::<SpecialPlay>()
             .add_systems(Startup, setup_card_ui)
             .add_systems(
                 Update,
@@ -509,6 +632,18 @@ impl Plugin for CardPlugin {
                     // `configure_sets(Update, (Derive, Input).chain())` 统一声明。
                     card_hotkeys.in_set(crate::state::SimSet::Input),
                     buy_pilot_xp.in_set(crate::state::SimSet::Input),
+                    // 非英雄牌的结算与买卡同一个时序：都在 `Input` 组、
+                    // 都在 `refresh_card_ui` 之前，于是"牌用掉了"与
+                    // "手牌栏重画"在同一帧里成立。
+                    // 放到 `Derive` 组会让手牌栏晚一帧更新——玩家看到
+                    // 那张牌还在原地闪一下，然后消失。
+                    resolve_special_plays.in_set(crate::state::SimSet::Input),
+                    // 自动局里没人点牌，所以非英雄牌要靠这一条自动用掉。
+                    // 排在结算之前（同一组内靠插入顺序）——不保证也只是一帧的事。
+                    auto_use_special.in_set(crate::state::SimSet::Input),
+                    // 起手没有英雄牌，自动局必须先买人才能开战。
+                    // 与布阵共用 `TOG_AUTO_DEPLOY`：能自动布阵的人才谈得上自动买牌。
+                    auto_buy.in_set(crate::state::SimSet::Input),
                     sync_talent_effects.in_set(crate::state::SimSet::Derive),
                     sync_roster_capacity.in_set(crate::state::SimSet::Derive),
                     refresh_card_ui,
@@ -540,7 +675,7 @@ impl Plugin for CardPlugin {
 /// # 为什么抽成函数
 /// 开局与"重开一局"必须填出**一模一样**的手牌。两份实现迟早分叉，
 /// 而分叉的症状是"第二局起手比第一局少一张"，第一次遇到会以为是随机。
-fn fill_start_deck(config: &Config, pool: &[Card], slots: &mut [Option<Card>]) {
+fn fill_start_deck(config: &Config, pool: &[Card], slots: &mut [Option<HandCard>]) {
     slots.fill(None);
     let mut written = 0usize;
     for item in &config.shop.start_deck {
@@ -573,26 +708,114 @@ fn fill_start_deck(config: &Config, pool: &[Card], slots: &mut [Option<Card>]) {
             .unwrap_or_else(|| panic!("卡池里没有 {name}"));
         for _ in 0..item.count {
             if written < slots.len() {
-                slots[written] = Some(card.clone());
+                slots[written] = Some(HandCard::Hero(card.clone()));
                 written += 1;
             }
         }
     }
+    // 装备牌接在英雄牌后面。两者是并列的（`shop.ron` 的 `start_gear`
+    // 与 `start_deck`），不是互斥——"三件装备 + 一对同名"这种开局
+    // 下一轮很可能想试，所以顺序写死成"先英雄后装备"，不按需穿插。
+    let rest = written.min(slots.len());
+    fill_start_gear(config, &mut slots[rest..]);
+}
+
+/// 往手牌里塞 `start_gear` 张随机装备牌，返回实际塞进去的张数。
+///
+/// # 为什么要"随机"却又是确定性的
+///
+/// 种子写死（与 `Shop::run_seed` 同一个值），因为本项目所有卡面相关的截图
+/// 与量具读数都要求**可复现**：同一份配置跑两次必须给出同一手牌。
+/// "随机"在这里的意思是"不由配置逐项指定"，不是"每次不一样"。
+///
+/// # 为什么按原型轮转挑
+///
+/// 三件都挑成战士件时，玩家买到的是三个法师就一件都穿不上——
+/// 而卡面确实写着"战士件"，于是这局看起来像"运气差"，
+/// 而不是"开局自己发了一手用不了的牌"。
+/// 先保证每个原型各来一件，剩下的名额再补第二件同原型。
+fn fill_start_gear(config: &Config, slots: &mut [Option<HandCard>]) -> usize {
+    let gears = &config.equipment.gear;
+    let want = usize::from(config.shop.start_gear);
+    if want == 0 || gears.is_empty() || slots.is_empty() {
+        return 0;
+    }
+
+    // 确定性顺序：按下标做一次 splitmix，再排序。等价于"用固定种子洗牌"，
+    // 但不引入 `rand` 依赖——本仓库的确定性约束不允许一个全局 RNG 进来。
+    let mut order: Vec<usize> = (0..gears.len()).collect();
+    order.sort_by_key(|i| split_mix(0x5EED_0C0F_FEE1_D00D ^ (*i as u64)));
+
+    let mut picked: Vec<usize> = Vec::new();
+    let mut seen_proto: Vec<ProtoKeyCfg> = Vec::new();
+    // 两轮：第一轮"每种原型各一件"，第二轮"补满"。
+    // 只写第一轮的话，原型比 `want` 少时才够；只写第二轮的话，
+    // 前两件可能是同一原型——而"轮到第三件才穿得上"正是要避免的那种开局。
+    for pass in 0..2 {
+        for &i in &order {
+            if picked.len() >= want {
+                break;
+            }
+            // 第二轮从同一个 `order` 重头扫，**必须跳过第一轮已经拿过的下标**：
+            // 否则原型比 `want` 少时（现在 20 件只有 5 个原型，`start_gear`
+            // 一改到 6 就会撞上）第二轮的 `order[0]` 会把自己再发一次，
+            // 玩家手里于是有两张指向同一件库存的牌——第二张永远穿不上，
+            // 而一张"点了没反应"的牌比少发一张更难查。
+            if picked.contains(&i) {
+                continue;
+            }
+            if pass == 0 && seen_proto.contains(&gears[i].target_proto) {
+                continue;
+            }
+            seen_proto.push(gears[i].target_proto);
+            picked.push(i);
+        }
+    }
+
+    let n = picked.len().min(slots.len());
+    for (k, idx) in picked.into_iter().take(n).enumerate() {
+        let g = &gears[idx];
+        slots[k] = Some(HandCard::Gear(GearCard {
+            idx,
+            name: g.name.clone(),
+            // 一律 T1：起手给 T2 等于白送一次淬炼，
+            // 而"精英房值不值得打"（第一局装备层唯一的决策）会被这件事冲掉。
+            tier: 1,
+            target_proto: g.target_proto,
+            pantheon: g.pantheon.clone(),
+        }));
+    }
+    n
+}
+
+/// 一次 splitmix64。只用来把下标打散成可复现的伪随机序。
+fn split_mix(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
 }
 
 /// 重开一局：手牌回到起手卡组、体力回到起手值、商店重新开张。
 ///
 /// 抽出来而不是在 `state.rs` 里重写一遍：这三件事的判据都在本模块，
 /// 重写就意味着"重开后的商店"和"开局第一家店"用的是两套算法。
+///
+/// 体力要过 `pilot`（棋手的起手/每回合修正）：在这里再抄一遍 `cfg.start`
+/// 会让第二局起手忽然变成"没有棋手"的那一档——而症状只在重开之后出现，
+/// 第一局永远是正常的。
 pub(crate) fn reset_run_start(
     config: &Config,
     pool: &CardPool,
     hand: &mut Hand,
     stamina: &mut Stamina,
     shop: &mut Shop,
+    pilot: &Pilot,
 ) {
     fill_start_deck(config, &pool.0, &mut hand.slots);
-    stamina.current = config.economy.stamina.start;
+    stamina.current = pilot.stamina_start(config);
+    stamina.per_turn = pilot.stamina_per_turn(config);
     shop.turn = 0;
     shop.reroll_count = 0;
     shop.held.clear();
@@ -605,7 +828,11 @@ pub(crate) fn reset_run_start(
 }
 
 /// 从配置建卡池、手牌、商店、体力。
-fn init_cards(mut commands: Commands, data: Res<GameData>) {
+///
+/// 要读 `Pilot`：体力两条腿（起手、每回合恢复）都有棋手修正。
+/// 这个资源由 `main` 在构建 App 时插入，早于一切系统，所以 `Startup` 读得到——
+/// 与 `build_roster` 曾经读不到的那个坑不同（见函数尾部的注释）。
+fn init_cards(mut commands: Commands, data: Res<GameData>, pilot: Res<crate::pilot::Pilot>) {
     let cfg = data.config.economy.stamina;
     let factions = &data.config.factions;
 
@@ -706,7 +933,7 @@ fn init_cards(mut commands: Commands, data: Res<GameData>) {
     if let Ok(n) = std::env::var("TOG_DEMO_HAND") {
         let n = n.parse::<usize>().unwrap_or(0).min(slots.len());
         for (i, slot) in slots.iter_mut().enumerate().take(n) {
-            *slot = pool.get(i % pool.len().max(1)).cloned();
+            *slot = pool.get(i % pool.len().max(1)).cloned().map(HandCard::Hero);
         }
     }
 
@@ -714,10 +941,20 @@ fn init_cards(mut commands: Commands, data: Res<GameData>) {
     commands.insert_resource(CardPool(pool));
     commands.insert_resource(Hand { slots });
     commands.insert_resource(shop);
+    // 体力两条腿都过棋手：起手与每回合恢复。此前它们直接抄 `economy.ron`，
+    // 于是祭司的 `StaminaStart(3)`/`StaminaPerTurn(1)` 与守炉人的
+    // `StaminaStart(-4)` 一条都没落地——四位棋手里有两位的代价或收益
+    // 只在配置文件里存在（`docs/18 §6.19`）。
+    //
+    // 这里存的是**已经算过棋手修正**的值，不是基数：`Stamina` 是玩法侧
+    // 唯一的体力真源，HUD、买牌、买经验、升阶全部读它。存基数再在每个读点
+    // 加修正，就会出现"HUD 显示 4、买牌判定按 8"这种各算一遍的分叉。
+    let start = pilot.stamina_start(&data.config);
+    let per_turn = pilot.stamina_per_turn(&data.config);
     commands.insert_resource(Stamina {
-        current: cfg.start,
+        current: start,
         max: cfg.max,
-        per_turn: cfg.per_turn,
+        per_turn,
         reroll_cost: cfg.reroll_cost,
     });
     // `Pilot` 不在这里插：它由 `main` 在构建 App 时插入，早于一切系统。
@@ -728,8 +965,22 @@ fn init_cards(mut commands: Commands, data: Res<GameData>) {
 
     println!(
         "卡牌：池 {pool_len} 张 / 手牌 {}/{} / 体力 {}/{}（每回合 +{}）",
-        hand_count, cfg.hand_slots, cfg.start, cfg.max, cfg.per_turn
+        hand_count, cfg.hand_slots, start, cfg.max, per_turn
     );
+    // 只在真的被改过时报一行。默认棋手（苦修者）不碰体力，所以无头日志
+    // 与接棋手之前**一字不差**——那是"基线没动"这句话的唯一证据。
+    // 换成守炉人时这一行会把两个数并排写出来：不写基数的话，
+    // 读日志的人会以为 `economy.ron` 里写的是 4。
+    if start != cfg.start || per_turn != cfg.per_turn {
+        println!(
+            "棋手·{}：起手体力 {} → {}、每回合 {} → {}（基值 → 实际）",
+            pilot.name(&data.config),
+            cfg.start,
+            start,
+            cfg.per_turn,
+            per_turn
+        );
+    }
 }
 
 /// `Core` / `Support` / `Tactic` → 中文。配置用英文枚举，界面上不该出现英文。
@@ -1017,7 +1268,7 @@ fn buy(shop: &mut Shop, hand: &mut Hand, stamina: &mut Stamina, toast: &mut Toas
         return;
     }
     stamina.current -= card.cost;
-    hand.slots[slot] = Some(card.clone());
+    hand.slots[slot] = Some(HandCard::Hero(card.clone()));
     shop.offers[index] = None;
     // 持有数按"买过几张"记，不按"手里几张"记：下阵回手牌、单位阵亡都不减，
     // 因为上限防的是"把同一尊神抽到 8 张堆等级"，而它是否在场与此无关
@@ -1327,6 +1578,133 @@ fn hand_step(n: usize, w: f32) -> f32 {
     }
 }
 
+/// 非英雄牌的三条色。
+///
+/// 刻意与英雄牌的"阵营色"分开：手牌栏里英雄用五行色，非英雄用这三色，
+/// 一眼就能分出"这张是上阵的"和"这张是用掉的"。
+/// 三者都取低饱和——它们不该盖过阵营色的存在感。
+const GEAR_TINT: Color = Color::srgb(0.56, 0.78, 0.94);
+const TRICK_TINT: Color = Color::srgb(0.95, 0.80, 0.46);
+const EFFECT_TINT: Color = Color::srgb(0.78, 0.64, 0.96);
+
+/// 画一张非英雄牌（装备 / 锦囊 / 效果），返回根实体。
+///
+/// # 为什么版式比英雄牌少三段
+///
+/// 不是省事。英雄牌那四段（立绘水印、名字、词条、战技）全在回答"它是谁"；
+/// 而这三类牌只有一个动作：穿上 / 打开 / 生效。给装备牌也摆一块立绘占位，
+/// 手牌栏里三种牌看起来就都是"某个角色"，而它们的用法完全不同——
+/// 这正是玩家第一局最容易误会的地方（把装备牌当英雄打出去）。
+fn spawn_plain_card(
+    commands: &mut Commands,
+    card: &HandCard,
+    w: f32,
+    margin_left: f32,
+    selected: bool,
+) -> Entity {
+    let m = CardMetrics::of(w);
+    let (label, accent, title, sub) = match card {
+        HandCard::Gear(g) => ("装备", GEAR_TINT, g.name.clone(), g.subtitle()),
+        HandCard::Trick => (
+            "锦囊",
+            TRICK_TINT,
+            "锦囊".to_string(),
+            "打开：得 1 张效果牌".to_string(),
+        ),
+        HandCard::Effect(e) => ("效果", EFFECT_TINT, e.name.clone(), e.desc.clone()),
+        // 英雄牌不走这里。返回一个空的根，调用方拿到的仍是一个合法实体——
+        // 比 panic 好：手牌栏是每帧都可能重建的表现层，不该因为一张牌
+        // 走错分支就把整个窗口带走。
+        HandCard::Hero(_) => (
+            "英雄",
+            accent_of_hero(card),
+            card.name().to_string(),
+            String::new(),
+        ),
+    };
+
+    let root = commands
+        .spawn((
+            Node {
+                width: Val::Px(m.w),
+                height: Val::Px(m.h),
+                margin: UiRect::left(Val::Px(margin_left)),
+                flex_direction: FlexDirection::Column,
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                row_gap: Val::Px(w * 0.03),
+                padding: UiRect::all(Val::Px(w * 0.04)),
+                border: UiRect::all(Val::Px(if selected { 2.0 } else { 1.0 })),
+                border_radius: BorderRadius::all(Val::Px(7.0)),
+                ..default()
+            },
+            BackgroundColor(CARD_BG),
+            BorderColor::all(if selected { INK_HOT } else { accent }),
+            CardBorder(accent),
+            Pickable::default(),
+        ))
+        .id();
+
+    // ① 类型标签。它比名字更靠上，因为"这是什么"比"它叫什么"重要——
+    //    第一局的玩家还不认识任何一件装备的名字。
+    commands.spawn((
+        Text::new(label),
+        text_style(m.body * 0.95, accent),
+        Pickable::IGNORE,
+        ChildOf(root),
+    ));
+
+    // ② 名字。
+    commands.spawn((
+        Text::new(title),
+        text_style(m.name, CARD_NAME),
+        Pickable::IGNORE,
+        ChildOf(root),
+    ));
+
+    // ③ 副行。限宽 + 居中，长说明会自己折行——不限宽的话
+    //    "立即获得 1 件 T4 成装"会撑出卡面，压到隔壁那张牌上。
+    let line = commands
+        .spawn((
+            Node {
+                width: Val::Percent(100.0),
+                justify_content: JustifyContent::Center,
+                ..default()
+            },
+            Pickable::IGNORE,
+            ChildOf(root),
+        ))
+        .id();
+    commands.spawn((
+        Text::new(sub),
+        text_style(m.body * 0.85, INK_DIM),
+        TextLayout::new(Justify::Center, bevy::text::LineBreak::WordBoundary),
+        Pickable::IGNORE,
+        ChildOf(line),
+    ));
+
+    root
+}
+
+/// 英雄牌用它的阵营色（非英雄分支不该用到，兜底成中性色）。
+fn accent_of_hero(card: &HandCard) -> Color {
+    card.as_hero().map_or(LINE, |c| shade(c.color, 0.95))
+}
+
+/// 手牌栏里的一张卡：按类型分流到两套版式。
+fn spawn_hand_card(
+    commands: &mut Commands,
+    card: &HandCard,
+    w: f32,
+    margin_left: f32,
+    selected: bool,
+) -> Entity {
+    match card {
+        HandCard::Hero(c) => spawn_card(commands, c, w, true, margin_left, None, selected),
+        other => spawn_plain_card(commands, other, w, margin_left, selected),
+    }
+}
+
 /// 把当前手牌铺进栏里。调用前必须先清掉旧的卡（见 [`refresh_card_ui`]）。
 fn fill_hand(commands: &mut Commands, root: Entity, hand: &Hand, selected: Option<usize>) {
     let n = hand.len();
@@ -1349,20 +1727,12 @@ fn fill_hand(commands: &mut Commands, root: Entity, hand: &Hand, selected: Optio
         // 折叠的落地方式是**负外边距**，不是把卡缩小：
         // 卡宽一致，字就不会一张大一张小；叠起来只压住右缘，名字仍然露着。
         let margin = if shown == 0 { 0.0 } else { step - HAND_CARD_W };
-        let card_e = spawn_card(
-            commands,
-            card,
-            HAND_CARD_W,
-            true,
-            margin,
-            None,
-            selected == Some(slot),
-        );
+        let card_e = spawn_hand_card(commands, card, HAND_CARD_W, margin, selected == Some(slot));
         commands
             .entity(card_e)
             .insert((
                 ChildOf(root),
-                HandCard(slot),
+                HandSlot(slot),
                 // 拖拽跟手用 `UiTransform::translation`，不改 `Node` 的 left/top：
                 // 那会让这张卡脱离 flex 流，兄弟卡当场重新排位，
                 // 拖到一半整行"哗"地散开。
@@ -1665,6 +2035,332 @@ fn card_hotkeys(
     }
 }
 
+/// 自动路径：手牌里没有英雄牌时，买一张买得起的。
+///
+/// # 为什么这条直到 2026-12-03 才需要
+///
+/// 起手从"四张英雄牌"改成"三张装备牌"之前，自动局第一波就有牌可打，
+/// **商店链路在自动局里一次都没被走过**。现在开局是空阵容：
+/// 没有这条，`auto_advance` 会一秒一秒地重试开战，每一次都被
+/// "先把手牌打到场上"挡回来——日志上只剩一行停在原地，跑一夜也出不了第一波。
+///
+/// # 为什么判据是"手里有没有英雄牌"
+///
+/// 买牌在这套经济里只有一个动机：凑阵容。手里已经有英雄还继续买，
+/// 会在第 1 波之前把体力花光，而场上还是空的。
+/// 装备牌与锦囊**不参与**这个判断：它们占同一条手牌格，但不能开战——
+/// "手里有装备"不等于"不用买人"。
+///
+/// # 买哪一张：同名同形态优先（2026-12-03 第二次返工）
+///
+/// 第一版买"货架上第一张买得起的"，跑完整局之后发现日志里**一行锦囊都没有**——
+/// 它永远在补新面孔，从不买同名，于是合成一次也不发生，
+/// "每 3 次合成换一张锦囊"这条规则在唯一的全自动路径上一次都没被走到。
+/// 换成"场上已有的同名优先"之后，自动局才真的会去合成。
+fn auto_buy(
+    state: Res<State<AppState>>,
+    mut hand: ResMut<Hand>,
+    mut shop: ResMut<Shop>,
+    roster: Res<Roster>,
+    mut stamina: ResMut<Stamina>,
+    mut toast: ResMut<Toast>,
+) {
+    if !crate::flags::get().auto_deploy || *state.get() != AppState::Ready {
+        return;
+    }
+    if !hand.has_room() {
+        // 手牌满时 `buy` 每帧都会拒绝并弹一条提示——自动局里那是每秒几十条
+        // 同一条 toast。这里挡一下，顺带让"手牌满"这件事在自动路径上是静默的。
+        return;
+    }
+    // 判据全在 [`auto_buy_pick`] 里：它是纯函数，三局返工踩出来的四条规则
+    // 都钉在那一处，改动不用重跑一整局才知道有没有走反。
+    let want_new = hand.heroes().next().is_none() && roster.has_room();
+    let Some(index) = auto_buy_pick(&shop.offers, &roster.gods, stamina.current, want_new) else {
+        return;
+    };
+    buy(&mut shop, &mut hand, &mut stamina, &mut toast, index);
+}
+
+/// 自动购买挑哪一张：**同名同形态、未觉醒的优先**，否则才买"买得起的第一张"。
+///
+/// # 为什么抽成纯函数
+///
+/// 这段判据在三局全自动局里改过三次，每一次的症状都长得一样——
+/// **日志里一行「锦囊」都没有**——而原因分别是"从来不买同名"、
+/// "人口满了连同名都不买"、"买来的新面孔把手牌塞死"。
+/// 留在系统里就只能靠跑一整局（8 分钟）来验证，抽出来之后是几条 `assert`。
+///
+/// # 四条规则
+///
+/// 1. **同名 + 同形态**：`merge_if_present` 只按名字找，然后 `play_card`
+///    用"同名但不是同一形态"把它退回来——买了也是白花 3 点体力。
+/// 2. **未觉醒**：觉醒后那张同名卡不再生效（"已觉醒：这张同名卡不再生效"），
+///    买进来就是一张永远打不出去的牌，而它会一直占着手牌格。
+/// 3. **买得起**：价格统一 3 点，但仍然读 `cost`，因为分档定价迟早会来。
+/// 4. **新面孔只在 `want_new` 时买**：手里有英雄（还没出去）或人口已满
+///    （打不出去）时，买新牌等于往手牌里塞一张永远用不上的东西。
+///    实测有一次 20 波只成交 8 笔、手牌 8 格在第 12 波前后封死——
+///    连"同名可合"的机会也一起封掉了。**同名卡不受这条限制**：
+///    它不需要空位，而人口满的时候合成恰好是唯一还能做的事。
+fn auto_buy_pick(
+    offers: &[Option<Card>],
+    gods: &[crate::board::GodEntry],
+    budget: u32,
+    want_new: bool,
+) -> Option<usize> {
+    let affordable = |c: &Card| c.cost <= budget;
+    let dup = offers.iter().position(|o| {
+        o.as_ref().is_some_and(|c| {
+            affordable(c)
+                && gods
+                    .iter()
+                    .any(|g| g.name == c.name && g.proto == c.proto && !g.awake)
+        })
+    });
+    if dup.is_some() {
+        return dup;
+    }
+    if !want_new {
+        return None;
+    }
+    // 挑"第一张"而不是"最便宜的"：货架只有 3 格、价格统一，
+    // 挑法在这里没有区别；而"最便宜"会因为价格将来分档而多一条要维护的规则。
+    offers
+        .iter()
+        .position(|o| o.as_ref().is_some_and(&affordable))
+}
+
+/// 自动路径：把手牌里的非英雄牌用掉。
+///
+/// # 没有它会怎样
+///
+/// `auto_deploy` 只挑英雄牌（`next_deployable`），永远不会点装备牌。
+/// 起手那三张装备牌于是躺在手里占满三格，而且**永远不会被用掉**——
+/// 自动局正是本项目唯一能跑完整局的地方，症状就是"装备牌在日志里
+/// 一次都不出现，而玩家一上手就能用"。
+/// 与薪火接线、助燃接线是同一个形状：量的和玩的是两个游戏。
+///
+/// # 为什么不需要节流
+///
+/// 每帧只发一条，而结算会把那张牌消耗掉。三张牌 = 三帧。
+/// 加一个 0.6 秒计时器只会让"装备什么时候上身"变成一件要读代码才知道的事。
+fn auto_use_special(
+    state: Res<State<AppState>>,
+    hand: Res<Hand>,
+    mut special: MessageWriter<SpecialPlay>,
+) {
+    if !crate::flags::get().auto_deploy || *state.get() != AppState::Ready {
+        return;
+    }
+    let Some(slot) = hand
+        .slots
+        .iter()
+        .position(|s| s.as_ref().is_some_and(|c| c.as_hero().is_none()))
+    else {
+        return;
+    };
+    special.write(SpecialPlay { slot });
+}
+
+/// 一次「非英雄牌」的使用请求。
+///
+/// # 为什么用消息，而不是在点击 observer 里直接结算
+///
+/// 结算要改 `GearPool` / `Forge` / `Session` / `Stamina` 四个资源，而 observer
+/// 的参数表就是系统参数表——把五个 `ResMut` 塞进三个 observer（单击、拖拽结束、
+/// 双击）等于同一份依赖抄三遍，且每一次都可能少抄一个。
+/// 转发成消息之后，三个入口只负责"认出这是非英雄牌"，结算只有一份。
+#[derive(Message)]
+pub(crate) struct SpecialPlay {
+    /// 手牌槽位。
+    pub slot: usize,
+}
+
+/// 效果牌档位 → 玩家等级（1–2 阶 / 3–4 阶 / 5–6 阶，见 `EffectCardCfg::rank_range`）。
+///
+/// 单独一个函数而不是在开奖处内联：档位边界一变，这里与配置的
+/// `bracket` 语义必须同时改，写在一起才有机会被下一个人看见。
+fn trick_bracket(level: u8) -> u8 {
+    if level <= 2 {
+        1
+    } else if level <= 4 {
+        2
+    } else {
+        3
+    }
+}
+
+/// 结算非英雄牌：装备到手、锦囊打开、效果生效。
+///
+/// # 形参多的理由
+///
+/// 它确实要动四样东西，而这四样的语义本来就不在一处（装备在 `gear`、
+/// 石料在 `forge`、局进度在 `session`、体力在自己那一份）。
+/// 收进一个 `SystemParam` 只是把同样四行挪到别处，外加一层要单独维护的样板；
+/// 而这里没有第二个系统会用同一组依赖，聚合起来没人受益。
+#[allow(clippy::too_many_arguments)]
+fn resolve_special_plays(
+    mut requests: MessageReader<SpecialPlay>,
+    state: Res<State<AppState>>,
+    data: Res<GameData>,
+    pool: Res<CardPool>,
+    roster: Res<Roster>,
+    pilot: Res<Pilot>,
+    mut hand: ResMut<Hand>,
+    mut gear: ResMut<GearPool>,
+    mut forge: ResMut<Forge>,
+    mut session: ResMut<Session>,
+    mut stamina: ResMut<Stamina>,
+    mut deploy: ResMut<Deploy>,
+    mut toast: ResMut<Toast>,
+) {
+    // 不在整备阶段就把队列读空：留着的话，下一轮整备会突然生效一张牌，
+    // 玩家看到的是"我什么都没点，怎么多了件装备"。
+    if *state.get() != AppState::Ready {
+        requests.clear();
+        return;
+    }
+    let slots_cfg = &data.config.equipment.slots;
+    let tiers = &data.config.equipment.tiers;
+
+    for req in requests.read() {
+        let Some(card) = hand.take(req.slot) else {
+            continue;
+        };
+        match card {
+            // 英雄牌不该走这条路。**放回去**，不吞掉——吞掉就是一张牌
+            // 凭空消失，而玩家只记得自己点过它。
+            HandCard::Hero(c) => {
+                hand.slots[req.slot] = Some(HandCard::Hero(c));
+            }
+            HandCard::Gear(g) => {
+                if gear.grant(g.idx, g.tier, tiers) {
+                    let worn = gear.auto_equip(&roster, slots_cfg, usize::from(slots_cfg.per_team));
+                    toast.show(format!("{} 到手 · 全队已穿 {worn} 件", g.name));
+                } else {
+                    // 同一件被发了两次（两张牌指向同一个 idx）。不报错，
+                    // 说清楚下一步就行——按 G 能换人穿。
+                    toast.warn(format!("{} 已经在库里，按 G 换人穿", g.name));
+                }
+            }
+            HandCard::Trick => {
+                // 档位取**打开这一刻**的棋手等级，不是发出那一刻。
+                // 攒到 Lv5 才开的锦囊不该退化成一张 Lv1 的牌——
+                // "攒着不开"本来就是策略，不该被惩罚。
+                let bracket = trick_bracket(pilot.level());
+                let picks: Vec<_> = data.config.shop.live_effects_of(bracket).collect();
+                let roll = deploy.next_rand();
+                let picked = if picks.is_empty() {
+                    None
+                } else {
+                    picks.get((roll % picks.len() as u64) as usize).copied()
+                };
+                let Some(cfg) = picked else {
+                    // `check_shop` 保证每档至少一张，走到这里说明校验被绕过了。
+                    // 把锦囊**放回去**：烧掉它等于"这张牌神秘消失"。
+                    hand.slots[req.slot] = Some(HandCard::Trick);
+                    toast.warn("这一档没有可用的效果牌（check_shop 本应拦住）");
+                    continue;
+                };
+                let Some(kind) = cfg.effect else {
+                    hand.slots[req.slot] = Some(HandCard::Trick);
+                    toast.warn("这张效果牌还没有落点");
+                    continue;
+                };
+                toast.show(format!("锦囊开出一张：{}（{}）", cfg.name, cfg.desc));
+                // 同格替换：锦囊占了这一格，打开后效果牌**还在这一格**。
+                // 换成"打开后腾出一格"的话，玩家会看到手牌栏抖一下，
+                // 而他要的东西没有出现在原处。
+                hand.slots[req.slot] = Some(HandCard::Effect(EffectCard {
+                    id: cfg.id.clone(),
+                    name: cfg.name.clone(),
+                    desc: cfg.desc.clone(),
+                    kind,
+                }));
+            }
+            HandCard::Effect(e) => {
+                let line = match e.kind {
+                    EffectKind::Faith(n) => {
+                        session.run.add_faith(u64::from(n));
+                        format!("香火 +{n}")
+                    }
+                    EffectKind::Stone(n) => {
+                        forge.stones = forge.stones.saturating_add(u32::from(n));
+                        format!("淬炼石 +{n}（现 {} 块）", forge.stones)
+                    }
+                    // **不夹上限**：超上限是一次性窗口，夹住等于
+                    // "说好给 6 点，实际只到 2 点"，而且不报错。
+                    EffectKind::Stamina(n) => {
+                        stamina.current = stamina.current.saturating_add(n);
+                        format!("体力 +{n}（现 {}/{}）", stamina.current, stamina.max)
+                    }
+                    EffectKind::HandSlot(n) => {
+                        for _ in 0..n {
+                            hand.slots.push(None);
+                        }
+                        format!("手牌槽 +{n}（现 {} 格）", hand.slots.len())
+                    }
+                    EffectKind::Gear(tier) => {
+                        let roll = deploy.next_rand();
+                        let free: Vec<usize> = gear
+                            .entries()
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, e)| !e.owned)
+                            .map(|(i, _)| i)
+                            .collect();
+                        // `max(1)` 防除零；空表时 `get(0)` 自然是 `None`。
+                        match free
+                            .get((roll % free.len().max(1) as u64) as usize)
+                            .copied()
+                        {
+                            Some(i) => {
+                                let name = gear.entries()[i].cfg.name.clone();
+                                gear.grant(i, tier, tiers);
+                                let worn = gear.auto_equip(
+                                    &roster,
+                                    slots_cfg,
+                                    usize::from(slots_cfg.per_team),
+                                );
+                                format!("{name} T{tier} 到手 · 全队已穿 {worn} 件")
+                            }
+                            None => "库存里已经没有未拥有的装备了".to_string(),
+                        }
+                    }
+                    EffectKind::RecruitHero => {
+                        let roll = deploy.next_rand();
+                        let cap = pilot.rank_cap(&data.config);
+                        let cands: Vec<&Card> =
+                            pool.cards().iter().filter(|c| c.rank <= cap).collect();
+                        let picked = if cands.is_empty() {
+                            None
+                        } else {
+                            cands.get((roll % cands.len() as u64) as usize).copied()
+                        };
+                        match picked {
+                            Some(c) => {
+                                let name = c.name.clone();
+                                if hand.push(HandCard::Hero(c.clone())) {
+                                    format!("{name} 入袋")
+                                } else {
+                                    format!("{name} 无处安放：手牌已满")
+                                }
+                            }
+                            None => "没有可征募的英雄".to_string(),
+                        }
+                    }
+                };
+                toast.show(format!("{}：{line}", e.name));
+                // 自动局没人看 toast。锦囊 → 效果牌这条链是本轮新规则，
+                // 日志里没有它，验收就只剩"我点过，好像出来了"。
+                // 带上配置 id：名字可能重复，id 不会。
+                println!("▶ 效果牌 {}（id {}）：{line}", e.name, e.id);
+            }
+        }
+    }
+}
+
 /// 点手牌：**双击直接出牌，单击选中**。
 ///
 /// 单选是两段式（选牌 → 点格子），双击是"系统替 you 挑一格"。
@@ -1683,14 +2379,19 @@ fn card_hotkeys(
 /// 是 `PointerDrag` 里累计的距离（见 [`update_drag`]），在这里表现为
 /// `drag_moved()`。已经拖动了就交给 [`end_drag`] 处理落点，
 /// 否则松手这一刻会有两条规则同时想处理同一张牌。
+// 八个参数是三个入口（单击 / 拖拽结束 / 双击）共用一份"认出非英雄牌"的判断
+// 换来的：把 `special` 换成在 observer 里直接结算，就要把
+// `GearPool`/`Forge`/`Session`/`Stamina` 四个 `ResMut` 再抄两遍。
+#[allow(clippy::too_many_arguments)]
 fn click_hand_card(
     event: On<PointerClick>,
-    cards: Query<&HandCard>,
+    cards: Query<&HandSlot>,
     state: Res<State<AppState>>,
     hand: Res<Hand>,
     mut deploy: ResMut<Deploy>,
     mut toast: ResMut<Toast>,
     mut play: MessageWriter<PlayRequest>,
+    mut special: MessageWriter<SpecialPlay>,
 ) {
     if *state.get() != AppState::Ready {
         return;
@@ -1704,6 +2405,22 @@ fn click_hand_card(
         return;
     }
     if deploy.drag_moved() {
+        return;
+    }
+
+    // 非英雄牌：点一下就结算，不需要选格子。
+    //
+    // 放在双击判断**之前**，因为对它们来说"单击 / 双击"没有区别：
+    // 双击不会是"打出两次"——第一次结算后槽位已空，第二次在函数开头
+    // 就被挡掉了。而锦囊是**同格替换**，双击会顺手把开出的效果牌也用掉，
+    // 那正是玩家的本意（连点两下 = 打开并使用）。
+    if !matches!(
+        hand.slots.get(card.0).and_then(Option::as_ref),
+        Some(HandCard::Hero(_))
+    ) {
+        deploy.selected = None;
+        trace(format!("click：槽 {} 非英雄牌 → 直接结算", card.0));
+        special.write(SpecialPlay { slot: card.0 });
         return;
     }
 
@@ -1736,7 +2453,7 @@ fn click_hand_card(
 /// 按住一张牌开始拖。
 fn start_drag(
     event: On<PointerDragStart>,
-    cards: Query<&HandCard>,
+    cards: Query<&HandSlot>,
     state: Res<State<AppState>>,
     hand: Res<Hand>,
     mut deploy: ResMut<Deploy>,
@@ -1811,6 +2528,10 @@ struct DragEnd<'w, 's> {
     transforms: Query<'w, 's, &'static mut UiTransform>,
     /// 落点合法时发给出牌系统。
     play: MessageWriter<'w, PlayRequest>,
+    /// 手牌（判断拖的是不是非英雄牌）。
+    hand: Res<'w, Hand>,
+    /// 非英雄牌改为"松开就结算"，不看落点。
+    special: MessageWriter<'w, SpecialPlay>,
 }
 
 fn end_drag(
@@ -1831,6 +2552,19 @@ fn end_drag(
     };
     if *state.get() != AppState::Ready {
         trace(format!("drag end：不在整备阶段（{:?}），丢弃", state.get()));
+        return;
+    }
+    // 非英雄牌：拖到哪儿都一样，松手就算"用了它"。
+    //
+    // 放在"算落点"之前，因为它没有落点可言——而先算落点会得到
+    // "没有落在己方格子"这种**错误的劝退**：玩家拖的是装备牌，
+    // 提示却说他的位置不对。
+    if !matches!(
+        end.hand.slots.get(slot).and_then(Option::as_ref),
+        Some(HandCard::Hero(_))
+    ) {
+        trace(format!("drag end：槽 {slot} 非英雄牌 → 直接结算"));
+        end.special.write(SpecialPlay { slot });
         return;
     }
     let Some((camera, cam_transform)) = cameras.iter().next() else {
@@ -2047,7 +2781,7 @@ fn refresh_card_ui(
 /// 所以循环里必须"值不同才写"：无脑写 `Node.border` 会把整棵 UI 树每帧标脏。
 fn sync_selection(
     deploy: Res<Deploy>,
-    mut cards: Query<(&HandCard, &CardBorder, &mut BorderColor, &mut Node)>,
+    mut cards: Query<(&HandSlot, &CardBorder, &mut BorderColor, &mut Node)>,
 ) {
     if !deploy.is_changed() {
         return;
@@ -2468,7 +3202,7 @@ mod tests {
     fn hand(slots: usize, filled: usize) -> Hand {
         let mut s = vec![None; slots];
         for slot in s.iter_mut().take(filled) {
-            *slot = Some(card(9));
+            *slot = Some(HandCard::Hero(card(9)));
         }
         Hand { slots: s }
     }
@@ -2740,6 +3474,153 @@ mod tests {
         assert_ne!(a, b, "连续两回合的货架不该一模一样");
     }
 
+    /// 起手装备牌：张数对、互不相同、一律 T1、至少覆盖两个原型。
+    ///
+    /// "互不相同"这条不是洁癖：两张牌指向同一件库存时，第二张点下去
+    /// `GearPool::grant` 会说"已经在库里，按 G 换人穿"——**一张点了没反应的牌**。
+    /// 它只在"原型数 < 张数"时才会出现（第二轮从同一个 `order` 重头扫），
+    /// 而现在 20 件只有 5 个原型，所以只有把 `start_gear` 调大才会撞上。
+    #[test]
+    fn 起手装备牌不重复且全是一阶() {
+        fn idxs(slots: &[Option<HandCard>]) -> Vec<usize> {
+            slots
+                .iter()
+                .flatten()
+                .map(|h| match h {
+                    HandCard::Gear(g) => {
+                        assert_eq!(g.tier, 1, "起手一律 T1：给 T2 等于白送一次淬炼");
+                        g.idx
+                    }
+                    other => panic!("起手只该发装备牌，实际 {}", other.kind_label()),
+                })
+                .collect()
+        }
+
+        let mut c = Config::load_dir(&Config::default_dir()).expect("配置应能加载");
+        let mut slots = vec![None; 8];
+        let n = fill_start_gear(&c, &mut slots);
+        assert_eq!(
+            n,
+            usize::from(c.shop.start_gear),
+            "起手张数应等于 start_gear"
+        );
+        let a = idxs(&slots);
+        assert_eq!(a.len(), n);
+        let uniq: std::collections::BTreeSet<usize> = a.iter().copied().collect();
+        assert_eq!(uniq.len(), a.len(), "两张牌指向同一件库存：{a:?}");
+
+        // 张数超过原型数：第二轮必须跳过第一轮已经拿过的下标。
+        let total = c.equipment.gear.len();
+        assert!(total > 5, "夹具假设装备库不止 5 件，实际 {total}");
+        c.shop.start_gear = u8::try_from(total).unwrap();
+        let mut many = vec![None; total];
+        let m = fill_start_gear(&c, &mut many);
+        assert_eq!(m, total);
+        let b = idxs(&many);
+        let uniq: std::collections::BTreeSet<usize> = b.iter().copied().collect();
+        assert_eq!(uniq.len(), b.len(), "第二轮把自己又发了一遍：{b:?}");
+    }
+
+    // ── 自动购买的挑选判据（[`auto_buy_pick`]）──
+    //
+    // 这四条规则是在三局全自动局里一条一条撞出来的，每一局的症状都一样：
+    // 日志里没有一行「锦囊」。抽成纯函数之后，它们各自是一条 `assert`。
+
+    fn board_hero(name: &str, proto: ProtoKeyCfg, awake: bool) -> crate::board::GodEntry {
+        crate::board::GodEntry {
+            id: 1,
+            name: name.to_string(),
+            pantheon: crate::board::PantheonView {
+                id: "Metal".to_string(),
+                name: "金".to_string(),
+                color: Color::WHITE,
+                is_neutral: false,
+            },
+            proto,
+            level: 1,
+            merges: 0,
+            awake,
+            rank: 1,
+            art: tog_core::Art::Cleave,
+            row: 0,
+            col: 0,
+            is_core: false,
+        }
+    }
+
+    fn offered(name: &str, proto: ProtoKeyCfg, cost: u32) -> Option<Card> {
+        let mut c = card(cost);
+        c.name = name.to_string();
+        c.proto = proto;
+        Some(c)
+    }
+
+    /// 人口满了，货架上只有新面孔 → 不买。
+    ///
+    /// 买了它打不出去（`auto_deploy` 只挑能落地的），一波压一张，
+    /// 手牌 8 格封死之后连同名都买不了——实测 20 波只成交 8 笔。
+    #[test]
+    fn 人口满时不买新面孔() {
+        let gods = [board_hero("甲", ProtoKeyCfg::Mage, false)];
+        let offers = [offered("乙", ProtoKeyCfg::Mage, 3)];
+        assert_eq!(auto_buy_pick(&offers, &gods, 9, false), None);
+    }
+
+    /// 人口满了，但货架上有同名 → 买，因为合并不需要空位。
+    #[test]
+    fn 人口满但有同名就买() {
+        let gods = [board_hero("甲", ProtoKeyCfg::Mage, false)];
+        let offers = [
+            offered("乙", ProtoKeyCfg::Mage, 3),
+            offered("甲", ProtoKeyCfg::Mage, 3),
+        ];
+        assert_eq!(auto_buy_pick(&offers, &gods, 9, false), Some(1));
+    }
+
+    /// 同名但**已觉醒** → 不买：那张牌打不出去，只会永远占着一格。
+    #[test]
+    fn 已觉醒的同名不再买() {
+        let gods = [board_hero("甲", ProtoKeyCfg::Mage, true)];
+        let offers = [offered("甲", ProtoKeyCfg::Mage, 3)];
+        assert_eq!(auto_buy_pick(&offers, &gods, 9, false), None);
+    }
+
+    /// 同名但形态不同 → 不买：`play_card` 会把它退回来（"同名但不是同一形态"），
+    /// 买了等于白花 3 点体力。
+    #[test]
+    fn 同名不同形态不买() {
+        let gods = [board_hero("甲", ProtoKeyCfg::Mage, false)];
+        let offers = [offered("甲", ProtoKeyCfg::Warrior, 3)];
+        assert_eq!(auto_buy_pick(&offers, &gods, 9, false), None);
+    }
+
+    /// 手里没人、场上站得下 → 买"买得起的第一张"（空格跳过）。
+    #[test]
+    fn 站得下人时买第一张买得起的() {
+        let gods: [crate::board::GodEntry; 0] = [];
+        let offers = [None, offered("乙", ProtoKeyCfg::Mage, 3)];
+        assert_eq!(auto_buy_pick(&offers, &gods, 9, true), Some(1));
+    }
+
+    /// 同名优先于新面孔：这是"合成能不能发生"的唯一开关。
+    #[test]
+    fn 同名优先于新面孔() {
+        let gods = [board_hero("甲", ProtoKeyCfg::Mage, false)];
+        let offers = [
+            offered("乙", ProtoKeyCfg::Mage, 3),
+            offered("甲", ProtoKeyCfg::Mage, 3),
+        ];
+        assert_eq!(auto_buy_pick(&offers, &gods, 9, true), Some(1));
+    }
+
+    /// 买不起就不买（哪怕它是同名）。
+    #[test]
+    fn 买不起就不买() {
+        let gods = [board_hero("甲", ProtoKeyCfg::Mage, false)];
+        let offers = [offered("甲", ProtoKeyCfg::Mage, 3)];
+        assert_eq!(auto_buy_pick(&offers, &gods, 2, true), None);
+    }
+
     /// 背水那一次是补满，不是 +per_turn。
     ///
     /// 这一条与上一条分开写：`refill` 与"换货"是两件事，
@@ -2798,6 +3679,7 @@ mod tests {
             merge_levels: c.shop.pools.same_name_levels,
             merge_max: c.shop.pools.same_name_max_stacks,
             awake_mult: c.shop.pools.awake_pv_mult,
+            pact_need: 3,
             rallied: false,
         };
 

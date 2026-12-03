@@ -258,9 +258,51 @@ impl MergeState {
 #[derive(Debug, Default)]
 pub struct MergeBook {
     entries: HashMap<MergeKey, MergeState>,
+    /// 距上一张锦囊已经累计了几次合成（0..`pact_need`）。
+    ///
+    /// # 为什么记在账本里
+    ///
+    /// 它和 `entries` 是同一件事的两个读数：一个是"这尊神合到第几级"，
+    /// 一个是"这一局一共合了几次"。分成两个资源之后，
+    /// `play_card` 里那三行（记进度、加计数、换锦囊）就会跨两个 `ResMut`，
+    /// 而回滚路径只记得退第一个——症状是"牌没打出去，锦囊计数却涨了"。
+    pact: u8,
 }
 
 impl MergeBook {
+    /// 累计了几次合成（0..`pact_need`）。
+    #[must_use]
+    pub fn pact(&self) -> u8 {
+        self.pact
+    }
+
+    /// 记一次合成。
+    ///
+    /// **由调用方在"真的合成了"时调**，不在 [`Self::record_copy`] 内部自增：
+    /// `record_copy` 也会被"打出本体"（第一张）调用，那不是合成。
+    /// 让 `record_copy` 自己判断"这一张算不算合成"意味着它要知道
+    /// 之前有几张——而那个数它已经算出来了，却没有地方返回。
+    /// 调用方手里正好有前后两个 `merges()`，比较一次比多一个返回值清楚。
+    pub fn bump_pact(&mut self) {
+        self.pact = self.pact.saturating_add(1);
+    }
+
+    /// 够 `need` 次就扣掉并发一张锦囊，返回 `true`。
+    ///
+    /// # 为什么扣在"发牌那一刻"
+    ///
+    /// 满 `need` 时立刻在计数里清零、由调用方发牌，是同一件事拆成两处：
+    /// 一旦调用方因为手牌满而没发出牌，计数已经清了，那一次合成白费。
+    /// 扣在发牌成功的那一刻，最坏情况是"计数停在 need"等下一张合成，
+    /// 而它下一条合成就会兑现。
+    pub fn take_pact(&mut self, need: u8) -> bool {
+        if need == 0 || self.pact < need {
+            return false;
+        }
+        self.pact -= need;
+        true
+    }
+
     /// 查某尊英雄的进度。没记录过就是零。
     #[must_use]
     pub fn state(&self, key: &MergeKey) -> MergeState {
@@ -308,6 +350,9 @@ impl MergeBook {
     /// 重开一局时清空：进度属于"这一局的神有多强"，不是跨局遗产。
     pub fn clear(&mut self) {
         self.entries.clear();
+        // 计数属于"这一局合了几次"，不是跨局遗产。漏了这一行，
+        // 第二局开局就会带着上一局的 2/3，而玩家只会觉得"这局锦囊来得莫名地早"。
+        self.pact = 0;
     }
 }
 
@@ -1567,5 +1612,30 @@ mod tests {
             stacked, 2,
             "9 尊在 8 列上必然有一列两人——同列集火从此不可避免"
         );
+    }
+
+    /// 合成契约：攒 3 次换 1 张，不够时不扣。
+    ///
+    /// 两个方向都要钉住：
+    ///   · 不够就扣 → 玩家白丢两次合成，而手里没有锦囊；
+    ///   · 够了不扣 → 一次合成换出很多张，锦囊变成流水。
+    #[test]
+    fn 合成三次换一张锦囊且不够时不扣() {
+        let mut book = MergeBook::default();
+        assert_eq!(book.pact(), 0, "开局计数应当是 0");
+
+        book.bump_pact();
+        book.bump_pact();
+        assert!(!book.take_pact(3), "两次合成不够");
+        assert_eq!(book.pact(), 2, "不够的时候不许扣");
+
+        book.bump_pact();
+        assert!(book.take_pact(3), "第三次够了");
+        assert_eq!(book.pact(), 0, "扣掉 3 次之后清零");
+
+        // 清账本要连计数一起清：漏了这一行，第二局开局会带着上一局的 2/3。
+        book.bump_pact();
+        book.clear();
+        assert_eq!(book.pact(), 0, "重开一局要清零");
     }
 }

@@ -4364,7 +4364,16 @@ fn run_run() {
         }
         out
     };
-    assert_eq!(starters.len(), 3, "起手四张应折成三尊（同名合成）");
+    // 2026-12-03：开局不再发英雄牌（`shop.ron` 的 `start_deck` 清空、改成 `start_gear: 3`），
+    // 英雄得在货架上用体力买。所以"起手阵容"这件事**配置已经回答不了了**——
+    // 它取决于玩家先买哪两张，而那是一个决定，不是一个参数。
+    //
+    // 量具不替玩家做决定：这条断言只守住旧夹具（`start_deck` 非空时仍是"四张折三尊"），
+    // 新开局下必须由调用者显式给阵容。宁可在这里响亮地停下，也不要用一套
+    // 自编的参考阵容量出一条没人会走到的血线——那正是"量的和玩的是两个游戏"。
+    if !cfg.shop.start_deck.is_empty() {
+        assert_eq!(starters.len(), 3, "起手四张应折成三尊（同名合成）");
+    }
     // `SIM_UNITS=n`：量「只带 n 尊上场」的后果。
     // 起手空盘时玩家可能只布了 2 尊就开战，而团队 PV 是固定的——
     // 少一个人不是"少一份战力"，是"同样的战力摊得更薄"，必须量出来。
@@ -4452,9 +4461,22 @@ fn run_run() {
         }
         starters = out;
         format!("阵容形状来自 SIM_SHAPE（{} 尊）", starters.len())
+    } else if cfg.shop.start_deck.is_empty() {
+        format!("阵容来自 SIM_GODS / SIM_SHAPE（起手不再发英雄牌）{units_note}")
     } else {
         format!("阵容 = 起手牌摊开（shop.ron 的 start_deck，同名折叠）{units_note}")
     };
+
+    // 空阵容不能往下跑：它量出来的是"每一波都全灭"，而那个数字看起来
+    // 和"曲线太陡"一模一样，会被当成配平问题去调敌人表。
+    assert!(
+        !starters.is_empty(),
+        "起手阵容为空：`shop.ron` 的 `start_deck` 已清空、开局只发 {} 张装备牌（`start_gear`），\
+         英雄要在货架上用体力买——买哪两张是玩家的决定，量具不替你做。\n\
+         请显式给阵容：SIM_GODS=<id>,<id>（最直接）或 SIM_SHAPE=<行>:<角色位>,...\
+         （基线用的阵容与读数见 docs/22 §8.1 与 docs/21 §6.3）。",
+        cfg.shop.start_gear
+    );
 
     // 第 11 尊会静默落在第 10 席上，量出来是"10 个人干活、11 份战力摊薄"，
     // 而不是报错。这类错不掉、只让数字悄悄偏一点，必须在这里挡住。
@@ -4764,8 +4786,8 @@ fn run_run() {
         run.set_faith_bonus_per_wave(talent_faith);
         let mut rows = Vec::new();
         let mut retries = 0u32;
-        // 这一局的装备线：开局 0 件，整房清空发 1 件，淬炼石按房型入账。
-        // `no_gear` 时三者都不动，等价于 `SIM_GEAR=0`。
+        // 这一局的装备线：开局按 `start_gear` 张铺开（见下），整房清空再发 1 件，
+        // 淬炼石按房型入账。`no_gear` 时三者都不动，等价于 `SIM_GEAR=0`。
         let mut owned: Vec<Vec<(usize, u8)>> = vec![Vec::new(); starters.len()];
         let mut stones: u32 = 0;
         // 本房整备攒下的薪火，换房时交进 `Run` 并清零。
@@ -4778,8 +4800,17 @@ fn run_run() {
         let god_protos: Vec<ProtoKeyCfg> = starters.iter().map(|s| s.proto).collect();
         // 起手一件基础件——与实机 `Forge::starting_counts` 同一条理由：
         // 零起手时第 1 波血线 23%，那已经不是"教学波"了。
+        //
+        // 2026-12-03：起手从"一件"改成 `shop.ron` 的 `start_gear` 张装备牌
+        // （实机开局直接发 3 张，玩家点一下就上身）。量具还按 1 件算，
+        // 第 1 波就是**少两件 T1 ≈ 100 PV** 的口径——而第 1 波恰好是
+        // 玩家判断"这局能不能玩"的那一波，偏差落在最刺眼的位置。
+        // 张数从配置读，不写死：`start_gear` 再调时量具自动跟上。
         if !no_gear {
-            grant_one(&mut owned, &god_protos, &gear_protos, &slots);
+            let want = usize::from(config().shop.start_gear).min(team_cap);
+            for _ in 0..want {
+                grant_one(&mut owned, &god_protos, &gear_protos, &slots);
+            }
         }
         while let Some(w) = run.current().copied() {
             // 每波按**当前**拥有情况重算一次白值与触发器：装备会在房与房之间变化，
@@ -5042,6 +5073,25 @@ fn run_run() {
                 // 那会让"幕三止步"这个结论变成一个乐观数。
                 run.add_ember(ember);
                 ember = 0;
+                // 助燃：火满时把薪火烧成一件成装（实机按 `J`）。
+                //
+                // 三条门槛与实机同源：火满、薪火够、一房一次（这一段本来就在
+                // "整房清空"里，天然一房一次）。量具只在这里**有空位能穿**时才算——
+                // 它不模拟换装（`TOG_AUTO_EQUIP=3` 也只穿不换），所以这是保守一档：
+                // 宁可让量具少算一次装备，也不要让它比玩家更宽裕。
+                //
+                // `flame_max > 0` 那条不能省：`SIM_FLAME=0` 时 `flame >= flame_max`
+                // 是 `0 >= 0`，看起来"火满"，但那档局的意义正是"一分不差地对上"，
+                // 而 `spend_ember` 会拒绝——先 grant 再拒绝就是白送一件装备。
+                if flame_cfg.ember_per_burn > 0
+                    && run.flame_max() > 0
+                    && run.flame() >= run.flame_max()
+                    && run.ember() >= flame_cfg.ember_per_burn
+                    && !no_gear
+                    && grant_one(&mut owned, &god_protos, &gear_protos, &slots)
+                {
+                    let _ = run.spend_ember(flame_cfg.ember_per_burn);
+                }
                 while run.ember() >= flame_cfg.ember_per_ignite {
                     run.ignite(flame_cfg.ember_per_ignite, flame_cfg.ember_to_faith);
                 }
@@ -5059,10 +5109,16 @@ fn run_run() {
     // 现在两边调同一个 `next_auto_equip`，这里直接打真实件数。
     //
     // "至多"两个字是装备线接通之后补的：这里是**上限**，不是开局持有量。
-    // 开局只有一件基础件，其余靠房间掉落 + 淬炼升阶——写成"全队 3 件装备"
-    // 会让人以为量具抄了近路，而它抄没抄近路恰恰是这条曲线唯一要说明的事。
+    // 起手张数改读 `shop.start_gear`（2026-12-03 起是 3 张），其余靠房间掉落 + 淬炼升阶。
+    // 写成"全队 3 件装备"会让人以为量具抄了近路，而它抄没抄近路恰恰是这条曲线
+    // 唯一要说明的事——所以起手几件也一并印出来。
     println!(
-        "单局推进 · {scope} · {shape_note} + 全队至多 {team_cap} 件装备（= slots.per_team；起手 1 件，其余来自房间掉落与升阶）"
+        "单局推进 · {scope} · {shape_note} + 全队至多 {team_cap} 件装备（= slots.per_team；\
+         起手 {} 件 = shop.start_gear，其余来自房间掉落与升阶）",
+        config()
+            .shop
+            .start_gear
+            .min(u8::try_from(team_cap).unwrap_or(u8::MAX))
     );
     println!(
         "  起手香火 {}（economy.ron 的 faith.start_faith）· 敌人曲线来自 enemies.ron",

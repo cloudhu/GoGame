@@ -37,6 +37,8 @@ pub struct Session {
     pub merge_max: u8,
     /// 觉醒后的面板乘区（`pools.awake_pv_mult`）。
     pub awake_mult: f32,
+    /// 累计几次合成换一张锦囊（`pools.pact_need`）。
+    pub pact_need: u8,
     /// 本局是否已经用过"背水"（首次失败补满体力）。
     ///
     /// 存在 `Session` 而不是 `Run`：这是**表现层的补偿**，不是推进规则。
@@ -54,6 +56,7 @@ impl Session {
             merge_levels: self.merge_levels,
             merge_max: self.merge_max,
             awake_mult: self.awake_mult,
+            pact_need: self.pact_need,
         }
     }
 
@@ -436,12 +439,28 @@ impl Plugin for RunPlugin {
 /// 都是"游戏结束了"，但只有前者是设计。
 ///
 /// 现在装三幕。止步点由实测决定，不由这个函数决定。
-fn init_session(mut commands: Commands, data: Res<GameData>, mut roster: ResMut<Roster>) {
+fn init_session(
+    mut commands: Commands,
+    data: Res<GameData>,
+    pilot: Res<crate::pilot::Pilot>,
+    mut roster: ResMut<Roster>,
+) {
     let plan = data
         .config
         .full_run()
         .unwrap_or_else(|e| panic!("波次装配失败（检查 rooms.ron / enemies.ron）：{e}"));
-    let run = build_run(&plan, &data.rules);
+    let mut run = build_run(&plan, &data.rules);
+    // 棋手对神火上限的修正（穿越者 +1）在建局之后落进去。
+    //
+    // 为什么不改 `plan.flame_cap`：`plan` 是**这一局的地图**，它回答"这局有多难"；
+    // 棋手回答"谁在下"。把两者揉在一起，"同一张图换个人下"就再也测不出来了。
+    //
+    // 只在真的改了数时才打一行：其余四位棋手不碰神火，基线局的日志
+    // 必须与本轮之前逐字一致，否则"读数没变"就不可证明了。
+    let (f0, f1) = pilot.apply_flame_max(&mut run, &data.config);
+    if f1 != f0 {
+        println!("棋手·{}：神火上限 {f0} → {f1}", pilot.name(&data.config));
+    }
     let pools = &data.config.shop.pools;
     let session = Session {
         run,
@@ -449,6 +468,7 @@ fn init_session(mut commands: Commands, data: Res<GameData>, mut roster: ResMut<
         merge_levels: pools.same_name_levels,
         merge_max: pools.same_name_max_stacks,
         awake_mult: pools.awake_pv_mult,
+        pact_need: pools.pact_need,
         rallied: false,
     };
     // 建局之后**当场**把等级写进阵容。
@@ -757,6 +777,7 @@ mod tests {
             merge_levels: c.shop.pools.same_name_levels,
             merge_max: c.shop.pools.same_name_max_stacks,
             awake_mult: c.shop.pools.awake_pv_mult,
+            pact_need: 3,
             rallied: false,
         };
         let mut roster = Roster::empty(6);
@@ -789,6 +810,7 @@ mod tests {
             merge_levels: step,
             merge_max: c.shop.pools.same_name_max_stacks,
             awake_mult: c.shop.pools.awake_pv_mult,
+            pact_need: 3,
             rallied: false,
         };
         let base = session.run.level();

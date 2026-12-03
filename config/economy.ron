@@ -140,11 +140,11 @@
         // 皮肤刻意压到 350（≈1.4 局）：外观与强度共用一个钱包时，
         // 定价一旦接近天赋节点，玩家必然全选变强，皮肤形同虚设。
         sink: [
-            (id: "unlock_pilot", count: 3,  unit_cost: 200, total: 600,  strength: true),
+            (id: "unlock_pilot", count: 4,  unit_cost: 200, total: 800,  strength: true),
             // 32 节点均价 188（近端便宜、远端贵），total 取单价×数量的
             // 真实乘积 6016，而不是凑整到 6000 —— 断言要求清单自洽。
             (id: "talent_tree",  count: 32, unit_cost: 188, total: 6016, strength: true),
-            (id: "inscription",  count: 12, unit_cost: 150, total: 1800, strength: true),
+            (id: "inscription",  count: 15, unit_cost: 150, total: 2250, strength: true),
             (id: "skin",         count: 4,  unit_cost: 350, total: 1400, strength: false),
         ],
 
@@ -189,10 +189,24 @@
     // 加起手 1 张，正常玩到 6~8 张）。原来的 3 会让"攒体力"这条策略永远
     // 撞上"手牌放不下"，等于用一个隐藏上限否掉了体力上限。
     // 手牌多到超宽时由 UI 折叠，不靠减少格数来回避。
+    // ── 体力（2026-12-03 重订）────────────────────────────
+    //
+    // 起手不再送英雄牌（`shop.ron` 的 `start_gear`），玩家必须自己买牌
+    // 凑出第一波阵容。于是体力从"回合内的零钱"变成"这局开局的全部资本"，
+    // 三个数要一起改，单独改任何一个都会破：
+    //
+    //   · `per_turn` 3 → 6：`card_cost` 是 3，+3 意味着每回合只能补一张。
+    //     开局手里一张英雄都没有，一轮一张会把前四波拖成空转。
+    //   · `max` 12 → 14：`check_economy` 要求 `max >= start + per_turn`
+    //     （8 + 6 = 14）。不抬上限，第一次恢复就被截断，
+    //     "下回合 +6"实际只到 +4，而界面还会照常显示 +6。
+    //   · `start` **留 8**：穿越者的 `StaminaStart(-2)` 把它压到 **6**，
+    //     那正是设计要的"初始 6 体力"（够买两张牌）。
+    //     把基数改成 6 会让穿越者变成 4，等于把棋手代价算了两次。
     stamina: (
         start: 8,
-        max: 12,
-        per_turn: 3,
+        max: 14,
+        per_turn: 6,
         card_cost: 3,
         reroll_cost: 1,
         xp_cost: 2,       // 买棋手经验：2 体力

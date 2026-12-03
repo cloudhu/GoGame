@@ -27,8 +27,25 @@ use crate::data::GameData;
 /// 单局的大阶段。
 #[derive(States, Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum AppState {
-    /// 整备：看棋盘、调等级、选神。
+    /// 主菜单：还一局都没开。
+    ///
+    /// # 为什么默认是它，而不是 `Ready`
+    ///
+    /// 2026-12-03 之前启动即开局：窗口一开，玩家已经站在第 1 房第 1 波的
+    /// 整备页上。那时"运行第一局"不是一个可做的选择，而是一件已经发生的事——
+    /// 于是棋手没有入口可换、开场白只打在 `stdout`、也没有地方说"这是一局新的"。
+    ///
+    /// 把默认值挪到这里，等于让"开局"重新变成一个**动作**。
+    ///
+    /// # 它为什么是 `AppState` 而不是一个覆盖在 `Ready` 上的浮层
+    ///
+    /// 浮层的做法（`Ready` 照常跑 + 上面盖一层）会让整备期的所有系统在菜单
+    /// 背后继续整备：`auto_deploy` 会布阵、`auto_forge` 会铸件、`auto_advance`
+    /// 会开战。玩家在菜单上停留 3 秒，回来时已经打完一房了。
+    /// 状态机是唯一能让"这一局还没开始"在系统层面成立的东西。
     #[default]
+    Menu,
+    /// 整备：看棋盘、调等级、选神。
     Ready,
     /// 交战：跑真实战斗。
     Battle,
@@ -262,6 +279,10 @@ fn flow_hotkeys(
             next.set(AppState::Battle);
         }
         AppState::Reward => next.set(AppState::Ready),
+        // 菜单里的空格归 `menu` 模块，那里有它自己的「新游戏」入口。
+        // 这里若也开战，玩家在菜单上按一下空格就会掉进第 1 房——
+        // 而那一房他还没决定要不要开。这正是加主菜单要修的那件事。
+        AppState::Menu => {}
         // 结束态**只能**按 R 重开。空格在这里什么都不做——
         // 结束界面上的空格如果还能开战，玩家会在"以为已经结束"时又打一场。
         AppState::Battle | AppState::RunOver => {}
@@ -301,14 +322,58 @@ fn restart_run(
     if *state.get() != AppState::RunOver || !asked {
         return;
     }
-    table.session.run = crate::run::build_run(&table.session.plan, &data.rules);
+    start_first_room(&mut table, &data, &mut commands, &roots, &mut next);
+    println!(
+        "重开一局：起点全队 Lv{} · 香火 {}",
+        table.session.run.level(),
+        table.session.run.faith()
+    );
+}
+
+/// 把整局拉回「第 1 房第 1 波之前」。
+///
+/// # 为什么主菜单的「新游戏」和结束态的 `R` 走同一个函数
+///
+/// 它们要说的是同一句话：**这一局从头开始**。分开写的话两边迟早分叉，
+/// 而分叉的症状是"按 R 重开"与"点新游戏"的起手不一样——玩家无法归因，
+/// 只会觉得其中一个坏了。本项目在棋手重置上已经栽过一次：`restart_run`
+/// 把阵容、手牌、体力、商店、装备全清了，唯独漏了棋手，于是第二局
+/// 带着上一局的等级起手，而那个症状会被归因成"数值问题"。
+///
+/// 唯一该由调用方决定的只有日志措辞与触发条件，不在这里。
+///
+/// # 清空清单为什么必须一次写完
+///
+/// [`Table`] 的文档说它是"重开要清哪些"的清单，这个函数是那份清单的**执行点**：
+/// 单局进度、阵容与账本、手牌与体力与商店、装备、铸造篮、棋手与天赋、
+/// 战报——八样一起回到 `Startup` 造出来的状态。少清一样都不会崩溃，
+/// 只会让"第二局比第一局容易"，而那是最难被怀疑到是 bug 的一类偏差。
+///
+/// # 为什么连 `plan` 都不重建
+///
+/// `plan` 是**这一局的地图**，来自配置，与玩到哪一步无关。重建它等于
+/// "开新档可能换一张地图"，而地图是配置的确定函数——那只会让两局的
+/// 差异多一个无法归因的变量。
+pub(crate) fn start_first_room(
+    table: &mut Table,
+    data: &GameData,
+    commands: &mut Commands,
+    roots: &Query<'_, '_, Entity, With<GodRoot>>,
+    next: &mut NextState<AppState>,
+) {
+    let mut run = crate::run::build_run(&table.session.plan, &data.rules);
+    // 重开一局必须重算神火上限：`build_run` 只照抄 `plan`，而棋手的修正
+    // 是建局之后落的。少了这一行，第二局起上限会退回 5，而第一局是 6——
+    // "只在第二局出现"的漏项，本项目已经栽过一次（重开没重置棋手）。
+    table.pilot.apply_flame_max(&mut run, &data.config);
+    table.session.run = run;
     // 背水每局一次：重置的是"这一局用过没有"，不是"这一局还剩几次"。
     // 漏掉这一行，第二局起就再也拿不到那次补满——而症状只在"第二局打输"时出现。
     table.session.rallied = false;
 
     // 模型要显式清：`Roster` 只是数据，画面上的 `GodRoot` 不会因为
     // "数组被清空"而消失。漏了这一步，新一局开局就是"空阵容 + 六个模型"。
-    for entity in &roots {
+    for entity in roots {
         commands.entity(entity).despawn();
     }
     table.roster.gods.clear();
@@ -321,11 +386,6 @@ fn restart_run(
     crate::run::apply_levels(&mut table.roster, &table.session, &data.rules);
 
     // 棋手也要退回开局。
-    //
-    // 这一行补的是一个**一直存在**的漏洞：上面把阵容、手牌、体力、商店、装备
-    // 全部重置了，唯独漏了棋手。于是第二局一起手就带着上一局的等级——
-    // 而等级直接给人口与商店阶位，"第二局特别容易"会被归因成数值问题。
-    // 天赋接进来之后这条更贵：上一局抽的牌会跟着进新的一局。
     //
     // 顺序放在 `reset_run_start` 之前：后者要把体力/手牌设回起手值，
     // 而 `sync_talent_effects` 会在棋手变动后按"已拿天赋为空"重算这两样。
@@ -341,23 +401,19 @@ fn restart_run(
         &mut table.hand,
         &mut table.stamina,
         &mut table.shop,
+        &table.pilot,
     );
     let off = table.gear.reset_run(&data.config.equipment.tiers);
     // 铸造台也要回到起手：基础件与淬炼石都是局内资源，
     // 留着就等于第二局开局白送 500 淬炼石——而"精英房值不值得打"
     // 恰恰是第一局唯一的装备层决策。
-    table.forge.reset(&data);
+    table.forge.reset(data);
     table.log.fights = 0;
     table.log.wins = 0;
     table.log.push(format!(
         "=== 新的一局：起手 Lv{} · 卸下 {off} 件装备 ===",
         table.session.run.level()
     ));
-    println!(
-        "重开一局：起点全队 Lv{} · 香火 {}",
-        table.session.run.level(),
-        table.session.run.faith()
-    );
     next.set(AppState::Ready);
 }
 

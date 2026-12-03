@@ -140,6 +140,42 @@ pub enum Ignite {
     },
 }
 
+/// 烧薪的结果（助燃）。
+///
+/// # 为什么不复用 [`Ignite`]
+///
+/// 两者都是"薪火的出口"，但出去的东西不同：添薪换的是**神火**（防守），
+/// 助燃换的是**一次整备动作**（进攻）。把两者塞进同一个枚举，
+/// 调用方就得在 `Flame { .. }` 里再判断"这一支到底是火还是件装备"——
+/// 那是用一个 `bool` 重新发明类型。
+///
+/// `Closed` 与 `NotEnough` 分开，是因为它们的**下一步**不同：
+/// 前者是"这一局换不出东西了"（已结束，或这局根本没开神火），
+/// 后者是"再铸一件就够"。混在一起，界面会对着一个已经结束的局
+/// 提示"还差 2 点薪火"——玩家会继续铸，而那不会改变任何事。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmberSpend {
+    /// 烧成功，返回剩余薪火。
+    Spent {
+        /// 烧完还剩多少。
+        left: u8,
+    },
+    /// 薪火不够。
+    NotEnough {
+        /// 现有薪火。
+        have: u8,
+        /// 这一下要多少。
+        need: u8,
+    },
+    /// 这一局换不出东西：已经结束，或者根本没收薪火。
+    Closed {
+        /// 现有薪火（可能还有很多，但已经没用了）。
+        have: u8,
+        /// 这一下要多少。
+        need: u8,
+    },
+}
+
 impl Step {
     /// 没推进时的空结果。用于"已经结束了还来结算"的幂等路径。
     fn idle(level: u16, outcome: Outcome, flame_left: u8) -> Self {
@@ -417,6 +453,78 @@ impl Run {
         }
     }
 
+    /// 助燃：把薪火烧成一次整备动作（游戏层用它换一件成装）。
+    ///
+    /// # 为什么这个原语在规则层
+    ///
+    /// "一次是多少、够不够、什么时候不能再烧"这三件事全是规则，
+    /// 而"烧出来是什么"是表现层的事。把 `run.ember -= n` 写在 `forge.rs` 里，
+    /// 量具就没有办法用同一条价格去测——它会自己写一遍 `-=`，
+    /// 然后两边在"薪火刚够 / 差一点"的边界上各错各的。
+    ///
+    /// # 与 [`Run::ignite`] 共享的那两条护栏
+    ///
+    /// `flame_max == 0` 的局（`SIM_FLAME=0`）**什么都不许换**。
+    /// 助燃不碰神火，看起来不受这条约束，但它是同一条基线的另一半：
+    /// 那一档的全部意义是"和加神火之前一分不差地对上"，
+    /// 而薪火在那档局里照样从铸件里攒（`add_ember` 不看神火）。
+    /// 少一条护栏，量具就能在那条基线上白拿装备，而读数不会报错。
+    pub fn spend_ember(&mut self, amount: u8) -> EmberSpend {
+        if amount == 0 || self.flame_max == 0 || self.outcome != Outcome::Playing {
+            return EmberSpend::Closed {
+                have: self.ember,
+                need: amount,
+            };
+        }
+        if self.ember < amount {
+            return EmberSpend::NotEnough {
+                have: self.ember,
+                need: amount,
+            };
+        }
+        self.ember -= amount;
+        EmberSpend::Spent { left: self.ember }
+    }
+
+    /// 赊账：本局神火**上限**永久降 `n`，并收走超出新上限的那部分火。
+    ///
+    /// 返回被收走的火数。上限本来就不够高时返回 0（没东西可收，但上限照降）——
+    /// 这两个数分开返回，是因为界面上要说清"你失去了 2 点火，上限从 5 降到 3"，
+    /// 而只报一个数时，玩家会以为是"上限降了但火还在"，下一次输才发现火没了。
+    ///
+    /// # 为什么是"降上限"而不是"扣当前火"
+    ///
+    /// 扣当前火会撞上一个结构性的死角：火只剩 1 点时这张牌就**不能用**，
+    /// 而它恰恰是给"火烧光了、还差一口气"的局准备的。降上限永远可用：
+    /// 上限是这一局剩余容错的**总量**，玩家拿它换现在，代价在后面每一波兑现。
+    pub fn shrink_flame_max(&mut self, n: u8) -> u8 {
+        let new_max = self.flame_max.saturating_sub(n);
+        let lost = self.flame.saturating_sub(new_max);
+        self.flame_max = new_max;
+        self.flame = self.flame.min(new_max);
+        lost
+    }
+
+    /// 棋手的开局改写：本局神火**上限**加 `n`（当前火不动）。
+    ///
+    /// 返回加完之后的上限。
+    ///
+    /// # 为什么 `flame_max == 0` 时什么都不做
+    ///
+    /// `0` 在这个结构里是一个**哨兵**，不是"上限为零"：它表示"这一局根本没开神火"
+    /// （旧口径、以及量具的 `SIM_FLAME=0` 那一档）。`spend_ember` 与 `ignite`
+    /// 都拿它当拒绝条件，`HUD` 也不敢给 0 上限画圈。
+    ///
+    /// 所以这里不把 0 推到 1：那会让"没开神火的局"凭空长出一点火，
+    /// 而量具正是靠"没有火"来测纯推进曲线的。多出来的那点火不会报错，
+    /// 只会让 `SIM_FLAME=0` 的读数与上一轮不可比。
+    pub fn grow_flame_max(&mut self, n: u8) -> u8 {
+        if self.flame_max > 0 {
+            self.flame_max = self.flame_max.saturating_add(n);
+        }
+        self.flame_max
+    }
+
     /// 本房已经重打了几次。
     #[must_use]
     pub fn retry_stacks(&self) -> u8 {
@@ -469,6 +577,26 @@ impl Run {
     #[must_use]
     pub fn faith(&self) -> u64 {
         self.faith
+    }
+
+    /// 直接给这一局加香火。效果牌「香火」的唯一入口。
+    ///
+    /// # 为什么必须有护栏
+    ///
+    /// 香火是**累计值**，它唯一的作用是把 `level` 往上推（`level_for`）。
+    /// 局已经结束时再加，改的是"最终等级"——而玩家在结算界面上已经看到
+    /// 那句"本局结束 Lv120"了。症状是**结算数字和战报对不上**，
+    /// 没有报错，只有一个人对着两处数发呆。
+    ///
+    /// 与 `ignite` / `spend_ember` 同源：`amount == 0` 与"局已结束"都直接忽略。
+    /// 不返回失败原因，因为调用方（效果牌结算）已经 toast 过一句说明，
+    /// 再返回一个错误只会多出一条走不到的分支。
+    pub fn add_faith(&mut self, amount: u64) {
+        if amount == 0 || self.outcome != Outcome::Playing {
+            return;
+        }
+        self.faith = self.faith.saturating_add(amount);
+        self.level = level_for(&self.xp, self.faith, self.min_level, self.max_level);
     }
 
     /// 结局。
@@ -1049,5 +1177,100 @@ mod tests {
         assert_eq!(run.ignite(5, 240), Ignite::NotEnough { have: 20, need: 5 });
         assert_eq!(run.faith(), 0, "不能偷偷换成香火");
         assert_eq!(run.ember(), 20, "也不能把柴烧掉");
+    }
+
+    /// 助燃：扣薪火、不碰神火，且同一套价格在"刚够"与"差一点"上各答对一次。
+    ///
+    /// 差一点那一次必须断言"什么都没动"：一个先扣后验的实现会留下
+    /// `ember = 3 - 5` 的回绕（255），而玩家只看到"点数变成一串大数"。
+    #[test]
+    fn 助燃扣薪火且不碰神火() {
+        let mut run = demo().with_flame(3).with_flame_cap(5);
+        run.add_ember(7);
+        assert_eq!(
+            run.spend_ember(6),
+            EmberSpend::Spent { left: 1 },
+            "7 点柴烧 6 点，应剩 1"
+        );
+        assert_eq!(run.flame(), 3, "助燃烧的是薪火，不是神火");
+
+        assert_eq!(
+            run.spend_ember(6),
+            EmberSpend::NotEnough { have: 1, need: 6 },
+            "不够时不能烧"
+        );
+        assert_eq!(run.ember(), 1, "失败不能动薪火");
+        assert_eq!(run.flame(), 3, "失败也不能动神火");
+    }
+
+    /// 助燃与添薪共享同一条护栏：没开神火的局，薪火什么都换不出来。
+    ///
+    /// 这条单独写，是因为助燃**不读** `flame`——它只读 `ember`。
+    /// 只加 `ignite` 的护栏、不加这一条，量具 `SIM_FLAME=0` 那一档
+    /// 会靠"助燃白拿装备"绕开基线，而两边都不会报错。
+    #[test]
+    fn 没开神火的局助燃也换不出东西() {
+        let mut run = demo().with_flame(0);
+        run.add_ember(20);
+        assert_eq!(run.spend_ember(6), EmberSpend::Closed { have: 20, need: 6 });
+        assert_eq!(run.ember(), 20);
+    }
+
+    /// 一局结束之后不能再烧：那时候再烧出来的装备没有任何意义，
+    /// 而"结算页上还能点助燃"会让最终状态与战报对不上。
+    #[test]
+    fn 一局结束后助燃被拒() {
+        let mut run = demo().with_flame(1);
+        assert_eq!(run.settle(false).outcome, Outcome::Playing);
+        assert_eq!(run.settle(false).outcome, Outcome::Defeated);
+        run.add_ember(20);
+        assert_eq!(run.spend_ember(6), EmberSpend::Closed { have: 20, need: 6 });
+        assert_eq!(run.ember(), 20, "结束的局不该再消耗薪火");
+    }
+
+    /// 赊账：上限降了，**当前火必须跟着降到新上限**。
+    ///
+    /// 只降上限不收火，是这条最容易写出来的错：界面上写着"上限 3"，
+    /// 而玩家手里还握着 5 点——下一次输掉时 `flame > 0` 仍然成立，
+    /// 于是他会以为"赊账没扣到东西"，直到再输一次才发现不对劲。
+    #[test]
+    fn 赊账降上限并收走超出的火() {
+        let mut run = demo().with_flame(5).with_flame_cap(5);
+        assert_eq!(run.shrink_flame_max(2), 2, "5 → 3，收走 2 点");
+        assert_eq!(run.flame(), 3);
+        assert_eq!(run.flame_max(), 3);
+
+        // 上限降低超过当前值：上限夹到 0，火全部收走。
+        let mut low = demo().with_flame(1).with_flame_cap(1);
+        assert_eq!(low.shrink_flame_max(2), 1, "1 → 0，那 1 点火被收走");
+        assert_eq!(low.flame(), 0, "上限降到 0 时当前火也是 0");
+        assert_eq!(low.flame_max(), 0);
+        // 已经没火了还能再降：上限照降，但没有东西可收（返回 0 而不是回绕）。
+        assert_eq!(low.shrink_flame_max(2), 0, "上限已是 0，收不到东西");
+        // 收到 0 之后这一局换不出任何东西：与"没开神火"同一个状态。
+        low.add_ember(10);
+        assert_eq!(low.ignite(5, 240), Ignite::NotEnough { have: 10, need: 5 });
+        assert_eq!(low.faith(), 0);
+    }
+
+    /// 棋手加神火上限：正常局 +1，**没开神火的局一点不加**。
+    ///
+    /// # 为什么第二条比第一条重要
+    ///
+    /// `flame_max == 0` 在这个结构里是"这一局根本没开神火"的哨兵
+    /// （旧口径与量具的 `SIM_FLAME=0`）。若这里把 0 推到 1，
+    /// `SIM_FLAME=0` 那一档会凭空长出一点火——量具靠"没有火"测纯推进曲线，
+    /// 多的那点火不会让任何断言变红，只会让读数与上一轮不可比。
+    /// 这类"读数的基准悄悄漂了"最难查，因为它看起来像数值配平问题。
+    #[test]
+    fn 加神火上限有界且不碰没开火的局() {
+        let mut run = demo().with_flame(5).with_flame_cap(5);
+        assert_eq!(run.grow_flame_max(1), 6, "上限 5 → 6");
+        assert_eq!(run.flame(), 5, "加的是上限，当前火不动");
+        assert_eq!(run.grow_flame_max(250), u8::MAX, "饱和不溢出");
+
+        let mut closed = demo().with_flame(0);
+        assert_eq!(closed.flame_max(), 0);
+        assert_eq!(closed.grow_flame_max(1), 0, "没开神火的局，上限仍是 0");
     }
 }

@@ -279,7 +279,7 @@ fn refresh_talent_panel(
             continue;
         };
         // `Pending` 必须当场标出来。这张牌**留在池子里**是刻意的
-        // （金档只有 2 条已实装、彩档一条都没有，滤掉会让 Lv4 只剩两行、Lv6 全空），
+        // （金档只有 2 条已实装、彩档只有「赊账」一条，滤掉会让 Lv4 只剩两行、Lv6 只剩一张），
         // 但它这一局什么都不会做——不写清楚，玩家会以为自己选了个强的。
         let mark = if t.status == tog_config::pilot::TalentStatus::Live {
             ""
@@ -329,6 +329,8 @@ fn pick_talent_keys(
     mut pilot: ResMut<crate::pilot::Pilot>,
     data: Res<GameData>,
     mut toast: ResMut<crate::cards::Toast>,
+    mut stamina: ResMut<crate::cards::Stamina>,
+    mut session: ResMut<crate::run::Session>,
 ) {
     if !pilot.has_pending_talent() {
         return;
@@ -352,14 +354,19 @@ fn pick_talent_keys(
     let Some((cfg, tier)) = pilot.pick_talent(idx, &data.config) else {
         return;
     };
+    // 即时效果（赊账这类）：在**选牌这一帧**结算一次。
+    //
+    // 它不走 `TalentBonus`——那本账记的是"本局持续修正"，消费点是每帧
+    // 或每次结算。把它混进去，任何一个按帧读账的地方都会变成每帧 +20 体力。
+    // 这里也必须是唯一入口：如果只在界面里加、不在规则层留函数，
+    // 测试就只能靠点键盘，而那种测试没人会写。
+    let instant = crate::pilot::apply_instant(cfg.effect, &mut stamina, &mut session.run);
     // 实装与否是卡面上的一个字段，不是两份真值：`live` 只在这里读一次。
     if cfg.status == tog_config::pilot::TalentStatus::Live {
-        toast.show(format!(
-            "天赋 · {}（{}档）：{}",
-            cfg.name,
-            tier.name(),
-            cfg.desc
-        ));
+        toast.show(match instant.as_deref() {
+            Some(line) => format!("天赋 · {}：{line}", cfg.name),
+            None => format!("天赋 · {}（{}档）：{}", cfg.name, tier.name(), cfg.desc),
+        });
     } else {
         toast.warn(format!(
             "{}：{}档天赋还没实装，本局不生效",
@@ -368,10 +375,11 @@ fn pick_talent_keys(
         ));
     }
     println!(
-        "天赋：拿到「{}」（{}档·{}）· 已拿 {} 张",
+        "天赋：拿到「{}」（{}档·{}）{}· 已拿 {} 张",
         cfg.name,
         tier.name(),
         cfg.id,
+        instant.map_or(String::new(), |s| format!("· {s}")),
         pilot.taken.len()
     );
 }
@@ -643,6 +651,9 @@ fn refresh_hud(
 
     // ① 顶栏主行：阶段 + 当前战况
     let stage = match state.get() {
+        // 菜单全屏盖住 HUD，玩家看不到这几行——但 `probe_ui` 与截图会读，
+        // 所以给一个诚实的值，而不是让它显示上一帧的"整备"。
+        AppState::Menu => "未开局",
         AppState::Ready => "整备",
         AppState::Battle => match phase.as_ref().map(|p| *p.get()) {
             Some(TurnPhase::Intro) => "交战 · 布阵",
@@ -686,12 +697,43 @@ fn refresh_hud(
         if flame_cfg.ember_per_ignite > 0 && flame_cfg.cap() > flame_cfg.initial {
             let ember = run.run.ember();
             let need = flame_cfg.ember_per_ignite;
+            let mut line = format!("   薪火 {ember}/{need}");
             if ember >= need {
-                status.push_str(&format!("   薪火 {ember}/{need} · 按 H 添薪"));
-            } else {
-                status.push_str(&format!("   薪火 {ember}/{need}"));
+                // 火满时添薪只剩"折香火"这一支。把按键写在它旁边，
+                // 而不是让玩家按下去才发现火满——那是一句迟到的解释。
+                line.push_str(if run.run.flame() >= run.run.flame_max() {
+                    " · H 折香火"
+                } else {
+                    " · H 添薪"
+                });
             }
+            // 助燃的提示只在**按了真会成**时出现：薪火够、场上有核心、
+            // 这一房还没烧过。三个条件缺一个，按下去就是一条失败提示，
+            // 而玩家会把它读成"这个键坏了"。
+            let room = run.run.current().map(|w| w.room);
+            let core = roster.gods.iter().any(|g| g.is_core);
+            let fresh = room.is_none_or(|r| !forge.burned(r));
+            if flame_cfg.ember_per_burn > 0 && ember >= flame_cfg.ember_per_burn && core && fresh {
+                line.push_str(" · J 助燃");
+            }
+            status.push_str(&line);
         }
+    }
+    // 合成契约：攒到第几次。
+    //
+    // 没有这一行，玩家只能靠"手牌栏突然多了一张锦囊"才知道这条规矩，
+    // 而那时他已经错过两次合成——第三次才看见，等于第一次是白合的。
+    // 与薪火行同级而不是塞进提示行：它和薪火一样，是**可以被攒起来的资源**。
+    let pact_need = data.config.shop.pools.pact_need;
+    if pact_need > 0 {
+        let pact = roster.book.pact();
+        // 满了就写"下一张合成即得"，比写 `3/3` 更有下一步感。
+        let tail = if pact + 1 >= pact_need {
+            " · 再合 1 次得锦囊"
+        } else {
+            ""
+        };
+        status.push_str(&format!("   合成 {pact}/{pact_need}{tail}"));
     }
     if let Some(s) = &session {
         status.push_str(&format!(
@@ -710,6 +752,8 @@ fn refresh_hud(
     //
     // 分阶段给提示：交战中还挂着"点击布阵"，玩家会以为战斗里也能补人。
     let hint = match state.get() {
+        // 空串而不是"点新游戏"：那句话说在菜单上，菜单自己有按钮。
+        AppState::Menu => String::new(),
         // 空棋盘是第一分钟唯一会卡住人的状态，提示必须回答"下一步点哪里"，
         // 而不是先罗列全部按键。
         AppState::Ready if roster.gods.is_empty() => format!(
@@ -810,6 +854,7 @@ fn refresh_hud(
     // ⑤ 开战按钮：只写"现在点它会怎样"，不写解释。
     //    空阵容的提示在点击时给（那时玩家才需要被教），按钮上只保留事实。
     let battle = match state.get() {
+        AppState::Menu => "未开局".to_string(),
         AppState::Ready if roster.gods.is_empty() => "开战 · 空阵容".to_string(),
         AppState::Ready => format!("开战 · {}/{}", roster.gods.len(), roster.capacity),
         AppState::Battle => "交战中…".to_string(),

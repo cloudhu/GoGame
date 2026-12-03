@@ -250,6 +250,25 @@ impl GearPool {
         true
     }
 
+    /// 撤回一次 [`Self::grant`]。返回 `false` 表示它本来就不在手里。
+    ///
+    /// 只给"钱付了、货没出成"的退款路径用（`forge::forge_free` 的唯一调用点）。
+    /// `wearer` 一并清掉：一件没到手的装备不该还被谁穿着，而那个状态
+    /// 只可能来自这一条路径——留着它在结构上写不出来，但清掉是免费的。
+    pub fn revoke(&mut self, idx: usize, tiers: &[TierCfg]) -> bool {
+        let Some(entry) = self.entries.get_mut(idx) else {
+            return false;
+        };
+        if !entry.owned {
+            return false;
+        }
+        entry.owned = false;
+        entry.wearer = None;
+        entry.tier = 1;
+        entry.derive(tiers);
+        true
+    }
+
     /// 升一阶。返回新阶位；`None` 表示满阶或未拥有。
     ///
     /// 花不花得起由调用方判断——这里只管记账。价格与阶位表在

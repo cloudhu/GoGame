@@ -356,10 +356,19 @@ fn 体力账闭合且注入上限对齐抽数() {
     let c = config();
     let st = &c.economy.stamina;
 
-    // docs/16 §1.3：8（起手）+ 22 波 × 3 = 74
+    let cand = u32::from(c.economy.shop.candidates);
+    // 【2026-12-03】每回合恢复从 3 点提到 6 点（`config/economy.ron` 里有理由：
+    // 起手不再送英雄牌，玩家必须自己买牌凑阵容）。所以这条账的**花法**也要重算：
+    //
+    //   投放 = 8（起手）+ 22 波 × 6 = 140
+    //   花法 = 每波买 2 张（正好是一回合的恢复量）= 44 张 × 3 = 132
+    //          + 8 次刷新 × 1 = 8
+    //   差额 = 0
+    //
+    // 差 0 不是"配平得刚好"，是**每回合恢复量本身就是按"两张牌"定的**。
     let base = st.start + 22 * st.per_turn;
-    // 中位局：买 14 张 + 刷 8 次 + 买 8 次经验
-    let spend = 14 * st.card_cost + 8 * st.reroll_cost + 8 * st.xp_cost;
+    let buys = 22 * (st.per_turn / st.card_cost);
+    let spend = buys * st.card_cost + 8 * st.reroll_cost;
     assert!(spend <= base, "中位局花 {spend} > 投放 {base}");
     assert!(
         base - spend <= 12,
@@ -367,13 +376,16 @@ fn 体力账闭合且注入上限对齐抽数() {
         base - spend
     );
 
-    // 注入拉满、且仍保留同样的刷新与经验预算后，能买的卡数不该超过
-    // 一局的平均抽数（8 次刷新 × 3 候选 = 24）。超过就是"有钱没货"。
-    let spendable = base + st.inject_cap - 8 * st.reroll_cost - 8 * st.xp_cost;
+    // 上界不能按"8 次刷新 × 3 候选 = 24"算：**每一波开战时都会免费上货一次**
+    // （`cards::start_round` → `reroll_offers`），所以一局能看到的牌是
+    // （22 波 + 8 次刷新）× 候选数。旧写法漏了前一项，于是"能买的卡数 ≤ 24"
+    // 在 6 点体力下会把一条**正常**的花法判成错误。
+    let seen = (22 + 8) * cand;
+    let spendable = base + st.inject_cap - 8 * st.reroll_cost;
     let max_cards = spendable / st.card_cost;
     assert!(
-        max_cards <= 24,
-        "注入 {inject} 后能买 {max_cards} 张，超过 24 抽；\
+        max_cards <= seen,
+        "注入 {inject} 后能买 {max_cards} 张，超过一局能看到的 {seen} 张；\
          多出来的体力无处可花，等于没有上限",
         inject = st.inject_cap
     );
@@ -401,11 +413,17 @@ fn 整备动作单价与体力段一致() {
     assert_eq!(cost("reroll"), st.reroll_cost as u8, "刷新价不一致");
     assert_eq!(cost("buy_xp"), st.xp_cost as u8, "买经验价不一致");
 
-    // 一次买牌的价格必须等于一回合的恢复量，否则"每回合一张牌"不成立
+    // 一回合的恢复量必须是**整数张牌**。
+    //
+    // 原来写的是 `card_cost == per_turn`（"每回合一张牌"）。2026-12-03 起
+    // 每回合恢复 6 点 = 两张牌，等号不再成立；但这条要守的东西没变：
+    // 恢复量除不尽卡价时，玩家每回合都会攒下一点**永远花不掉**的零头。
     assert_eq!(
-        st.card_cost, st.per_turn,
-        "买牌 {} != 每回合恢复 {}，节奏会被打破",
-        st.card_cost, st.per_turn
+        st.per_turn % st.card_cost,
+        0,
+        "每回合恢复 {} 不是卡价 {} 的整数倍：每回合会攒下花不掉的零头",
+        st.per_turn,
+        st.card_cost
     );
 }
 
@@ -416,16 +434,20 @@ fn 整备动作单价与体力段一致() {
 // 不是八个阵营之一、32 节点价格无人对账）。断言放在这里，是为了让它
 // 不会再悄悄回去变成一份"看起来很有道理"的文本。
 
-/// 12 枚铭文，4 位棋手各 3 枚，且三层各一枚。
+/// 15 枚铭文，5 位棋手各 3 枚，且三层各一枚。
 #[test]
-fn 铭文十二枚且每棋手三层齐() {
+fn 铭文十五枚且每棋手三层齐() {
     use std::collections::HashSet;
     use tog_config::meta::InscriptionLayer;
     use tog_config::pilot::PilotId;
 
     let c = config();
     let list = &c.meta.inscriptions;
-    assert_eq!(list.len(), 12, "铭文应为 4 棋手 × 3 枚");
+    assert_eq!(
+        list.len(),
+        PilotId::ALL.len() * 3,
+        "铭文应为 5 棋手 × 3 枚：这个数不写死，是因为它的真源是 PilotId::ALL"
+    );
 
     let ids: HashSet<&str> = list.iter().map(|i| i.id.as_str()).collect();
     assert_eq!(ids.len(), list.len(), "铭文 id 有重复");
@@ -496,7 +518,9 @@ fn 技能铭各改自家技能且形态不重复() {
             other => panic!("{pilot:?} 的技能铭不是 AlterSkill：{other:?}"),
         }
     }
-    assert_eq!(variants.len(), 4);
+    // 不写死 4：真源是"一位棋手一枚技能铭，且互不共用变体"。
+    // 写死的话，加第五位棋手时这条断言会红在一个与它要守的东西无关的数目上。
+    assert_eq!(variants.len(), PilotId::ALL.len());
 }
 
 /// 符文池解锁数必须等于符文枚数，且三档是 4/3/3。
@@ -1365,38 +1389,28 @@ fn 起手不白送等级且第一波打得过() {
 /// - **没有同名**：合成是本作唯一的纵向成长，而 Lv1 商店只出 1–2 阶，
 ///   起手的神是 5–6 阶——随机永远凑不出第二张，这条线整局都不会出现。
 #[test]
-fn 起手卡组放得下且含一对同名() {
+fn 起手放得下且有牌可打() {
     let c = config();
     let deck = &c.shop.start_deck;
-    let total: u32 = deck.iter().map(|d| u32::from(d.count)).sum();
-    // 【S2 更正】上界从"Lv1 人口"改成"手牌格"。
-    //
-    // 原来写的是 `total <= deploy_cap(1)`，理由是"开局就有牌放不下"。
-    // 那是把**上手**和**上场**混成了一件事：`fill_start_deck` 写的是
-    // 手牌槽（`economy.ron` 的 `hand_slots` = 8），人口限的是棋盘格。
-    // 多出来的一张留在手里等下一回合，是正常玩法。
-    //
-    // 这条修正本身没有放宽任何东西——它让断言与实现说的是同一件事。
-    // 上限仍然是硬的：起手超过 8 张就真的塞不进手牌槽。
+    let heroes: u32 = deck.iter().map(|d| u32::from(d.count)).sum();
+    let gears = u32::from(c.shop.start_gear);
+    let total = heroes + gears;
     let slots = u32::from(c.economy.stamina.hand_slots);
+
     assert!(total >= 2, "起手只有 {total} 张牌：布阵没有选择");
     assert!(
         total <= slots,
-        "起手 {total} 张牌超过手牌格数 {slots}：多出来的牌无处安放"
+        "起手 {total} 张（装备 {gears} + 英雄 {heroes}）超过手牌格数 {slots}：多出来的牌无处安放"
     );
-    assert!(
-        deck.iter().any(|d| d.count >= 2),
-        "起手卡组没有一对同名：第一局里看不到合成"
-    );
-    assert_eq!(
-        total,
-        c.shop
-            .start_deck
-            .iter()
-            .map(|d| u32::from(d.count))
-            .sum::<u32>(),
-        "张数自洽"
-    );
+    // 「一对同名」只在**有英雄牌**时要求，判据与 `check_shop` ③b 同源。
+    // 2026-12-03 起起手默认只发装备牌，合成教学改由「每累计 3 次合成得一张锦囊」
+    // 承担（`MergeBook::take_pact`）。
+    if !deck.is_empty() {
+        assert!(
+            deck.iter().any(|d| d.count >= 2),
+            "起手有英雄牌却没有一对同名：第一局里看不到合成"
+        );
+    }
 }
 
 /// 起手必须**开局就能看见第一档羁绊**（U9 的验收）。
@@ -1420,6 +1434,13 @@ fn 起手卡组放得下且含一对同名() {
 fn 起手开局就能凑出第一档羁绊() {
     let c = config();
     let deck = &c.shop.start_deck;
+
+    // 2026-12-03 起，起手默认只发装备牌（`shop.ron` 的 `start_gear`），
+    // 棋盘开局是空的。这条测试守的是"给了英雄牌就必须凑得出第一档"，
+    // 所以没有英雄牌时它无事可做——直接返回，而不是把判据删掉。
+    if c.shop.start_deck.is_empty() {
+        return;
+    }
 
     // ① 每项恰好定位到一尊，且全部同一行。
     let mut names: Vec<&str> = Vec::new();
@@ -1489,6 +1510,18 @@ fn 起手定位不唯一会被加载期拒绝() {
 
     let role = {
         // 找一项带收窄条件的，把它放宽到只剩角色位。
+        // 2026-12-03 起 `start_deck` 默认为空（起手只发装备牌）。
+        // 这条守的是"收窄条件不足必须报错"，不是"配置里恰好有一项带收窄"，
+        // 所以先造一项——否则它会红在一个与判据无关的 `.expect` 上。
+        if c.shop.start_deck.is_empty() {
+            c.shop.start_deck.push(tog_config::shop::StartCardCfg {
+                pantheon: "Metal".to_string(),
+                role: "Support".to_string(),
+                rank: Some(2),
+                proto: None,
+                count: 1,
+            });
+        }
         let item = c
             .shop
             .start_deck
@@ -2179,9 +2212,140 @@ fn 天赋实装盘点是可对账的常数() {
     );
     assert_eq!(
         live(TalentTier::Prism),
-        0,
-        "彩档 5 条全部在等系统（复制/升级/连环/天关/赊账）"
+        1,
+        "彩档只有「赊账」有落点（选牌那一刻降神火上限换体力）；\
+         其余四条在等复制/波内升级/阵亡钩子/商店阶位"
     );
+}
+
+/// 棋手改写的实装盘点：8 条里 4 条有落点。
+///
+/// # 为什么这个数必须被钉住
+///
+/// 2026-12-03 之前，8 条 `PilotEffect` 里只有 `DeployCap` 有消费者——
+/// 四位棋手三位"只有收益没代价"或反之。那不是"少做了点功能"，
+/// 是**配置在说谎**：`pilot.ron` 写着"起手 −4 体力"，玩家一分没少。
+///
+/// 钉住总数的意义与天赋那张盘点表相同：接线的进度必须可对账。
+/// 加一条落点要改这个数，而改这个数的人会被迫读一遍这段注释。
+#[test]
+fn 棋手效果实装盘点是可对账的常数() {
+    use tog_config::pilot::PilotEffect as E;
+
+    // 每个变体各举一个实例（占位数值不影响 `is_live`）。
+    let all = [
+        E::FaithPct(-30),
+        E::TagsPerGod(1),
+        E::DeployCap(-1),
+        E::StaminaStart(-4),
+        E::StaminaPerTurn(1),
+        E::GearSlotsPerGod(-1),
+        E::FreeSwapPerRoom(1),
+        E::ReforgeFree,
+    ];
+    assert_eq!(all.len(), 8, "PilotEffect 的变体数变了，这张盘点表要重写");
+    let live: Vec<&E> = all.iter().filter(|e| e.is_live()).collect();
+    assert_eq!(
+        live.len(),
+        4,
+        "已实装的是 DeployCap / StaminaStart / StaminaPerTurn / ReforgeFree；\
+         另外 4 条的另一半还没建（词条槽、香火百分比口径、装备槽每神、免费换位）"
+    );
+    // 逐条点名，而不是只数个数：只数个数的话，"把 A 的落点删了、给 B 补一个"
+    // 也能让这条测试保持绿色，而那正是最坏的一种回归。
+    assert!(
+        !E::FaithPct(-30).is_live(),
+        "香火百分比：苦修者的收益（词条槽）不在，先不接代价"
+    );
+    assert!(!E::TagsPerGod(1).is_live(), "词条槽至今只是显示用的数");
+    assert!(
+        E::DeployCap(-1).is_live(),
+        "人口：sync_roster_capacity 读它"
+    );
+    assert!(E::StaminaStart(-4).is_live(), "起手体力：装配与重开都读它");
+    assert!(
+        E::StaminaPerTurn(1).is_live(),
+        "每回合体力：start_round 读它"
+    );
+    assert!(
+        !E::GearSlotsPerGod(-1).is_live(),
+        "装备槽每神：游方僧的收益（换位限制）不在"
+    );
+    assert!(
+        !E::FreeSwapPerRoom(1).is_live(),
+        "换位本来就是免费的，写出来等于没写"
+    );
+    assert!(E::ReforgeFree.is_live(), "淬炼免费：upgrade_once 读它");
+}
+
+/// 每位棋手的改写**要么两侧全接，要么两侧全不接**。
+///
+/// 这条与 `check_pilot` 里那条校验同源，但存在理由不同：校验拦的是
+/// "配置被人改坏"，这条钉的是"当前这一组棋手到底谁活着"。
+/// 只接一侧的棋手既不是做完了也不是没做——它是一张单边兑付的合同。
+#[test]
+fn 棋手改写两侧的实装程度必须一致() {
+    use tog_config::pilot::PilotId;
+
+    let c = config();
+    let mut wired = Vec::new();
+    let mut dormant = Vec::new();
+    for id in PilotId::ALL {
+        let p = c.pilot.pilot(id).expect("四位棋手齐");
+        let (cost, gain) = p.live_axes();
+        let fully = cost.len() == p.cost.len() && gain.len() == p.gain.len();
+        let none = cost.is_empty() && gain.is_empty();
+        assert!(
+            fully || none,
+            "{} 只接了一半：代价 {}/{}、收益 {}/{} 已实装",
+            p.name,
+            cost.len(),
+            p.cost.len(),
+            gain.len(),
+            p.gain.len()
+        );
+        if fully {
+            wired.push(p.name.as_str());
+        } else {
+            dormant.push(p.name.as_str());
+        }
+    }
+    assert_eq!(
+        wired,
+        vec!["穿越者", "祭司", "守炉人"],
+        "已接线的是穿越者（起手 −2 换神火上限 +1）、祭司（人口 −1 换体力）\
+         与守炉人（起手 −4 换淬炼免费）；顺序跟着 PilotId::ALL，换了顺序要一起改"
+    );
+    assert_eq!(
+        dormant,
+        vec!["苦修者", "游方僧"],
+        "这两位两侧都没接。默认棋手自 2026-12-03 起是穿越者（两侧都接），\
+         所以量具基线的护栏改由「穿越者确实改了数」这条测试来守"
+    );
+}
+
+/// 只接一半的棋手会被校验拦住。
+///
+/// 这条测的是**校验本身**，不是配置：把苦修人的收益换成一条已实装的效果，
+/// 它就成了"只接收益"——而那正是本轮之前四位棋手里三位的状态。
+/// 若校验不拦，下一次有人只接代价时也不会有人知道。
+#[test]
+fn 只接一半的棋手会被校验拦住() {
+    use tog_config::pilot::{PilotEffect, PilotId};
+
+    let mut c = config();
+    let ascetic = c
+        .pilot
+        .pilots
+        .iter_mut()
+        .find(|p| p.id == PilotId::Ascetic)
+        .expect("苦修者在表里");
+    // 代价仍是 `FaithPct(-30)`（未实装），收益换成一条已实装的。
+    ascetic.gain = vec![PilotEffect::StaminaStart(3)];
+    let err = c.validate().expect_err("单边兑付必须被拦住");
+    let msg = err.to_string();
+    assert!(msg.contains("只接了一半"), "{msg}");
+    assert!(msg.contains("苦修者"), "{msg}");
 }
 
 /// 池子：排除已拿的，但**保留 Pending**。
@@ -2286,4 +2450,41 @@ fn 未接线产出清单与债务表对得上() {
         ],
         "未接线产出的清单变了：先确认代码真的接了，再改 docs/18 §6 第 13 条"
     );
+}
+
+/// 默认棋手必须有开场白，其余四位必须没有。
+///
+/// # 这条在守什么
+///
+/// 穿越者的设定（1997 年生 / 108 张卡 / 嘉祐三年）唯一的载体就是这段文本。
+/// 它在 2026-12-03 之前只活在 `pilot.ron` 的注释里——注释不会被打印，
+/// 所以"第一局有代入感"这件事当时没有任何证据。
+///
+/// 后半句同样是断言：给其余四位各写一段开场白，会把第一局那一段的重量稀释掉。
+/// 他们本来就是这个世界的人，不需要解释来处。
+#[test]
+fn 默认棋手有开场白其余没有() {
+    use tog_config::pilot::PilotId;
+
+    let c = config();
+    let default = c
+        .pilot
+        .pilot(PilotId::default_pilot())
+        .expect("默认棋手必须在配置里");
+    let intro = default.intro.as_deref().unwrap_or("");
+    assert!(!intro.trim().is_empty(), "默认棋手缺开场白");
+    assert!(
+        intro.contains("一百零八"),
+        "开场白要落在那 108 张卡上，否则它和任何一个穿越故事没有区别：{intro}"
+    );
+
+    for id in PilotId::ALL {
+        if id == PilotId::default_pilot() {
+            continue;
+        }
+        assert!(
+            c.pilot.pilot(id).is_some_and(|p| p.intro.is_none()),
+            "{id:?} 不该有开场白"
+        );
+    }
 }

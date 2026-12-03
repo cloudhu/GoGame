@@ -22,7 +22,7 @@ use tog_config::combat::ProtoKeyCfg;
 use crate::board::{
     BoardShape, CELL, CellTile, GodEntry, MergeKey, PantheonView, Roster, spawn_god,
 };
-use crate::cards::{CardPool, Hand};
+use crate::cards::{CardPool, Hand, HandCard};
 use crate::ctx::Deployer;
 use crate::run::Session;
 use crate::state::AppState;
@@ -60,6 +60,15 @@ impl Default for Deploy {
 }
 
 impl Deploy {
+    /// 取一个随机数。与自动布阵共用同一个 LCG 源。
+    ///
+    /// 开这个口子而不是让调用方自己造种子：`Deploy.rng` 是**这一局唯一**的
+    /// 随机源，截图与量具的可复现性全靠它。第二处随机源一旦出现，
+    /// "同一份配置跑两次不一样"就会变成一件没法归因的事。
+    pub(crate) fn next_rand(&mut self) -> u64 {
+        next_rand(&mut self.rng)
+    }
+
     /// 是否处于"手上有牌待放置"的状态（选中或拖拽）。
     #[must_use]
     pub fn pending(&self) -> bool {
@@ -217,6 +226,12 @@ pub(crate) struct DeployCtx {
     /// 出牌路径只拿它写提示（"面板 ×1.20"），真正乘法在开战组装时做。
     /// 放在同一包里是为了让"提示写的数"和"战斗里乘的数"只有一个来源。
     pub awake_mult: f32,
+    /// 累计几次合成换一张锦囊（`shop.ron` 的 `pools.pact_need`）。
+    ///
+    /// 放在这里而不是让 `play_card` 去读配置：`play_card` 现在只有
+    /// `roster` / `hand` / `deploy` 三样，为它引进整个 `GameData`
+    /// 会让四个入口（点击、双击、拖拽、自动）全部多一条"配置必须存在"的依赖。
+    pub pact_need: u8,
 }
 
 /// 处理一次格子点击。
@@ -270,7 +285,17 @@ fn play_card(
     // 打给已站人的格子会先被"该格已有单位"挡住，于是他必须找一个空格
     // 才能升级——而升级不该和位置有关。拖拽同理：拖到任何地方，
     // 只要场上有同名，这一次就是合成。
-    if let Some(card) = hand.slots.get(slot).cloned().flatten()
+    // 非英雄牌（装备 / 锦囊 / 效果）不走这条路：它们**点击那一刻就结算**
+    // （`cards::resolve_special_plays`），因为装备是穿在人身上、锦囊和效果
+    // 根本没有落点。这里先过滤成英雄，是为了让"把装备牌拖到格子上"
+    // 落到下面那个 `Rejected`，而不是让它静默地什么都不发生。
+    let hero = hand
+        .slots
+        .get(slot)
+        .and_then(Option::as_ref)
+        .and_then(HandCard::as_hero)
+        .cloned();
+    if let Some(card) = hero
         && let Some(idx) = roster.gods.iter().position(|g| g.name == card.name)
     {
         // 材料判定三要素（万象棋）：名字已对，还要阶位与形态一致。
@@ -293,6 +318,22 @@ fn play_card(
             return ClickOutcome::Rejected("这张牌已经打出去了");
         }
         let state = roster.book.record_copy(key, ctx.merge_max);
+        // ── 合成契约：攒够 `pact_need` 次合成，换一张锦囊牌 ──
+        //
+        // 顺序是"先加、再取"两件事，不是一行：
+        //   `bump_pact` 无条件 +1；`take_pact` 只在**够了**的时候扣 `need`。
+        // 于是不够时计数留着等下一次合成——这正是"攒"的字面意思。
+        //
+        // 扣在**发牌成功**这一侧（`take_pact` 与 `push` 紧挨着）：
+        // 手牌满时牌发不出去，若计数已经清掉，那三次合成就是白费。
+        // 这里恰好不会满——同名牌刚从槽里被 `take` 走，至少空出一格。
+        roster.book.bump_pact();
+        if roster.book.take_pact(ctx.pact_need) {
+            hand.push(HandCard::Trick);
+            // 自动路径靠这一行回答"锦囊到底有没有发出来"；
+            // 玩家看到的是手牌栏里多了一张金色的「锦囊」。
+            println!("▶ 锦囊：累计 {} 次合成 → 得一张锦囊牌", ctx.pact_need);
+        }
         let god = &mut roster.gods[idx];
         god.merges = state.merges();
         god.awake = state.awake;
@@ -327,10 +368,18 @@ fn play_card(
         // 他才知道这是一个规则，不是一次故障。
         return ClickOutcome::Rejected("上阵已满：点场上单位可撤下，或按 E 升棋手涨人口");
     }
-    let Some(card) = hand.take(slot) else {
+    let Some(taken) = hand.take(slot) else {
         // 选中的槽位被别处清空了：状态自愈，不要让玩家卡在"手上没牌却说要放置"
         deploy.selected = None;
         return ClickOutcome::Rejected("这张牌已经打出去了");
+    };
+    let HandCard::Hero(card) = taken else {
+        // 兜底。上面的 `as_hero` 已经把它挡住了，正常走不到这里。
+        // **放回去而不是吞掉**：吞掉会让一张牌凭空消失，
+        // 而玩家看到的是"我点了它，然后它就没了"——查不到任何日志。
+        hand.slots[slot] = Some(taken);
+        deploy.selected = None;
+        return ClickOutcome::Rejected("这张牌直接点它就能用，不用选格子");
     };
     // 这尊神本局可能已经打过牌（撤下、换位、再上阵）：账本里记着进度。
     // 这一张同样算"又打出一张同名卡"，进度继续走——否则玩家换个位置
@@ -392,7 +441,7 @@ fn play_card(
                 &MergeKey::of(&card.name, card.rank, card.proto),
                 ctx.merge_max,
             );
-            hand.push(card);
+            hand.push(HandCard::Hero(card));
             ClickOutcome::Rejected("上阵失败")
         }
     }
@@ -412,7 +461,7 @@ fn merge_if_present(
     slot: usize,
     ctx: DeployCtx,
 ) -> Option<ClickOutcome> {
-    let card = hand.slots.get(slot).and_then(Option::as_ref)?;
+    let card = hand.slots.get(slot).and_then(Option::as_ref)?.as_hero()?;
     if !roster.gods.iter().any(|g| g.name == card.name) {
         return None;
     }
@@ -473,6 +522,7 @@ fn play_card_by_plan(
         .slots
         .get(slot)
         .and_then(Option::as_ref)
+        .and_then(HandCard::as_hero)
         .map(|c| c.proto)
     else {
         // 槽位在手牌被别处清空后才轮到：与 `play_card` 里同一条自愈路径。
@@ -572,7 +622,7 @@ fn withdraw_at(
         return ClickOutcome::Rejected("卡池里找不到这张牌");
     };
     // 先回手牌、再删单位：反过来的话，手牌满时会出现"人没了、牌也没了"。
-    if !hand.push(card) {
+    if !hand.push(HandCard::Hero(card)) {
         return ClickOutcome::Rejected("手牌已满，无法回收");
     }
     if roster.undeploy(id).is_none() {
@@ -615,15 +665,21 @@ fn apply_outcome(outcome: ClickOutcome, ex: &mut Deployer, shape: &BoardShape) {
             stacks,
             max,
             ..
-        } => ex
-            .toast
-            .show(format!("{name} 同名转化：Lv{level}（{stacks}/{max}）")),
+        } => {
+            // 自动局没人看 toast。合成次数是本轮新规则的计数源
+            // （每 3 次换一张锦囊），而"每 3 次"里的前两次只有这一行能看见——
+            // 缺了它，日志里"锦囊没出现"与"一次都没合"长得一模一样。
+            println!("▶ 合成：{name} Lv{level}（{stacks}/{max}）");
+            ex.toast
+                .show(format!("{name} 同名转化：Lv{level}（{stacks}/{max}）"));
+        }
         ClickOutcome::Awakened { god, mult } => {
             // 两种来历都要覆盖：原地叠满（已在场）与"这一张既是上阵又叠满"（不在场）。
             // 按 id 查模型，缺了才建——无条件 `spawn_god` 会让原地觉醒的英雄多出一尊。
             if !ex.roots.iter().any(|(_, root)| root.id == god.id) {
                 spawn_god(&mut ex.commands, &ex.assets, &mut ex.materials, shape, &god);
             }
+            println!("▶ 觉醒：{} 面板 ×{mult:.2}", god.name);
             ex.toast
                 .awake(format!("{} 觉醒！面板 ×{mult:.2}，金冠加身", god.name));
         }
@@ -835,6 +891,7 @@ fn update_hover_tile(
         let slot = deploy.dragging().or(deploy.selected);
         let merging = slot
             .and_then(|s| hand.slots.get(s).and_then(Option::as_ref))
+            .and_then(HandCard::as_hero)
             .is_some_and(|c| roster.gods.iter().any(|g| g.name == c.name));
         let color = if merging {
             Color::srgba(1.00, 0.82, 0.42, 0.34)
@@ -854,7 +911,13 @@ fn update_hover_tile(
 /// 单独抽出来是因为它是**一条规则**（"取最靠左的那张"），而不是一次取值：
 /// 将来若改成"取最便宜的"或"取最后打出的那张"，只改这里一处。
 fn first_hand_slot(hand: &Hand) -> Option<usize> {
-    hand.slots.iter().position(Option::is_some)
+    // 只找**英雄牌**：这条是"不指定牌"的三个入口共用的取法，
+    // 而装备/锦囊/效果走的是点击即结算（`cards::resolve_special_plays`）。
+    // 取到一张装备牌再交给 `play_card`，结果是每 0.6 秒报一次
+    // "这张牌不用选格子"，把真正的提示刷掉。
+    hand.slots
+        .iter()
+        .position(|s| s.as_ref().is_some_and(|c| c.as_hero().is_some()))
 }
 
 /// 手牌里第一张**打得出去**的牌。`None` 表示这一波已经布完。
@@ -871,7 +934,7 @@ fn next_deployable(roster: &Roster, hand: &Hand, shape: &BoardShape) -> Option<u
     let any_free = (0..shape.rows_per_side())
         .any(|row| (0..shape.cols).any(|col| roster.occupant(row, col).is_none()));
     hand.slots.iter().position(|slot| {
-        let Some(card) = slot else {
+        let Some(card) = slot.as_ref().and_then(HandCard::as_hero) else {
             return false;
         };
         roster.gods.iter().any(|g| g.name == card.name) || (roster.has_room() && any_free)
@@ -1088,6 +1151,7 @@ mod tests {
             merge_levels: 8,
             merge_max: 3,
             awake_mult: 1.2,
+            pact_need: 3,
         }
     }
 
@@ -1097,7 +1161,7 @@ mod tests {
             slots: vec![None; 8],
         };
         for i in 0..hand_cards {
-            hand.slots[i] = Some(card(&format!("神{i}")));
+            hand.slots[i] = Some(HandCard::Hero(card(&format!("神{i}"))));
         }
         let pool = CardPool::for_test(vec![card("神0"), card("神1"), card("神2"), card("神3")]);
         (roster, hand, pool)
@@ -1171,8 +1235,8 @@ mod tests {
         // 单边 4 行、4 列：中央两列的列心距并列，落点因此可预期。
         let shape = BoardShape { rows: 8, cols: 4 };
         let (mut roster, mut hand, _pool) = fixture(6, 2);
-        hand.slots[0] = Some(card_with("法师甲", ProtoKeyCfg::Mage));
-        hand.slots[1] = Some(card_with("坦克乙", ProtoKeyCfg::Tank));
+        hand.slots[0] = Some(HandCard::Hero(card_with("法师甲", ProtoKeyCfg::Mage)));
+        hand.slots[1] = Some(HandCard::Hero(card_with("坦克乙", ProtoKeyCfg::Tank)));
         let mut deploy = Deploy::default();
 
         for i in 0..2 {
@@ -1234,9 +1298,9 @@ mod tests {
     fn 人口满了自动布阵会跳过打不出的牌() {
         let shape = BoardShape { rows: 8, cols: 8 };
         let (mut roster, mut hand, _pool) = fixture(1, 3);
-        hand.slots[0] = Some(card_with("关胜", ProtoKeyCfg::Warrior));
-        hand.slots[1] = Some(card_with("朱仝", ProtoKeyCfg::Support));
-        hand.slots[2] = Some(card_with("关胜", ProtoKeyCfg::Warrior));
+        hand.slots[0] = Some(HandCard::Hero(card_with("关胜", ProtoKeyCfg::Warrior)));
+        hand.slots[1] = Some(HandCard::Hero(card_with("朱仝", ProtoKeyCfg::Support)));
+        hand.slots[2] = Some(HandCard::Hero(card_with("关胜", ProtoKeyCfg::Warrior)));
         let mut deploy = Deploy::default();
         // 先按正常路径上一尊，占满容量 1。
         let first = play_card_by_plan(&mut roster, &mut hand, &mut deploy, &shape, 0, ctx());
@@ -1317,7 +1381,7 @@ mod tests {
         let outcome = click_cell(&mut roster, &mut hand, &pool, &mut deploy, 2, 4, ctx());
         assert!(matches!(outcome, ClickOutcome::Undeployed(_)));
         assert!(roster.gods.is_empty());
-        assert!(hand.slots.iter().flatten().any(|c| c.name == "神0"));
+        assert!(hand.slots.iter().flatten().any(|c| c.name() == "神0"));
     }
 
     #[test]
@@ -1331,7 +1395,7 @@ mod tests {
         // 把手牌全部填满
         for (i, slot) in hand.slots.iter_mut().enumerate() {
             if slot.is_none() {
-                *slot = Some(card(&format!("填充{i}")));
+                *slot = Some(HandCard::Hero(card(&format!("填充{i}"))));
             }
         }
         let outcome = click_cell(&mut roster, &mut hand, &pool, &mut deploy, 1, 1, ctx());
@@ -1389,7 +1453,7 @@ mod tests {
         assert_eq!(roster.gods.len(), 1);
 
         // 第二张同名：转化，不新增。
-        hand.slots[0] = Some(card("神0"));
+        hand.slots[0] = Some(HandCard::Hero(card("神0")));
         let merged = place(&mut roster, &mut hand, &pool, &mut deploy, 0, 1, 1);
         let ClickOutcome::Merged {
             level, stacks, max, ..
@@ -1413,7 +1477,7 @@ mod tests {
         place(&mut roster, &mut hand, &pool, &mut deploy, 0, 0, 3);
 
         for i in 0..2 {
-            hand.slots[0] = Some(card("神0"));
+            hand.slots[0] = Some(HandCard::Hero(card("神0")));
             let out = place(&mut roster, &mut hand, &pool, &mut deploy, 0, 0, 0);
             assert!(
                 matches!(out, ClickOutcome::Merged { .. }),
@@ -1424,7 +1488,7 @@ mod tests {
         assert_eq!(roster.gods[0].merges, 2);
         assert!(!roster.gods[0].awake, "两次合成不是觉醒点");
 
-        hand.slots[0] = Some(card("神0"));
+        hand.slots[0] = Some(HandCard::Hero(card("神0")));
         let third = place(&mut roster, &mut hand, &pool, &mut deploy, 0, 0, 0);
         let ClickOutcome::Awakened { god, mult } = third else {
             panic!("第三次合成应当觉醒，实际 {third:?}");
@@ -1433,7 +1497,14 @@ mod tests {
         assert_eq!(god.merges, 3);
         assert_eq!(god.level, 124, "100 + 3 × 8：觉醒这一张同样 +8 级");
         assert!((mult - 1.2).abs() < 1e-6, "乘区来自 ctx，不是写死的");
-        assert!(hand.slots[0].is_none(), "觉醒也是打出一张牌，牌必须被消耗");
+        // 第 3 次合成同时兑现「攒 3 次合成 → 一张锦囊」，锦囊落在
+        // 刚被 `take` 空出来的那一格上。所以这里不再是"槽位空"，
+        // 而是"打出去的那张牌换成了锦囊"——这正是新机制可见的样子。
+        assert!(
+            matches!(hand.slots[0], Some(HandCard::Trick)),
+            "第 3 次合成应发一张锦囊，实际 {:?}",
+            hand.slots[0]
+        );
         assert_eq!(roster.gods.len(), 1, "觉醒不新增单位");
         assert!(roster.book.awake_count() == 1, "账本要记住这尊已觉醒");
     }
@@ -1449,12 +1520,12 @@ mod tests {
         let mut deploy = Deploy::default();
         place(&mut roster, &mut hand, &pool, &mut deploy, 0, 0, 3);
         for _ in 0..3 {
-            hand.slots[0] = Some(card("神0"));
+            hand.slots[0] = Some(HandCard::Hero(card("神0")));
             place(&mut roster, &mut hand, &pool, &mut deploy, 0, 0, 0);
         }
         assert!(roster.gods[0].awake);
 
-        hand.slots[0] = Some(card("神0"));
+        hand.slots[0] = Some(HandCard::Hero(card("神0")));
         let out = place(&mut roster, &mut hand, &pool, &mut deploy, 0, 0, 0);
         assert!(
             matches!(out, ClickOutcome::Rejected(_)),
@@ -1478,7 +1549,7 @@ mod tests {
         let mut deploy = Deploy::default();
 
         place(&mut roster, &mut hand, &pool, &mut deploy, 0, 0, 0);
-        hand.slots[0] = Some(card("神0"));
+        hand.slots[0] = Some(HandCard::Hero(card("神0")));
         place(&mut roster, &mut hand, &pool, &mut deploy, 0, 0, 0);
         assert_eq!(
             roster.gods[0].merges, 1,
@@ -1525,7 +1596,7 @@ mod tests {
 
         let mut other = card("神0");
         other.proto = tog_config::combat::ProtoKeyCfg::Warrior;
-        hand.slots[0] = Some(other);
+        hand.slots[0] = Some(HandCard::Hero(other));
         let out = place(&mut roster, &mut hand, &pool, &mut deploy, 0, 0, 0);
         assert!(
             matches!(out, ClickOutcome::Rejected(_)),
@@ -1544,7 +1615,7 @@ mod tests {
         place(&mut roster, &mut hand, &pool, &mut deploy, 0, 0, 3);
         assert!(!roster.has_room(), "容量 1 且已有 1 尊，应当满员");
 
-        hand.slots[0] = Some(card("神0"));
+        hand.slots[0] = Some(HandCard::Hero(card("神0")));
         let out = place(&mut roster, &mut hand, &pool, &mut deploy, 0, 1, 1);
         assert!(
             matches!(out, ClickOutcome::Merged { .. }),
@@ -1604,7 +1675,7 @@ mod tests {
         assert_eq!(roster.gods.len(), 1);
 
         // 第二张也是"神0"：容量 1 已满，但这是一次升级。
-        hand.slots[1] = Some(card("神0"));
+        hand.slots[1] = Some(HandCard::Hero(card("神0")));
         let out = play_card_auto(&mut roster, &mut hand, &mut deploy, &shape8(), 1, ctx());
         match out {
             ClickOutcome::Merged { stacks, level, .. } => {
@@ -1624,7 +1695,7 @@ mod tests {
         let mut deploy = Deploy::default();
         play_card(&mut roster, &mut hand, &mut deploy, 0, (1, 2), ctx());
 
-        hand.slots[1] = Some(card("神0"));
+        hand.slots[1] = Some(HandCard::Hero(card("神0")));
         let out = play_card(&mut roster, &mut hand, &mut deploy, 1, (1, 2), ctx());
         assert!(
             matches!(out, ClickOutcome::Merged { .. }),
@@ -1694,6 +1765,7 @@ mod tests {
             merge_levels: c.shop.pools.same_name_levels,
             merge_max: c.shop.pools.same_name_max_stacks,
             awake_mult: c.shop.pools.awake_pv_mult,
+            pact_need: 3,
             rallied: false,
         };
 

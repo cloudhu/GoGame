@@ -64,6 +64,18 @@ pub struct Forge {
     /// 再打赢时 `room_cleared` 会再一次为 `Some`——不记一笔，
     /// 同一个房会被发两次装备，而"烧神火重打"就变成了刷装备的手段。
     granted_rooms: Vec<u8>,
+    /// 已经助燃过的房号。
+    ///
+    /// # 为什么要按房限一次
+    ///
+    /// 薪火是一整局攒下来的，而整备页的自动路径**每帧都在跑**。
+    /// 不按房限次的话，一次整备会在几十帧里把半局的柴全烧成装备——
+    /// 日志上是一串"助燃"，而玩家在手动局里根本来不及看见它发生。
+    /// 更糟的是它会和添薪抢同一笔薪火：火烧掉之后再也补不回来，
+    /// 而补火恰恰是薪火存在的理由。
+    ///
+    /// 按房限一次同时是一个可读的设计：**一房一炉**。炉子要等换房才重新点得着。
+    burned_rooms: Vec<u8>,
 }
 
 impl Forge {
@@ -103,6 +115,7 @@ impl Forge {
             stones: 0,
             forged: 0,
             granted_rooms: Vec::new(),
+            burned_rooms: Vec::new(),
         }
     }
 
@@ -116,6 +129,7 @@ impl Forge {
         self.stones = 0;
         self.forged = 0;
         self.granted_rooms.clear();
+        self.burned_rooms.clear();
     }
 
     /// 第 `i` 种基础件有几件。
@@ -146,6 +160,15 @@ impl Forge {
     #[must_use]
     pub fn first_stock(&self) -> Option<usize> {
         self.counts.iter().position(|c| *c > 0)
+    }
+
+    /// 这一房是否已经助燃过。
+    ///
+    /// 给界面用：提示行不该在"按了必然失败"的时候还挂着 `J 助燃`。
+    /// 一个永远失败的提示比没有提示更伤——玩家会以为是自己按错了。
+    #[must_use]
+    pub fn burned(&self, room: u8) -> bool {
+        self.burned_rooms.contains(&room)
     }
 
     /// 库存总数。
@@ -229,6 +252,20 @@ pub enum ForgeError {
     /// 这个状态今天不该出现（`upgrade_cost` 返回 `Some` 隐含 `tier < max`）。
     /// 留着是因为"不该出现"的分支如果被并进别的原因，它就再也查不出来了。
     TierRejected { name: String },
+    /// 场上没有 `role: Core` 的神：助燃要用核心当炉子。
+    ///
+    /// 与 [`Self::NotDeployed`] 分开：后者是"还没选人"（点一下棋盘就好），
+    /// 前者是"场上这几位都不是核心"（要换阵容）。下一步完全不同。
+    NoCore,
+    /// 薪火不够助燃。
+    NotEnoughEmber { have: u8, need: u8 },
+    /// 这一房已经助燃过了。
+    ///
+    /// 一房一炉：见 `Forge::burned_rooms` 的注释。它同时挡住
+    /// "自动路径一帧一烧"和"玩家在同一房把半局薪火倒空"。
+    BurnedThisRoom { room: u8 },
+    /// 选中神这个方向（原型）的成装已经全铸过了，助燃无件可出。
+    FreeAllForged { proto: String },
 }
 
 impl fmt::Display for ForgeError {
@@ -253,6 +290,16 @@ impl fmt::Display for ForgeError {
             }
             Self::TierRejected { name } => {
                 write!(f, "{name} 升不上去（阶位表与价格表不一致）")
+            }
+            Self::NoCore => write!(f, "场上没有核心：助燃要拿核心当炉子"),
+            Self::NotEnoughEmber { have, need } => {
+                write!(f, "助燃要 {need} 薪火，现有 {have}（铸件 +1、升阶 +2）")
+            }
+            Self::BurnedThisRoom { room } => {
+                write!(f, "房 {room} 已经助燃过：一房一炉，换房才能再点")
+            }
+            Self::FreeAllForged { proto } => {
+                write!(f, "{proto} 方向的成装已经全铸过了，助燃没有可出的件")
             }
         }
     }
@@ -423,6 +470,7 @@ fn add_ember(
 ///
 /// `F` 与自动路径共用。体力价读 `rooms.prep.actions` 里 `tier_up` 那一行，
 /// 不写死 1——写死的话，改配置的人会发现"体力扣得和面板上写的不一样"。
+/// `pilot` 在场时会把它改成 0（守炉人的 `ReforgeFree`），见下面那段注释。
 /// `only = Some(id)` 只给那一尊升（玩家按 `T` 时的语义）；
 /// `None` 则挑**第一个身上有装备**的（自动路径的语义）。
 ///
@@ -433,11 +481,16 @@ fn add_ember(
 /// 只看 `selected` 的话，自动路径会一直回报"这尊身上还没有装备"，
 /// 于是淬炼石攒到 500 也一件都升不上去，而日志上看不出为什么
 /// （2026-12-03 实机第一局就是这样：三件都铸了、一次升阶都没有）。
+// 8 个形参越了 clippy 的阈值（7）。这里不合并成结构体：八个参数里
+// 五个是**互不相干**的可变资源（装备池、铸造台、体力、局、阵容），
+// 打包只会多一层要单独维护的借用样板，而借用检查仍然要逐个可变借用。
+#[allow(clippy::too_many_arguments)]
 fn upgrade_once(
     pool: &mut GearPool,
     forge: &mut Forge,
     roster: &Roster,
     data: &GameData,
+    pilot: &crate::pilot::Pilot,
     stamina: &mut Stamina,
     run: &mut Run,
     only: Option<u32>,
@@ -479,14 +532,27 @@ fn upgrade_once(
             have: forge.stones,
         });
     }
-    let cost_stamina = data
-        .config
-        .rooms
-        .prep
-        .actions
-        .iter()
-        .find(|a| a.id == "tier_up")
-        .map_or(1, |a| u32::from(a.cost));
+    // 淬炼价过棋手：守炉人的全部收益就是"这一步不花体力"（`docs/16 §3`）。
+    //
+    // 这一条以前不存在，于是 `ReforgeFree` 从 S0 起就写在配置里、
+    // 却从来没有被任何代码读过——守炉人只付了 `StaminaStart(-4)`，
+    // 一分钱收益都没拿到。判据收在 `upgrade_once` 里而不是两个调用点各算一次：
+    // 手动按 `T` 与 `TOG_AUTO_FORGE` 走的是同一笔账，分开算迟早分叉，
+    // 而分叉的症状是"自动局淬炼免费、手动局收费"。
+    //
+    // 免费时**直接是 0**，不是"跳过检查"：下面的 `stamina.current < 0`
+    // 恒为假，于是免费这条路连余额都不读——这正是"不消耗体力"该有的形状。
+    let cost_stamina = if pilot.reforge_free(&data.config) {
+        0
+    } else {
+        data.config
+            .rooms
+            .prep
+            .actions
+            .iter()
+            .find(|a| a.id == "tier_up")
+            .map_or(1, |a| u32::from(a.cost))
+    };
     if stamina.current < cost_stamina {
         return Err(ForgeError::NotEnoughStamina {
             need: cost_stamina,
@@ -509,7 +575,104 @@ fn upgrade_once(
     Ok((format!("{name} 升到 T{now}（花 {cost} 淬炼石）"), ember))
 }
 
-/// 整备页按键：`F` 铸造、`T` 升阶、`H` 添薪（点火）。
+/// 助燃：把薪火烧成**一件成装**（免基础件、免体力、一房一次）。
+///
+/// # 它补的是回路缺失的那条边
+///
+/// 薪火之前的流水线是单向的：整备 → 薪火 → 神火 → 重打 → 整备。
+/// 这条边只回答"打不过时还有没有得退"，不回答"打之前要不要变强"。
+/// 于是玩家攒到上限之后只剩一个出口（240 香火），而那个出口
+/// 明显比"留着火"差——它不是一个选择，是一个收据。
+///
+/// 助燃把同一笔薪火接到**整备**上：6 点柴 → 一件成装。
+/// 两个出口的代价可比（6 比 5），收益不可比（永久一件 vs 一次重打），
+/// 所以答案取决于"这一房我需不需要保险"——那正是决策。
+///
+/// # 为什么需要核心
+///
+/// 核心是这套机制的炉心（`docs/18 §6.17`：整备喂养核心、核心放大收益）。
+/// 加一条"炉心必须在场"，核心才不只是 +1 薪火的被动件，而是一个
+/// 位置决策：把它换下去，薪火线就只剩一半。
+///
+/// # 为什么先给件、后扣柴
+///
+/// 与 [`forge_once`] 同一条理由：先扣后给，`grant` 一失败就是"付了柴、
+/// 没拿到件"。这里的 `grant` 只可能在"已拥有/下标越界"时失败，
+/// 而两者都被上面的 `find` 排除——但"被排除"是推理，不是结构。
+/// 反过来，扣柴那一步同样不该失败（刚查过 `ember >= cost`），
+/// 所以它失败时**退柴**，让"付了没拿到"这个状态在两边都不成立。
+fn forge_free(
+    pool: &mut GearPool,
+    forge: &mut Forge,
+    roster: &Roster,
+    data: &GameData,
+    run: &mut Run,
+) -> Result<String, ForgeError> {
+    let flame = &data.config.rooms.flame;
+    // 炉心：场上任意一尊 `role: Core` 上阵。与 `add_ember` 读同一个字段——
+    // 两处各查一次配置的话，"薪火加成认核心、助燃不认"这种分叉不会报错。
+    if !roster.gods.iter().any(|g| g.is_core) {
+        return Err(ForgeError::NoCore);
+    }
+    let god = roster
+        .gods
+        .get(roster.selected)
+        .ok_or(ForgeError::NotDeployed)?;
+    let want = god.proto;
+    let proto_name = want.name().to_string();
+
+    // 一房一炉。房号从 `Run` 的当前波次来，不从 `Forge` 另存一份——
+    // 重打是同一房（不该重置），换房才重新点得着，这个语义由 `Run` 定义。
+    let room = run.current().map(|w| w.room);
+    if let Some(r) = room
+        && forge.burned_rooms.contains(&r)
+    {
+        return Err(ForgeError::BurnedThisRoom { room: r });
+    }
+
+    if run.ember() < flame.ember_per_burn {
+        return Err(ForgeError::NotEnoughEmber {
+            have: run.ember(),
+            need: flame.ember_per_burn,
+        });
+    }
+    // 定向：只出选中神这个原型的件。与 `forge_once` 的方向规则同源，
+    // 不另写一份"随便挑一件"——那会让助燃铸出玩家穿不上的东西。
+    let (pick, name) = pool
+        .entries()
+        .iter()
+        .enumerate()
+        .find(|(_, e)| !e.owned && e.cfg.target_proto == want)
+        .map(|(i, e)| (i, e.cfg.name.clone()))
+        .ok_or_else(|| ForgeError::FreeAllForged {
+            proto: proto_name.clone(),
+        })?;
+
+    if !pool.grant(pick, 1, &data.config.equipment.tiers) {
+        return Err(ForgeError::TierRejected { name });
+    }
+    // 扣柴。失败只可能是"刚才那一查之后薪火被别处花掉了"，
+    // 而这一整段是单线程、中间没有任何 `Run` 的写入者——
+    // 所以它不该发生；真发生了就把件留下、柴退回去，宁可白送也不能收钱不出货。
+    if let tog_core::run::EmberSpend::Spent { .. } = run.spend_ember(flame.ember_per_burn) {
+        forge.forged += 1;
+        if let Some(r) = room {
+            forge.burned_rooms.push(r);
+        }
+        Ok(format!("助燃 · 铸成 {name}（T1 · {proto_name}件）"))
+    } else {
+        // 退件：把刚 grant 的那件标回未拥有。走 `GearPool::revoke`
+        // 而不是在这里改字段——库存的"拥有/穿戴/阶位"三者是一组不变量，
+        // 在消费方各改一半，下一次就会有人只改其中两个。
+        let _ = pool.revoke(pick, &data.config.equipment.tiers);
+        Err(ForgeError::NotEnoughEmber {
+            have: run.ember(),
+            need: flame.ember_per_burn,
+        })
+    }
+}
+
+/// 整备页按键：`F` 铸造、`T` 升阶、`H` 添薪（点火）、`J` 助燃（烧成成装）。
 ///
 /// # 为什么"点火"是手动的
 ///
@@ -518,9 +681,15 @@ fn upgrade_once(
 /// 手动点火把"这 5 点柴现在烧，还是留到房 13"变成一个真实的取舍——
 /// 而这一整套机制存在的理由，就是让"本房打不过"的时候手里还有东西。
 ///
-/// `H` 不是随手挑的：`F` 铸、`T` 升阶、`H` 火，三个键在键盘同一排，
-/// 而 `G` 已被 `gear_hotkeys` 占用（换装）。自动路径
-/// （`TOG_AUTO_FORGE`）因为没法按键盘，退化成"够就点"，见 [`auto_forge`]。
+/// # 为什么助燃也要手动
+///
+/// 自动助燃等于把"存还是花"这个决策删掉：火满时系统总是会把柴烧成件，
+/// 而玩家永远不会知道自己放弃了什么。手动按下 `J` 的那一刻，
+/// 玩家是拿"这一房的一次重打"换"一件永久装备"——这个交换必须由他做。
+///
+/// `H` / `J` 不是随手挑的：`F` 铸、`T` 升阶、`H` 添薪、`J` 助燃，
+/// 四个整备键挨在键盘同一排，而 `G` 已被 `gear_hotkeys` 占用（换装）。
+/// 自动路径（`TOG_AUTO_FORGE`）因为没法按键盘，退化成"够就点"，见 [`auto_forge`]。
 ///
 /// # 为什么方向由"选中的神"决定，而不是弹一个列表
 ///
@@ -528,8 +697,8 @@ fn upgrade_once(
 /// 在那之前做一个"点开列表挑一件"的界面，玩家只能看到三四个名字，
 /// 等于在瞎选——这与 `gear_hotkeys` 里 `G` 的做法是同一个判断：
 /// **先让链路通，再谈选得准**。
-// 9 个形参触发了 clippy 的默认阈值（7）。Bevy 系统的形参**就是它的依赖声明**，
-// 把它们塞进一个 `SystemParam` 结构体只是把同样 9 行挪到别处，外加一层
+// 10 个形参触发了 clippy 的默认阈值（7）。Bevy 系统的形参**就是它的依赖声明**，
+// 把它们塞进一个 `SystemParam` 结构体只是把同样 10 行挪到别处，外加一层
 // 需要单独维护的 View/ViewMut 样板。这属于框架形态，不是函数太长。
 #[allow(clippy::too_many_arguments)]
 fn forge_hotkeys(
@@ -542,6 +711,7 @@ fn forge_hotkeys(
     mut stamina: ResMut<Stamina>,
     mut toast: ResMut<crate::cards::Toast>,
     mut session: ResMut<Session>,
+    pilot: Res<crate::pilot::Pilot>,
 ) {
     use crate::state::AppState;
     use tog_core::run::Ignite;
@@ -566,6 +736,7 @@ fn forge_hotkeys(
             &mut forge,
             &roster,
             &data,
+            &pilot,
             &mut stamina,
             &mut session.run,
             only,
@@ -596,6 +767,21 @@ fn forge_hotkeys(
             }
         }
     }
+    // `J` 助燃：薪火的第二个出口。
+    //
+    // 与 `H` 并排而不是做成一个子菜单：两个出口是同一笔薪火的两个答案，
+    // 玩家必须能在一眼之内比较它们。藏进菜单之后，"存还是花"就变成
+    // "记不记得菜单里还有一项"，而那不是一个决策。
+    if keys.just_pressed(KeyCode::KeyJ) {
+        let cost = data.config.rooms.flame.ember_per_burn;
+        match forge_free(&mut pool, &mut forge, &roster, &data, &mut session.run) {
+            Ok(msg) => {
+                println!("助燃：{msg}（薪火 -{cost} · 剩 {}）", session.run.ember());
+                toast.show(format!("{msg} · 薪火 -{cost}"));
+            }
+            Err(e) => toast.warn(e.to_string()),
+        }
+    }
 }
 
 /// `TOG_AUTO_FORGE`：整备页自动铸一件、再试着升一阶。
@@ -603,7 +789,7 @@ fn forge_hotkeys(
 /// 排在 `SimSet::Equip` **之前**（`Input` 集之后）：自动装备会读刚铸出来的那件。
 /// 反过来时，这一帧铸出来的装备要等下一帧才会被穿上，而 `auto_advance`
 /// 只等 1 秒——4 倍速下那"一帧"会变成"最后一件裸装进 BOSS 战"。
-// 8 个形参：与 `forge_hotkeys` 同一条理由——Bevy 系统的形参就是它的依赖声明，
+// 11 个形参：与 `forge_hotkeys` 同一条理由——Bevy 系统的形参就是它的依赖声明，
 // 收进 `SystemParam` 只是把同样几行挪到别处，外加一层要单独维护的样板。
 #[allow(clippy::too_many_arguments)]
 fn auto_forge(
@@ -612,6 +798,9 @@ fn auto_forge(
     roster: Res<Roster>,
     pool: Option<ResMut<GearPool>>,
     mut forge: ResMut<Forge>,
+    // 只为淬炼价（守炉人的 `ReforgeFree`）。与 `forge_hotkeys` 读同一个方法，
+    // 手动与自动才不会在两套价格上各走一条路。
+    pilot: Res<crate::pilot::Pilot>,
     mut stamina: ResMut<Stamina>,
     // "停在哪一步"要报，但**只在原因变化时**报。
     //
@@ -628,6 +817,11 @@ fn auto_forge(
     // 之所以能触发重报，是因为文案里恰好拼了石头数。换成枚举后这件事由
     // `NotEnoughStones::have` 参与相等性来保证，见该变体的文档。
     mut reported: Local<Option<ForgeError>>,
+    // 助燃那一步的"上一次报的原因"。与 `reported` 分开而不是共用：
+    // 两步在同一次调用里都会失败（升阶没石头 + 助燃差柴），
+    // 共用一个 `Local` 会让后一步把前一步的原因覆盖掉，
+    // 于是升阶的阻塞原因**永远不会**被报第二次。
+    mut burn_reported: Local<Option<ForgeError>>,
     mut session: ResMut<Session>,
 ) {
     use crate::state::AppState;
@@ -661,6 +855,7 @@ fn auto_forge(
         &mut forge,
         &roster,
         &data,
+        &pilot,
         &mut stamina,
         &mut session.run,
         None,
@@ -694,11 +889,51 @@ fn auto_forge(
     // 会把攒了半局的薪火在一帧里烧完，日志上四行挤在一起，
     // 而"是哪一房点的火"就没法回答了。
     //
-    // **自动路径"够就点"不是偷懒，是它没有选择能力**：`TOG_AUTO_FORGE`
-    // 存在的理由是让"装备线/薪火线断在哪一步"可被日志回答，而不是替玩家
-    // 做最优决策。手动局的决策点（现在烧还是留到房 13）在这里不存在。
+    // # 2026-12-03：火满时先试助燃，而且**差柴时要等**
+    //
+    // 第一版只加了"火满 → 试助燃 → 失败就折香火"。实机跑完一整局，
+    // `助燃` 那一行**一次都没出现**：`ember_per_ignite = 5`、
+    // `ember_per_burn = 6`，而自动路径一到 5 就折香火，柴永远攒不到 6。
+    // 这正是上一轮薪火接线的翻版——量的和玩的是两个游戏。
+    //
+    // 错不在阈值，在**分支的顺序**：火满之后 `添薪` 只剩 240 香火
+    // （Lv155 时不到 2% 一级），那是代码注释里写过的"收据"；
+    // 而 `助燃` 是一件永久成装。两者不等价，所以自动路径在
+    // "再铸一件就够"的时候**必须停手等一等**，不能把差的那一点柴
+    // 换成一张收据。手工玩家面对的是同一个判断，只是他看得见 `6/5` 那个数。
+    //
+    // 三条分支因此必须分开：
+    // - `NotEnoughEmber`：差一点 → 等（什么都不做）
+    // - `NoCore` / `BurnedThisRoom` / `FreeAllForged`：这一房换不出来 → 折香火
+    // - `Ok`：烧成功 → 直接返回，不再添薪
     let flame = &data.config.rooms.flame;
     if session.run.ember() >= flame.ember_per_ignite {
+        if session.run.flame() >= session.run.flame_max() {
+            match forge_free(&mut pool, &mut forge, &roster, &data, &mut session.run) {
+                Ok(msg) => {
+                    // `msg` 自带"助燃 · "前缀（来自 `forge_free` 的返回），
+                    // 这里不再加一遍——第一版加了，日志里出现"助燃 · 助燃 · 铸成"。
+                    println!("▶ TOG_AUTO_FORGE：{msg}");
+                    return;
+                }
+                Err(e @ ForgeError::NotEnoughEmber { .. }) => {
+                    // 只在原因变化时报：`NotEnoughEmber` 的 `have` 参与相等性，
+                    // 所以每铸一件会重报一行（那正是"还差多少"在变），
+                    // 而同一帧循环里只报一次。
+                    if burn_reported.as_ref() != Some(&e) {
+                        println!("▶ TOG_AUTO_FORGE：助燃（等）：{e} —— 攒够就换成装，不折香火");
+                        *burn_reported = Some(e);
+                    }
+                    return;
+                }
+                Err(e) => {
+                    if burn_reported.as_ref() != Some(&e) {
+                        println!("▶ TOG_AUTO_FORGE：助燃（换不出）：{e} —— 这一房改折香火");
+                        *burn_reported = Some(e);
+                    }
+                }
+            }
+        }
         match session
             .run
             .ignite(flame.ember_per_ignite, flame.ember_to_faith)
@@ -886,8 +1121,20 @@ mod tests {
     /// 升到 T2 之后再报是 `next: 3`——两个错误**不相等**，所以
     /// `auto_forge` 的"原因变了才重报"会正确重报一行。
     /// 上一版靠的是提示语文案里恰好拼了石头数，删掉那个数就静默失效。
-    #[test]
-    fn 升阶成功才扣费且原因能区分() {
+    /// 升阶夹具：一尊穿着一件战士件的阵容 + 一个全新铸造台。
+    ///
+    /// 返回 `(数据、装备池、阵容、槽位配置、那件装备的下标)`。
+    ///
+    /// 抽成夹具而不是各测各的复制一遍：现在有两条测试要用它（照价付体力 /
+    /// 守炉人免费），而两份复制粘贴的夹具会在"`per_god` 改成 2"那天只改一份——
+    /// 于是两条测试跑在不同的棋盘上，其中一条永远是绿的。
+    fn upgrade_fixture() -> (
+        crate::data::GameData,
+        GearPool,
+        Roster,
+        tog_config::equipment::GearSlotsCfg,
+        usize,
+    ) {
         use crate::board::GodEntry;
         use tog_config::combat::ProtoKeyCfg;
         use tog_config::equipment::GearSlotsCfg;
@@ -933,8 +1180,16 @@ mod tests {
         // 一个不存在的 god_id（本测试第一版就是这样红的）。
         let god_id = roster.gods[0].id;
         pool.equip(idx, god_id, &roster, &slots).expect("能穿上");
+        (d, pool, roster, slots, idx)
+    }
 
+    #[test]
+    fn 升阶成功才扣费且原因能区分() {
+        let (d, mut pool, roster, _slots, idx) = upgrade_fixture();
         let mut forge = Forge::new(&d);
+        // 默认棋手是苦修者（淬炼照价收费）。这条测试测的是"扣款与账面一致"，
+        // 所以它要的正是那条**不免费**的路径；免费那条另有测试。
+        let pilot = crate::pilot::Pilot::from_config(&d.config);
         let mut stamina = Stamina {
             current: 12,
             max: 12,
@@ -949,6 +1204,7 @@ mod tests {
             &mut forge,
             &roster,
             &d,
+            &pilot,
             &mut stamina,
             &mut run,
             None,
@@ -985,6 +1241,7 @@ mod tests {
             &mut forge,
             &roster,
             &d,
+            &pilot,
             &mut stamina,
             &mut run,
             None,
@@ -1009,6 +1266,7 @@ mod tests {
             &mut forge,
             &roster,
             &d,
+            &pilot,
             &mut stamina,
             &mut run,
             None,
@@ -1029,5 +1287,207 @@ mod tests {
             err, err2,
             "升到 T2 之后目标变了，该被当成新的失败原因重报一行"
         );
+    }
+
+    /// 守炉人的淬炼是免费的：体力为 0 也升得上去，且一分都不扣。
+    ///
+    /// # 为什么起点是 0 体力而不是 8
+    ///
+    /// 这是这条测试唯一有意义的写法。起点给 8 的话，"免费"与"照价但付得起"
+    /// 都通向成功，两者在断言上分不开——而 `ReforgeFree` 的全部内容
+    /// 恰恰是**越过那道余额检查**。同理，断言"扣完之后还是 0"
+    /// 比断言"扣了 0"更强：它同时排掉"扣了又退"这种看起来一样的实现。
+    ///
+    /// 这条测试存在之前，`ReforgeFree` 从 S0 起就写在 `pilot.ron` 里，
+    /// 全仓零消费者——守炉人付了 `StaminaStart(-4)` 却什么收益都没拿到
+    /// （`docs/18 §6.19`）。
+    #[test]
+    fn 守炉人淬炼不花体力() {
+        let (d, mut pool, roster, _slots, idx) = upgrade_fixture();
+        let mut forge = Forge::new(&d);
+        let mut run = bare_run();
+        let pilot = crate::pilot::Pilot::for_pilot(&d.config, tog_config::pilot::PilotId::Keeper);
+        assert!(pilot.reforge_free(&d.config), "守炉人的收益就是这一条");
+
+        let mut stamina = Stamina {
+            current: 0,
+            max: 12,
+            per_turn: 0,
+            reroll_cost: 0,
+        };
+        forge.stones = d.config.equipment.upgrade_cost(1).expect("T1 可升");
+        let (msg, _ember) = upgrade_once(
+            &mut pool,
+            &mut forge,
+            &roster,
+            &d,
+            &pilot,
+            &mut stamina,
+            &mut run,
+            None,
+        )
+        .expect("免费淬炼不该被体力拦住");
+        assert!(msg.contains("T2"), "{msg}");
+        assert_eq!(stamina.current, 0, "免费就是不扣，不是扣了再退");
+        assert_eq!(forge.stones, 0, "淬炼石照扣：免费的只有体力");
+        assert_eq!(pool.entries()[idx].tier, 2);
+    }
+
+    /// 助燃的夹具：一尊战士（可选是不是核心）。
+    fn warrior(core: bool) -> crate::board::GodEntry {
+        use crate::board::GodEntry;
+        use tog_config::combat::ProtoKeyCfg;
+        GodEntry {
+            id: 0,
+            name: "关胜".to_string(),
+            pantheon: crate::board::PantheonView {
+                id: "Metal".to_string(),
+                name: "儒".to_string(),
+                color: Color::WHITE,
+                is_neutral: false,
+            },
+            proto: ProtoKeyCfg::Warrior,
+            level: 1,
+            merges: 0,
+            awake: false,
+            rank: 1,
+            art: tog_core::Art::Cleave,
+            row: 0,
+            col: 0,
+            is_core: core,
+        }
+    }
+
+    /// 两房各一波：用来验"换房之后才能再助燃"。
+    fn two_room_run() -> Run {
+        use tog_core::level::{LevelCurve, LevelRange, LevelSegment, XpCurve};
+        use tog_core::run::{RoomKind, WaveSpec};
+        let curve = LevelCurve::new(
+            LevelRange { min: 1, max: 999 },
+            &[LevelSegment {
+                from: 1,
+                to: 999,
+                per_level: 0.006,
+            }],
+        )
+        .expect("夹具曲线覆盖完整");
+        Run::new(
+            vec![
+                WaveSpec {
+                    room: 1,
+                    kind: RoomKind::Battle,
+                    index: 1,
+                    total: 1,
+                    enemy_pv: 100,
+                    faith: 100,
+                },
+                WaveSpec {
+                    room: 2,
+                    kind: RoomKind::Battle,
+                    index: 1,
+                    total: 1,
+                    enemy_pv: 100,
+                    faith: 100,
+                },
+            ],
+            XpCurve {
+                base: 15.0,
+                per_level: 1.2,
+            },
+            &curve,
+            0,
+        )
+        .expect("夹具两房")
+    }
+
+    /// 助燃：**一房一次**，且第二房可以再点。
+    ///
+    /// # 为什么要测"换房"这一半
+    ///
+    /// 只测"第二下被拒"的话，一个把 `burned_rooms` 写成
+    /// "整局只许一次"的实现也能过——而那个实现会让助燃在整局里
+    /// 只能用一次，等于把第二个出口焊死。
+    #[test]
+    fn 助燃一房一次且换房可再点() {
+        let d = data();
+        let mut pool = GearPool::from_config(&d.config);
+        let mut forge = Forge::new(&d);
+        let mut roster = Roster::empty(1);
+        roster.deploy(warrior(true));
+        let mut run = two_room_run().with_flame(3).with_flame_cap(5);
+        let cost = d.config.rooms.flame.ember_per_burn;
+        run.add_ember(cost * 2);
+
+        let materials = forge.total_materials();
+        let owned = pool.owned_count();
+        let msg = forge_free(&mut pool, &mut forge, &roster, &d, &mut run).expect("应能助燃");
+        assert!(msg.contains("助燃"), "{msg}");
+        assert_eq!(run.ember(), cost, "扣的正好是配置里的价");
+        assert_eq!(
+            forge.total_materials(),
+            materials,
+            "助燃免基础件：一件材料都不该少"
+        );
+        assert_eq!(pool.owned_count(), owned + 1, "多了一件成装");
+        assert_eq!(forge.forged, 1, "它也是铸造，计数要算上");
+
+        // 同一房再来一次：拒绝，且什么都不动。
+        let err = forge_free(&mut pool, &mut forge, &roster, &d, &mut run).expect_err("一房一炉");
+        assert!(
+            matches!(err, ForgeError::BurnedThisRoom { room: 1 }),
+            "{err:?}"
+        );
+        assert_eq!(run.ember(), cost, "被拒不能扣柴");
+        assert_eq!(pool.owned_count(), owned + 1, "被拒不能出件");
+
+        // 换房：可以再点。
+        run.settle(true);
+        forge_free(&mut pool, &mut forge, &roster, &d, &mut run).expect("换房应能再助燃");
+        assert_eq!(run.ember(), 0);
+        assert_eq!(pool.owned_count(), owned + 2);
+    }
+
+    /// 没有核心就没有炉子：拒绝，且**先检查再扣柴**。
+    ///
+    /// 顺序反过来的症状是"付了柴、没出件"——而玩家看到的提示会是
+    /// "场上没有核心"，他不会想到柴已经被扣了。
+    #[test]
+    fn 助燃要核心在场() {
+        let d = data();
+        let mut pool = GearPool::from_config(&d.config);
+        let mut forge = Forge::new(&d);
+        let mut roster = Roster::empty(1);
+        roster.deploy(warrior(false));
+        let mut run = two_room_run().with_flame(3).with_flame_cap(5);
+        run.add_ember(20);
+
+        let err =
+            forge_free(&mut pool, &mut forge, &roster, &d, &mut run).expect_err("没有核心点不着");
+        assert_eq!(err, ForgeError::NoCore);
+        assert_eq!(run.ember(), 20, "被拒不能扣柴");
+        assert_eq!(pool.owned_count(), 0, "被拒不能出件");
+    }
+
+    /// 薪火不够：拒绝，且不 grant 再退款（那条路径只该在不可达时走）。
+    #[test]
+    fn 助燃薪火不够时什么都不动() {
+        let d = data();
+        let mut pool = GearPool::from_config(&d.config);
+        let mut forge = Forge::new(&d);
+        let mut roster = Roster::empty(1);
+        roster.deploy(warrior(true));
+        let mut run = two_room_run().with_flame(3).with_flame_cap(5);
+        let cost = d.config.rooms.flame.ember_per_burn;
+        run.add_ember(cost - 1);
+
+        let err =
+            forge_free(&mut pool, &mut forge, &roster, &d, &mut run).expect_err("差一点也不能烧");
+        assert!(
+            matches!(err, ForgeError::NotEnoughEmber { have, need } if have == cost - 1 && need == cost),
+            "{err:?}"
+        );
+        assert_eq!(pool.owned_count(), 0, "被拒不能出件");
+        assert_eq!(forge.forged, 0);
+        assert_eq!(run.ember(), cost - 1);
     }
 }

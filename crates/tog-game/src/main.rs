@@ -37,6 +37,7 @@ mod forge;
 mod gear;
 mod hud;
 mod input_sim;
+mod menu;
 mod pilot;
 mod run;
 mod state;
@@ -73,6 +74,19 @@ fn main() -> AppExit {
     // "插的人"和"读的人"谁先跑就变成了调度器的事——`Roster::from_config`
     // 曾经因此自己再造一个棋手。
     let pilot = pilot::Pilot::from_config(&data.config);
+    // 开场白在棋手名之前打：先给"你为什么在这里"，再给"你现在是谁"。
+    //
+    // 只有配置里写了 `intro` 的棋手才有——当前只有穿越者。其余四位
+    // 是这个世界本来就有的，不需要解释来处；给他们各写一段反而会稀释
+    // 第一局那一段的重量。
+    if let Some(intro) = data
+        .config
+        .pilot
+        .pilot(pilot.id)
+        .and_then(|p| p.intro.as_deref())
+    {
+        println!("\n{intro}\n");
+    }
     println!(
         "棋手：{} Lv{} · 人口上限 {}",
         pilot.name(&data.config),
@@ -102,6 +116,11 @@ fn main() -> AppExit {
             // 第一件事就是读当前该打哪一波。
             run::RunPlugin,
             FlowPlugin,
+            // 菜单排在 `FlowPlugin` 之后：`init_state::<AppState>()` 在那里，
+            // 而菜单的 `Startup` 要读 `State<AppState>` 定初始显隐。
+            // 顺序反了的话，读的是一个还不存在的资源（Bevy 会跳过整个系统，
+            // 于是菜单永远不显示——而它不会报错）。
+            menu::MenuPlugin,
             HudPlugin,
             CardPlugin,
             DeployPlugin,

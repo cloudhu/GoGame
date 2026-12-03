@@ -126,6 +126,19 @@
     //   换 Redirect  —— 放弃棋手身份，换回基准或换到另一条养成线
     //   技 Signature —— 改写主动技的形态，改的是操作节奏不是数值
     inscriptions: [
+        // ── 穿越者：起手 -2 体力 → 神火上限 +1 ────────────────
+        // 三枚都是"同一笔交易换个方向"，与他本人的机制同轴：
+        // 他只有一件东西可以付——自己的身体底子；也只有一件东西可以买——
+        // 重来一次的余地。
+        (id: "ins_tra_gloss",   name: "批注铭", pilot: Traveler, layer: Deepen,
+         effect: TradeFlameForStamina(flame: 1, stamina_start: -2),
+         desc: "起手体力再 -2（降至 4） → 神火上限再 +1（升至 7）"),
+        (id: "ins_tra_close",   name: "合书铭", pilot: Traveler, layer: Redirect,
+         effect: TradeFlameForStamina(flame: -1, stamina_start: 2),
+         desc: "神火上限退回 5（取消 +1） → 起手体力恢复 8（取消 -2）"),
+        (id: "ins_tra_bind",    name: "合卷铭", pilot: Traveler, layer: Signature,
+         effect: AlterSkill(skill: PageTurn, variant: TwinRoom),
+         desc: "翻页一次退两房 → 每局次数 2 → 1"),
         // ── 苦修者：香火 -30% → 每神词条槽 +1 ──────────────
         (id: "ins_asc_ascetic", name: "苦行铭", pilot: Ascetic, layer: Deepen,
          effect: TradeFaithForTagSlot(faith_pp: -15, tags_per_god: 1),

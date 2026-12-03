@@ -179,6 +179,19 @@ pub enum MetaEffect {
         /// 起手体力变化。
         stamina_start: i16,
     },
+    /// 神火上限 ±N，换起手体力 ∓N。
+    ///
+    /// # 为什么是"上限"而不是"当前火"
+    ///
+    /// 与 `PilotEffect::FlameMax` 同一条理由：上限是整局的容错总量，
+    /// 是玩家能算账的东西；当前火是会被打掉的余额，写成铭文交易
+    /// 就变成了"买一次不亏的重打"，那是消耗品，不是棋手身份。
+    TradeFlameForStamina {
+        /// 神火上限变化。
+        flame: i8,
+        /// 起手体力变化。
+        stamina_start: i16,
+    },
     /// 改写该棋手的主动技形态。
     AlterSkill {
         /// 被改写的技能。
@@ -227,6 +240,7 @@ impl MetaEffect {
                 | Self::TradeSwapForTotemReroll { .. }
                 | Self::TradeGearSlotForReforge { .. }
                 | Self::TradeReforgeForStamina { .. }
+                | Self::TradeFlameForStamina { .. }
                 | Self::AlterSkill { .. }
         )
     }

@@ -459,6 +459,33 @@ impl Config {
                     pilot.name
                 )));
             }
+
+            // 两侧必须**同时实装，或同时没实装**。
+            //
+            // 上面那条只审"维度撞不撞"，这一条审"接没接"——它们回答的是
+            // 两个不同的问题，而后者是 2026-12-03 才被问出来的：
+            // 在此之前八条改写里只有 `DeployCap` 有消费者，四位棋手
+            // 三位"只有收益没代价"。那种状态不报错、不影响读数，
+            // 只在玩家算账时显得"这个棋手好像没代价"。
+            //
+            // 为什么不允许"接一半"：接一半的棋手既不是做完了也不是没做，
+            // 它是一张**单边兑付的合同**。只接代价，玩家白扣香火换一个
+            // 谁也看不见的数；只接收益，棋手变成免费强化。
+            // 两种都比"完全没接"更难发现，因为游戏跑得通。
+            let (live_cost, live_gain) = pilot.live_axes();
+            let fully = live_cost.len() == pilot.cost.len() && live_gain.len() == pilot.gain.len();
+            let none = live_cost.is_empty() && live_gain.is_empty();
+            if !fully && !none {
+                return Err(ConfigError::Validation(format!(
+                    "棋手 {} 的改写只接了一半（代价 {}/{}、收益 {}/{} 已实装）：\
+                     要么两侧都接，要么两侧都留 Pending——单边兑付比没接更难发现",
+                    pilot.name,
+                    live_cost.len(),
+                    pilot.cost.len(),
+                    live_gain.len(),
+                    pilot.gain.len()
+                )));
+            }
         }
 
         // 四个技能：每位棋手一个，且次数不能为 0。
@@ -1256,6 +1283,24 @@ impl Config {
                     .into(),
             ));
         }
+        // 助燃是薪火的第二个出口。它为 0 时那个按钮永远点不着，
+        // 而界面上仍会写"J 助燃"——一个永远失败的提示比没有提示更伤。
+        if flame.ember_per_burn == 0 {
+            return Err(ConfigError::Validation(
+                "flame.ember_per_burn = 0：助燃门槛为 0 意味着每次整备都能白拿一件成装，\
+                 装备线会从'掉落 + 淬炼石'退化成'薪火免费商店'"
+                    .into(),
+            ));
+        }
+        // 装备是永久的、容错是一次性的。战力比保险便宜时，添薪永远不是选项，
+        // 两个出口死掉一个——而它看起来仍然像"有选择"。
+        if flame.ember_per_burn < flame.ember_per_ignite {
+            return Err(ConfigError::Validation(format!(
+                "flame.ember_per_burn = {} 低于 ember_per_ignite = {}：\
+                 胜利品（永久装备）不该比保险（一次重打）便宜，否则没人会存火",
+                flame.ember_per_burn, flame.ember_per_ignite
+            )));
+        }
         // 一次添薪换的香火不能超过一波 BOSS 的量级：否则"火满之后"
         // 添薪会变成比打怪更划算的香火来源，而它是不需要战斗的。
         let boss_faith = self.economy.faith.room_rewards.boss;
@@ -1905,15 +1950,18 @@ impl Config {
             }
         }
 
-        // ── ③b 起手卡组：必须真的凑得出一对同名 ─────────────
+        // ── ③b 起手：必须真的有牌 ────────────────────────────
         //
-        // 这三条守的是"第一分钟能不能看见合成"。起手卡组如果全是不同名，
-        // 玩家要等商店随机发第二张同名牌——而 Lv1 的商店只出 1–2 阶，
-        // 起手的神是 5–6 阶，那一等整局都不会来。合成会变成一条**存在但不可达**
-        // 的规则，比没有更糟：它看起来像 bug。
-        if s.start_deck.is_empty() {
+        // 【2026-12-03】判据从「必须凑得出一对同名」放宽成「必须有牌」。
+        // 原因不是放宽标准，是**起手的职责变了**：起手不再负责演示合成
+        // （现在由「每累计 3 次合成得一张锦囊」引导），只负责让第一波打得响。
+        // 所以这里唯一不能破的是"开局手里有东西"。
+        //
+        // 「有一对同名」那条没有删，它被移到了下面，条件挂在
+        // `start_deck` 非空上——有人把英雄牌放回起手时它仍然会生效。
+        if s.start_deck.is_empty() && s.start_gear == 0 {
             return Err(ConfigError::Validation(
-                "起手卡组为空：玩家开局无牌可打".to_string(),
+                "起手既没有英雄牌也没有装备牌：玩家开局无牌可打".to_string(),
             ));
         }
         let mut deck_total = 0u32;
@@ -1961,16 +2009,24 @@ impl Config {
             }
             deck_total += u32::from(item.count);
         }
-        if deck_total > u32::from(self.economy.stamina.hand_slots) {
+        // 起手总张数 = 装备牌 + 英雄牌。两者都算占手牌格：
+        // 装备牌是真的躺在手牌栏里的（打出才算到手），所以要一起计入。
+        let start_total = deck_total + u32::from(s.start_gear);
+        if start_total > u32::from(self.economy.stamina.hand_slots) {
             return Err(ConfigError::Validation(format!(
-                "起手卡组共 {deck_total} 张，超过手牌格数 {}——多出来的牌开局就无处安放",
-                self.economy.stamina.hand_slots
+                "起手共 {start_total} 张（装备 {} + 英雄 {}），超过手牌格数 {}——多出来的牌开局就无处安放",
+                s.start_gear, deck_total, self.economy.stamina.hand_slots
             )));
         }
-        if !s.start_deck.iter().any(|item| item.count >= 2) {
+        // 「起手必须有一对同名」只在**有起手英雄牌**时成立。
+        //
+        // 2026-12-03 起默认起手只有装备牌，这条前提不存在了。但仍要守：
+        // 一旦有人往 `start_deck` 里塞了英雄牌，就说明他想让第一局看见合成，
+        // 那就必须给一对同名——否则那条教学又要靠随机去撞（Lv1 商店出 1–2 阶，
+        // 而原来那尊是 5 阶，永远撞不到）。
+        if !s.start_deck.is_empty() && !s.start_deck.iter().any(|item| item.count >= 2) {
             return Err(ConfigError::Validation(
-                "起手卡组没有一对同名：第一局里看不到合成（Lv1 商店的 rank_cap 是 2，                 靠随机凑不出第二张 5 阶）"
-                    .to_string(),
+                "起手卡组有英雄牌但没有一对同名：第一局里看不到合成".to_string(),
             ));
         }
 
@@ -2157,6 +2213,14 @@ impl Config {
             )));
         }
 
+        // 锦囊的计数门槛。0 等于把"每 3 次合成发一张"静默关掉——
+        // 配置里留一个 0，读的人会以为机制还在，而玩家永远见不到锦囊。
+        if s.pools.pact_need == 0 {
+            return Err(ConfigError::Validation(
+                "pools.pact_need 为 0：合成换锦囊的机制会被静默关掉".to_string(),
+            ));
+        }
+
         // ── ⑦ 效果牌 ─────────────────────────────────────
         let mut ids: HashSet<&str> = HashSet::new();
         for e in &s.effects {
@@ -2181,6 +2245,18 @@ impl Config {
             if n != 6 {
                 return Err(ConfigError::Validation(format!(
                     "效果牌第 {bracket} 档有 {n} 种，应为 6 种（docs/16 §5.3）"
+                )));
+            }
+        }
+        // 每档至少一张**会真的发生**的牌。
+        //
+        // 锦囊按玩家等级开对应档位（1–2 阶 / 3–4 阶 / 5–6 阶）。某一档
+        // 全是"待接线"时，开出来是**一张卡面写着效果、实际什么都不做的牌**，
+        // 而且只有升到 Lv5 才会撞见它——前四级的锦囊永远正常，最难查的那一类。
+        for bracket in 1..=3u8 {
+            if s.live_effects_of(bracket).count() == 0 {
+                return Err(ConfigError::Validation(format!(
+                    "效果牌第 {bracket} 档没有任何一张带 effect：这一档的锦囊会开出空牌"
                 )));
             }
         }

@@ -31,12 +31,14 @@ use serde::Deserialize;
 
 // ══ 棋手与技能的身份 ══════════════════════════════════════
 
-/// 四位棋手（`docs/16 §3`）。
+/// 五位棋手（`docs/16 §3`）。
 ///
 /// 定义放在这里而不是 `meta.rs`：棋手是"局内 1–6 级"的那个实体，
 /// 铭文只是挂在它身上的商品。谁定义谁，不能因为铭文先写完就反过来。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
 pub enum PilotId {
+    /// 穿越者：起手 −2 体力，神火上限 +1。**默认棋手**。
+    Traveler,
     /// 苦修者：香火 −30%，每神词条槽 +1。
     Ascetic,
     /// 祭司：人口 −1，起手 +3 体力、每波 +1 体力。
@@ -50,7 +52,31 @@ pub enum PilotId {
 impl PilotId {
     /// 全部棋手。新增棋手必须同时改这里、`docs/16 §3` 与铭文表，
     /// 校验会检查"每位棋手恰好 3 枚铭文"。
-    pub const ALL: [Self; 4] = [Self::Ascetic, Self::Priest, Self::Wanderer, Self::Keeper];
+    ///
+    /// 顺序即界面顺序，**第一位是默认棋手**（见 [`Self::default_pilot`]）。
+    /// 把穿越者放在首位不是排版偏好：它是第一局唯一会出现的棋手，
+    /// 排在其他四位之后会让"默认"与"第一行"这两件事在界面上互相矛盾。
+    pub const ALL: [Self; 5] = [
+        Self::Traveler,
+        Self::Ascetic,
+        Self::Priest,
+        Self::Wanderer,
+        Self::Keeper,
+    ];
+
+    /// 新玩家（以及没有设置调试开关的每一局）用的棋手。
+    ///
+    /// # 为什么默认棋手要显式写成一个函数
+    ///
+    /// 它此前硬编码在 `tog-game::pilot::Pilot::from_config` 里（`PilotId::Ascetic`）。
+    /// 那样写的问题是**默认值有两个读者**：装配棋手的人，和之后判断
+    /// "棋手有没有改神火上限"的人。两处各写一遍字面量，换默认棋手时
+    /// 必然漏一处——而症状是"默认是穿越者，但火还是 5 格"。
+    /// 收敛到这里之后，只有一个地方能回答"默认是谁"。
+    #[must_use]
+    pub fn default_pilot() -> Self {
+        Self::Traveler
+    }
 
     /// 该棋手的主动技。
     ///
@@ -59,6 +85,7 @@ impl PilotId {
     #[must_use]
     pub fn skill(self) -> SkillId {
         match self {
+            Self::Traveler => SkillId::PageTurn,
             Self::Ascetic => SkillId::BurnBody,
             Self::Priest => SkillId::Prayer,
             Self::Wanderer => SkillId::CloudStep,
@@ -67,9 +94,11 @@ impl PilotId {
     }
 }
 
-/// 棋手的四个主动技（`docs/16 §3`）。
+/// 棋手的五个主动技（`docs/16 §3`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
 pub enum SkillId {
+    /// 穿越者·翻页：退回本房第一波，不消耗神火。
+    PageTurn,
     /// 苦修者·燃身：牺牲 1 名单位，全队 +25 级。
     BurnBody,
     /// 祭司·祷告：本波全体 ATB +40。
@@ -95,6 +124,13 @@ pub enum SkillVariant {
     AutoOnSettle,
     /// 换集中度：一次升 2 阶，但可用次数 3 → 1（`AddFuel`）。
     TwinTier,
+    /// 换集中度：一次退两房，但每局次数 2 → 1（`PageTurn`）。
+    ///
+    /// 与 [`Self::TwinTier`] 是**同一种改写**（把 N 次小动作换成 1 次大动作），
+    /// 只是换了个落点。不新造一类语义，是因为"换集中度"已经是这四个变体里
+    /// 唯一一条既能加强又能收窄的形态——再发明一个同义的第五类，
+    /// 只会让"四技能各拿一种改写"这条互斥规则失去意义。
+    TwinRoom,
 }
 
 // ══ 天赋 ══════════════════════════════════════════════════
@@ -262,12 +298,21 @@ pub enum TalentEffect {
         /// 加成阶数。
         delta: u8,
     },
-    /// 立即借体力，局末按未还数额扣神火。
+    /// 立即换体力：用**神火上限**买现在。
+    ///
+    /// # 为什么不是"局末按未还数额扣神火"
+    ///
+    /// 原形态写的是"本局结束时每 5 点未还扣 1 神火"。那句话在结构上是**空炮**：
+    /// 扣款发生在局末，而神火是局内容错——局已经结束，火多火少不再影响任何事。
+    /// 它等于"白送 20 体力"，而且不会报错（`docs/18 §6.18.1`）。
+    ///
+    /// 改成**降上限**：上限是这一局剩余容错的总量，降了就是真的降了，
+    /// 而且它永远可用——不像"扣当前火"那样在火只剩 1 点时变成一张死牌。
     BorrowStamina {
-        /// 借到的体力。
+        /// 立即获得多少体力（可超过本回合上限，本回合内花掉）。
         amount: u8,
-        /// 每多少点未还扣 1 神火。
-        penalty_per: u8,
+        /// 本局神火上限降多少（当前火跟着降到新上限）。
+        flame_cost: u8,
     },
 }
 
@@ -325,7 +370,11 @@ impl TalentEffect {
             Self::CritRateFlat { .. }
             | Self::FaithPerWave { .. }
             | Self::RerollCost { .. }
-            | Self::HandSlots { .. } => true,
+            | Self::HandSlots { .. }
+            // 即时效果有消费者：`tog-game::pilot::apply_instant` 在选牌那一刻结算。
+            // 它不进 `TalentBonus`（那本账记的是"持续修正"），所以在 `add` 里
+            // 什么都不留是**正确的**，不是漏了一个落点。
+            | Self::BorrowStamina { .. } => true,
             Self::Resonance { .. }
             | Self::StaminaCarryOver { .. }
             | Self::OnDeathBuff { .. }
@@ -336,8 +385,7 @@ impl TalentEffect {
             | Self::CloneHighest
             | Self::AscendLowest { .. }
             | Self::ChainOnDeath
-            | Self::TierCapBonus { .. }
-            | Self::BorrowStamina { .. } => false,
+            | Self::TierCapBonus { .. } => false,
         }
     }
 }
@@ -453,6 +501,10 @@ impl TalentBonus {
             TalentEffect::HandSlots { delta } => {
                 self.hand_delta = self.hand_delta.saturating_add(delta);
             }
+            // 即时效果：选牌那一刻一次性结算（`tog-game::pilot::apply_instant`）。
+            // 这里留空是对的——它不是一条持续修正，聚合进账本会让
+            // "每波都 +20 体力"成为可能，而那个错只在玩家连打两波后才显形。
+            TalentEffect::BorrowStamina { .. } => {}
             // 其余全部是 Pending。静默跳过是**正确的**：它们本来就不该生效。
             // 但下面这句保证"跳过"只发生在未实装的效果上。
             other => debug_assert!(
@@ -549,6 +601,8 @@ pub enum Axis {
     Swap,
     /// 淬炼是否免费。
     Reforge,
+    /// 神火上限。
+    Flame,
 }
 
 /// 棋手的一条开局改写。
@@ -570,6 +624,18 @@ pub enum PilotEffect {
     FreeSwapPerRoom(u8),
     /// 淬炼不消耗体力。
     ReforgeFree,
+    /// 神火上限。
+    ///
+    /// # 为什么这一条不是"神火 +N"
+    ///
+    /// 增益写在**上限**上而不是当前值上：当前火是会被打掉的资源，
+    /// 起手多给 1 点只是"这一波多撑一次"；上限多 1 点则是**整局多一条容错**，
+    /// 而且它与薪火体系连得上——上限涨了，添薪的上限也跟着涨。
+    ///
+    /// 反过来，代价那一侧刻意**不用** `FlameMax(-1)`：降上限在"火只剩 1 点"时
+    /// 会把上限夹到 1 以下，等于把棋手变成一个随局势变化的变量。
+    /// 想写代价就写别的轴，别在同一根轴上既加又减（`check_pilot` 会拦）。
+    FlameMax(i8),
 }
 
 impl PilotEffect {
@@ -587,6 +653,7 @@ impl PilotEffect {
             Self::GearSlotsPerGod(v) => i32::from(v),
             Self::FreeSwapPerRoom(v) => i32::from(v),
             Self::ReforgeFree => 1,
+            Self::FlameMax(v) => i32::from(v),
         }
     }
 
@@ -602,6 +669,52 @@ impl PilotEffect {
             Self::GearSlotsPerGod(_) => Axis::GearSlots,
             Self::FreeSwapPerRoom(_) => Axis::Swap,
             Self::ReforgeFree => Axis::Reforge,
+            Self::FlameMax(_) => Axis::Flame,
+        }
+    }
+
+    /// 这条改写是否已有代码消费它。
+    ///
+    /// # 为什么需要这个判据（2026-12-03 接线）
+    ///
+    /// `PilotEffect` 的 8 个变体里，除 `DeployCap` 外**全仓零消费者**——
+    /// 也就是说四位棋手里有三位「只有收益没代价」或「只有代价没收益」。
+    /// 契约测试数得出这个数，但数不出**为什么**没有落点：那时没有任何一处
+    /// 声明过"这条到底接没接"。
+    ///
+    /// 判据与 `TalentEffect::is_live` 同源：**已经有人在读它**，
+    /// 不是"某个字段能承接"。差别在于棋手多一条硬约束——
+    /// 代价与收益必须**成对**实装，见 [`PilotCfg::live_axes`] 与 `check_pilot`。
+    ///
+    /// # 为什么 `FaithPct` 与 `GearSlotsPerGod` 明明能接却不接
+    ///
+    /// 两条都不是技术上做不到，而是**它们的另一半不在**：
+    ///
+    /// - `FaithPct(-30%)` 是苦修者的代价，它的收益是 `TagsPerGod(+1)`，
+    ///   而词条槽至今只是一个显示用的数（`Grades::tag_slots`），
+    ///   没有任何"词条真的挂上去"的系统。
+    /// - `GearSlotsPerGod(-1)` 是游方僧的代价，收益是 `FreeSwapPerRoom(1)`，
+    ///   而换位**本来就是免费的**——"每房间免费换位 1 次"描述的是一件
+    ///   已经天天在发生的事，写出来等于没写。
+    ///
+    /// 只接这两条的代价侧，两位棋手就变成纯难度选项：玩家白扣三成香火，
+    /// 换到一个谁也看不见的数字。那比"暂时不接"更糟——`DeployCap`
+    /// 空转两轮时就是这个症状，而当时没有任何东西报错。
+    #[must_use]
+    pub fn is_live(self) -> bool {
+        match self {
+            // 已有落点：`tog-game` 装配体力、`upgrade_once` 读淬炼价。
+            Self::DeployCap(_)
+            | Self::StaminaStart(_)
+            | Self::StaminaPerTurn(_)
+            | Self::ReforgeFree
+            | Self::FlameMax(_) => true,
+            // 收薪火的口径（`Run::faith` 的百分比）还没定；
+            // 词条槽 / 装备槽每神 / 免费换位依赖尚未建立的系统。
+            Self::FaithPct(_)
+            | Self::TagsPerGod(_)
+            | Self::GearSlotsPerGod(_)
+            | Self::FreeSwapPerRoom(_) => false,
         }
     }
 
@@ -620,7 +733,7 @@ impl PilotEffect {
     pub fn deploy_delta(self) -> Option<i8> {
         match self {
             Self::DeployCap(v) => Some(v),
-            // 其余七条与人口无关。写成显式列举而不是 `_ => None`：
+            // 其余八条与人口无关。写成显式列举而不是 `_ => None`：
             // 将来加一条碰人口的效果时，编译器会在这里拦住我。
             Self::FaithPct(_)
             | Self::TagsPerGod(_)
@@ -628,8 +741,79 @@ impl PilotEffect {
             | Self::StaminaPerTurn(_)
             | Self::GearSlotsPerGod(_)
             | Self::FreeSwapPerRoom(_)
+            | Self::ReforgeFree
+            | Self::FlameMax(_) => None,
+        }
+    }
+
+    /// 这一条对**起手体力**的修正；不碰时返回 `None`。
+    ///
+    /// 守炉人的全部代价就是它（`StaminaStart(-4)`）：起手 8 → 4，
+    /// 只够买一张牌。这条以前从没扣过，于是「前两回合更难」这个
+    /// 唯一的难度设计点根本不存在（`docs/16 §3`）。
+    #[must_use]
+    pub fn stamina_start_delta(self) -> Option<i16> {
+        match self {
+            Self::StaminaStart(v) => Some(v),
+            Self::FaithPct(_)
+            | Self::TagsPerGod(_)
+            | Self::DeployCap(_)
+            | Self::StaminaPerTurn(_)
+            | Self::GearSlotsPerGod(_)
+            | Self::FreeSwapPerRoom(_)
+            | Self::ReforgeFree
+            | Self::FlameMax(_) => None,
+        }
+    }
+
+    /// 这一条对**每回合体力**的修正；不碰时返回 `None`。
+    ///
+    /// 祭司的收益有一半在这里：+1/回合。它是"永远不空过一回合"那句
+    /// 说明的全部机制内容——少接这一条，祭司就只是"起手多 3 点"，
+    /// 而那笔钱在第 3 回合就花完了。
+    #[must_use]
+    pub fn stamina_per_turn_delta(self) -> Option<i8> {
+        match self {
+            Self::StaminaPerTurn(v) => Some(v),
+            Self::FaithPct(_)
+            | Self::TagsPerGod(_)
+            | Self::DeployCap(_)
+            | Self::StaminaStart(_)
+            | Self::GearSlotsPerGod(_)
+            | Self::FreeSwapPerRoom(_)
+            | Self::ReforgeFree
+            | Self::FlameMax(_) => None,
+        }
+    }
+
+    /// 这一条对**神火上限**的修正；不碰时返回 `None`。
+    ///
+    /// 与人口、体力三条同形：收敛成一个入口，让新增效果必须在这里表态。
+    /// 少了它，`FlameMax(+1)` 会变成一个"配置写了、审计数得出来、
+    /// 但每局火还是 5 格"的空账——`DeployCap` 就这样空转过两轮。
+    #[must_use]
+    pub fn flame_max_delta(self) -> Option<i8> {
+        match self {
+            Self::FlameMax(v) => Some(v),
+            Self::FaithPct(_)
+            | Self::TagsPerGod(_)
+            | Self::DeployCap(_)
+            | Self::StaminaStart(_)
+            | Self::StaminaPerTurn(_)
+            | Self::GearSlotsPerGod(_)
+            | Self::FreeSwapPerRoom(_)
             | Self::ReforgeFree => None,
         }
+    }
+
+    /// 这一条是否把淬炼变成免费。
+    ///
+    /// 只有 `ReforgeFree` 一个变体是布尔语义，所以返回 `bool` 而不是
+    /// `Option<bool>`：调用方问的是"免费吗"，而这个问题的答案永远存在
+    /// （没有这条效果时就是"不免费"）。
+    #[must_use]
+    pub fn is_reforge_free(self) -> bool {
+        matches!(self, Self::ReforgeFree)
     }
 }
 
@@ -646,6 +830,18 @@ pub struct PilotCfg {
     pub gain: Vec<PilotEffect>,
     /// 一句话说明（界面用，须写出代价）。
     pub desc: String,
+    /// 开局的一段引入（可多行）。`None` = 这位棋手没有开场白。
+    ///
+    /// # 为什么写在配置里而不是代码里
+    ///
+    /// 它是**文本**，和其他所有文案同源。写进 `main.rs` 的字面量，改一句话要重新
+    /// 编译一次，而且没人会去那里找它。`serde(default)` 让它对老棋手透明：
+    /// 不加这个字段的条目照常解析，等于"没有开场白"。
+    ///
+    /// 只有穿越者有。理由与 `docs/16 §3.1` 同：他是第一局唯一会出现的棋手，
+    /// 也是唯一一个需要解释"你为什么在这里"的人。其余四位是这个世界本来就有的。
+    #[serde(default)]
+    pub intro: Option<String>,
 }
 
 impl PilotCfg {
@@ -664,6 +860,77 @@ impl PilotCfg {
             .filter(|d| *d != 0)
             .map(|d| (format!("棋手·{}", self.name), d))
             .collect()
+    }
+
+    /// 这位棋手自带的全部改写（先代价、后收益）。
+    ///
+    /// 三个合计方法都走这一条：分开写三遍 `chain` 之后，
+    /// 将来加第四个合计时漏掉 `gain` 那一侧不会报错，
+    /// 症状是"代价生效了、收益没有"——正是本轮要修的那个病。
+    fn effects(&self) -> impl Iterator<Item = PilotEffect> + '_ {
+        self.cost.iter().chain(self.gain.iter()).copied()
+    }
+
+    /// 起手体力的净修正（已实装的部分）。
+    ///
+    /// 返回**增量**而不是最终值：基数是 `economy.ron` 的 `stamina.start`，
+    /// 而这一层看不见那张表。在这里自己写一个默认基数，
+    /// 就会出现"配置改到 8、棋手按 6 算"的双真源。
+    #[must_use]
+    pub fn stamina_start_delta(&self) -> i32 {
+        self.effects()
+            .filter_map(|e| e.stamina_start_delta())
+            .map(i32::from)
+            .sum()
+    }
+
+    /// 每回合体力的净修正（已实装的部分）。理由同上。
+    #[must_use]
+    pub fn stamina_per_turn_delta(&self) -> i32 {
+        self.effects()
+            .filter_map(|e| e.stamina_per_turn_delta())
+            .map(i32::from)
+            .sum()
+    }
+
+    /// 淬炼是否免费。任一条 `ReforgeFree` 都算数——
+    /// 它没有"叠两层"的语义（免费不能再免费）。
+    #[must_use]
+    pub fn reforge_free(&self) -> bool {
+        self.effects().any(PilotEffect::is_reforge_free)
+    }
+
+    /// 神火上限的净修正（已实装的部分）。
+    ///
+    /// 与三条体力/人口合计同形：基数是 `rooms.ron` 的
+    /// `flame.initial + max_extra`，这里只给增量。
+    /// 在配置里直接写成品数值会出现"rooms 改了、棋手没跟上"的双真源。
+    #[must_use]
+    pub fn flame_max_delta(&self) -> i32 {
+        self.effects()
+            .filter_map(|e| e.flame_max_delta())
+            .map(i32::from)
+            .sum()
+    }
+
+    /// 已实装的维度：`(代价那一侧, 收益那一侧)`。
+    ///
+    /// `check_pilot` 用它回答那个唯一要紧的问题——**两侧的实装程度是否相同**。
+    /// 只接一侧的棋手不是"半成品"，是**骗局**：
+    /// 只接代价 = 纯难度选项，只接收益 = 纯强化，两者都不是设计
+    /// （见 `config/pilot.ron` 文件头第一条）。
+    ///
+    /// 未实装的条目**不进**集合。这不是遗漏：校验要问的是
+    /// "有没有只接了一半的维度"，而不是"一共接了几条"。
+    #[must_use]
+    pub fn live_axes(&self) -> (Vec<Axis>, Vec<Axis>) {
+        let pick = |src: &[PilotEffect]| -> Vec<Axis> {
+            src.iter()
+                .filter(|e| e.is_live())
+                .map(|e| e.axis())
+                .collect()
+        };
+        (pick(&self.cost), pick(&self.gain))
     }
 }
 
@@ -701,6 +968,23 @@ impl SkillCharges {
 /// 技能的设计已定（`docs/16 §3`），运行时在 `docs/18 §5` 的待办里。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum SkillEffect {
+    /// 退回若干房的第一波，且不消耗神火。
+    ///
+    /// # 为什么这条与神火不是同一件事
+    ///
+    /// 神火是**输了才自动触发**的容错；这条是**玩家主动选**的时机。
+    /// 差别落在"赢了但赢得很难看"这种情况：神火帮不了你（你没输），
+    /// 而翻页可以——它买的是"把这一房重打一遍"的选择权，不是"多一条命"。
+    ///
+    /// # 为什么它仍是 Pending
+    ///
+    /// 退回之后，本房已结算过的波次会被**再打一遍**，香火于是二次入账。
+    /// 要让它成立，`Run` 得记一份"本房起始香火 / 已得薪火"的快照，
+    /// 退回时一并回滚——那份快照现在没有。见 `docs/18 §6.20.5`。
+    RewindRoom {
+        /// 退回几房。1 = 回到本房第一波。
+        rooms: u8,
+    },
     /// 牺牲 N 名单位，全队加级。
     SacrificeForLevels {
         /// 牺牲几个。

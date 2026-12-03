@@ -30,7 +30,20 @@ pub struct ShopFile {
     /// 牌池规则。
     pub pools: PoolsCfg,
     /// 起手卡组。空棋盘 + 这几张牌，就是试玩版的起手局面。
+    ///
+    /// 2026-12-03 起默认是**空**：起手英雄牌全部让位给 [`Self::start_gear`]。
+    /// 保留字段是因为它仍是"起手指定某几尊神"的唯一表达。
     pub start_deck: Vec<StartCardCfg>,
+    /// 起手发几张**随机装备牌**。
+    ///
+    /// 默认 0（`serde(default)`）：旧存档/旧测试夹具不写这个字段时，
+    /// 行为与改动前完全一致——这是"新增字段不许改既有语义"的落地方式。
+    ///
+    /// 与 `start_deck` 是**并列**而不是互斥：两者相加才是起手牌总数。
+    /// 写成互斥会让"三件装备 + 一对同名"这种组合表达不出来，
+    /// 而它恰好是下一轮最可能想试的开局。
+    #[serde(default)]
+    pub start_gear: u8,
     /// 保底规则。
     pub pity: PityCfg,
     /// 十八张效果牌。
@@ -254,6 +267,12 @@ pub struct PoolsCfg {
     pub gear_by_rank: Vec<GearSourceCfg>,
     /// 效果牌三档（1–2 / 3–4 / 5–6）每种张数。长度必须是 3。
     pub effect_stock: Vec<u8>,
+    /// 累计几次**合成**换一张锦囊牌。
+    ///
+    /// 数的是合成动作（打出一张同名牌 +1，第一张本体不算），跨英雄累加。
+    /// 0 表示关闭——`check_shop` 不允许，因为那等于把这条机制删掉，
+    /// 而配置里留一个 0 会让人以为它还在。
+    pub pact_need: u8,
 }
 
 impl PoolsCfg {
@@ -285,6 +304,56 @@ pub struct PityCfg {
     pub no_dupe_within_refresh: bool,
 }
 
+/// 一张效果牌真正会做的事。
+///
+/// # 为什么 2026-12-03 才出现
+///
+/// 在这之前 `EffectCardCfg` 只有 `desc` 一句自由文本，全仓零消费者——
+/// 也就是说 18 张效果牌**从来没有生效过任何一张**，它们只是配置里的一段话。
+/// 锦囊牌（`docs/16 §4.5.4` 里被明确标成"不做"的那一条）要来兑现，
+/// 就必须先把"这张牌做什么"变成类型，否则"开出一张效果牌"只是发一张纸条。
+///
+/// # 为什么只有这六种
+///
+/// 判据与 `TalentEffect::is_live` 同源：**有没有落点**，不是"字段能不能装"。
+/// 有一条共同的形状——**不需要选目标**。需要目标的（`gear_refine` 选哪件、
+/// `grade_up` 选哪尊、`revive` 选哪位阵亡者）一律留空：
+///
+/// > 一张"开出来之后要玩家再点一次才算数"的牌，在一个已经有七种点击语义的
+/// > 界面上，最可能的结局是玩家不知道自己还有一步没做。
+///
+/// 带目标的形态等"效果牌统一的目标选择器"建起来再放进来，那时它们一加就有读者。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum EffectKind {
+    /// 立即加香火。`Run` 里 `faith` 是累计值，只增不减。
+    Faith(u32),
+    /// 立即加淬炼石（`Forge::stones`）。
+    Stone(u8),
+    /// 立即加体力，**可超上限**。
+    ///
+    /// 与 `BorrowStamina` 同一条理由：超上限是一次性的窗口，
+    /// 夹到上限等于"我给了你 6 点，但你只能拿到 2 点"，而且不报错。
+    Stamina(u32),
+    /// 本局手牌槽 +N（`Hand.slots` 会真的变长）。
+    HandSlot(u8),
+    /// 立即到手一件随机成装，阶位由参数给定。
+    Gear(u8),
+    /// 立即获得一张随机英雄牌（按当前阶位表，直接进手牌）。
+    RecruitHero,
+}
+
+impl EffectKind {
+    /// 它会不会真的改动某个数。
+    ///
+    /// 现在恒为 `true`——这个变体只装"已经有落点"的效果。
+    /// 保留这个方法是为了让**将来**放进来一条待接线的效果时，
+    /// 有地方表态，而不是靠读者相信注释。
+    #[must_use]
+    pub fn is_live(self) -> bool {
+        true
+    }
+}
+
 /// 一张效果牌。
 #[derive(Debug, Clone, Deserialize)]
 pub struct EffectCardCfg {
@@ -295,11 +364,20 @@ pub struct EffectCardCfg {
     /// 档位：1 = 1–2 阶，2 = 3–4 阶，3 = 5–6 阶。
     pub bracket: u8,
     /// 效果说明。
-    ///
-    /// 这里只有自由文本，没有结构化枚举——因为**没有消费者**。
-    /// 见文件头与 `docs/18` 断链表：等运行时建起来，第一件事是给它加枚举，
-    /// 那时它一加就有读者，而不是现在写 18 个没人读的变体。
     pub desc: String,
+    /// 真正的效果。`None` 表示这张牌还没接线。
+    ///
+    /// # 为什么要写成 `Option` 而不是把没接的全删掉
+    ///
+    /// 删掉会让配置失去"设计意图"这一层：那 12 条写着"重抽图腾""词条槽 +1"，
+    /// 它们指向的是**还没建的系统**，不是写错的内容。留着 + 不放进开奖池，
+    /// 等于把待办写在配置里而不是注释里；删掉就等于忘掉。
+    ///
+    /// `check_shop` 会断言**每一档至少有一张** `effect.is_some()`——
+    /// 否则某个档位的锦囊会开出一张空牌。这条不是防手滑：
+    /// bracket 是随玩家等级走的，第三档没牌时只有升到 Lv5 才会发现。
+    #[serde(default)]
+    pub effect: Option<EffectKind>,
 }
 
 impl EffectCardCfg {
@@ -317,6 +395,12 @@ impl EffectCardCfg {
     #[must_use]
     pub fn per_copy(&self, pools: &PoolsCfg) -> u8 {
         pools.effect_per_copy(self.bracket).unwrap_or(0)
+    }
+
+    /// 这张牌开出来之后会不会真的发生什么事。
+    #[must_use]
+    pub fn is_live(&self) -> bool {
+        self.effect.is_some_and(EffectKind::is_live)
     }
 }
 
@@ -336,5 +420,14 @@ impl ShopFile {
     /// 某档位的效果牌。
     pub fn effects_of(&self, bracket: u8) -> impl Iterator<Item = &EffectCardCfg> {
         self.effects.iter().filter(move |e| e.bracket == bracket)
+    }
+
+    /// 某档位**会真的生效**的效果牌。锦囊的开奖池只认这一份。
+    ///
+    /// 单独一个方法而不是在调用方 `.filter(|e| e.is_live())`：
+    /// 开奖池是这个机制唯一"发牌"的地方，把筛选取在调用方，
+    /// 就等于允许将来第二个调用方忘了筛——症状是"开出一张什么都没发生的牌"。
+    pub fn live_effects_of(&self, bracket: u8) -> impl Iterator<Item = &EffectCardCfg> {
+        self.effects_of(bracket).filter(|e| e.is_live())
     }
 }
