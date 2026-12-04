@@ -30,7 +30,7 @@ fn 全部十个文件都能加载() {
     // v3：白值百分比化 + 条件结构化（删 effect/effect2 两个字符串）。
     // v4：`slots` 补 `per_team`——文档里到处写"一局三件"，但结构里只有 per_god，
     //     照着它实现会得到"六神各三件 = 18 个位置"，取舍与量具同时失效。
-    assert_eq!(c.equipment.schema_version, 4);
+    assert_eq!(c.equipment.schema_version, 5);
     // v3（S1，2026-12-02）：8 神系 × 4 神 → 5 行 × 6 将；`element` 必填；
     //     `resonance` 从单档 {threshold,pct} 换成 `tiers` 数组。
     //     两处都是破坏性变更：旧配置读不进新代码（缺 element / 缺 tiers）。
@@ -1240,43 +1240,59 @@ fn 每件装备的条件都能翻译成引擎触发器() {
     }
 }
 
-/// 全队槽位必须小于库存：不然"选三件"变成了"全部穿上还差两个位置"。
+/// 每神槽位必须真能构成取舍：槽数严格小于库存。
 ///
-/// 这条不是算术检查，是**取舍检查**。`docs/18 §6.0b` C 行的验收要穷举 20 选 3，
-/// 而 20 选 3 只有意义的前提是 3 < 20 且 3 远小于 20。
-/// 如果哪天有人把 per_team 调到 18（"六神各三件"的另一种写法），
-/// 组合数还是 1140，但它描述的已经不是同一件事了——玩家没有选择，
-/// 只是按顺序把槽填满。
+/// 这条原来按 `per_team`（全队三件）写，2026-12-04 那个字段退役，
+/// 上限变成"每神三件 × 上阵数"。取舍的强度因此变弱了——
+/// 四尊 = 12 个位置配 20 件库存，仍然有选择，但没有"三件"那么锋利。
+/// 所以这里只守底线：**槽数少于库存**，且至少 1 个。
+///
+/// 若哪天要恢复"一局三件"的锋利度，正确的做法不是把 `per_team` 加回来
+/// （它会和每神三槽互相抵消），而是减少一局能拿到的装备份数。
 #[test]
-fn 全队槽位必须真能构成取舍() {
+fn 每神槽位必须真能构成取舍() {
     let c = config();
     let s = &c.equipment.slots;
     assert!(
-        usize::from(s.per_team) < c.equipment.gear.len(),
-        "全队 {} 槽 vs {} 件库存：槽位不少于库存等于没有选择",
-        s.per_team,
+        usize::from(s.per_god) < c.equipment.gear.len(),
+        "每神 {} 槽 vs {} 件库存：槽位不少于库存等于没有选择",
+        s.per_god,
         c.equipment.gear.len()
     );
     assert!(
-        usize::from(s.per_team) >= 1,
-        "全队槽位为 0 会让整个装备系统静默失效"
+        usize::from(s.per_god) >= 1,
+        "槽位为 0 会让整个装备系统静默失效"
     );
-    // 上界：人头装得下的量。取**基础**人口顶格（6），不取几何容量（32）——
-    // 用 32 × 3 = 96 等于把这条守卫废掉，而 `per_team` 的目标值在 docs/04 §4.3。
-    let deploy_max = c
-        .pilot
-        .levels
+}
+
+/// 同名上限落在 `1..=per_god`，且两类装备都要有。
+///
+/// 0 是"这件永远穿不上"，超过槽数是"这条限制永不生效"——两种写法都不会报错，
+/// 只会让玩家在某件装备上遇到一个说不清的上限。
+#[test]
+fn 同名上限落在槽数以内() {
+    let c = config();
+    let per_god = c.equipment.slots.per_god;
+    for g in &c.equipment.gear {
+        assert!(
+            (1..=per_god).contains(&g.stack_limit),
+            "{} 的 stack_limit = {} 越界（每神 {per_god} 槽）",
+            g.name,
+            g.stack_limit
+        );
+    }
+    // 设计意图是"有的能叠、有的不能"。两类都必须存在：
+    // 全是 1 等于叠加没做，全是 3 等于这个设定消失了。
+    let stackable = c
+        .equipment
+        .gear
         .iter()
-        .map(|l| l.deploy_cap)
-        .max()
-        .expect("有等级表");
-    let cap = u32::from(s.per_god) * u32::from(deploy_max);
+        .filter(|g| g.stack_limit > 1)
+        .count();
+    assert!(stackable > 0, "没有任何一件可叠：叠加机制等于没接上");
     assert!(
-        u32::from(s.per_team) <= cap,
-        "全队 {} 槽超过「每神 {} × 基础上阵上限 {}」= {cap}",
-        s.per_team,
-        s.per_god,
-        deploy_max
+        stackable < c.equipment.gear.len(),
+        "全部可叠：唯一件这个设定消失了"
     );
 }
 
@@ -1428,7 +1444,12 @@ fn 起手放得下且有牌可打() {
     let total = heroes + gears;
     let slots = u32::from(c.economy.stamina.hand_slots);
 
-    assert!(total >= 2, "起手只有 {total} 张牌：布阵没有选择");
+    // 起手至少一张：0 张等于开局无事可做（空棋盘 + 空手牌）。
+    //
+    // 2026-12-04：起手定成**一件装备**，不再是三件。"布阵有没有选择"
+    // 不再由起手这一条判——第一波商店用 6 体力买两张牌，选择发生在那里。
+    // 起手三件反而是把商店与铸造两段一起跳过了。
+    assert!(total >= 1, "起手一张牌都没有：开局无事可做");
     assert!(
         total <= slots,
         "起手 {total} 张（装备 {gears} + 英雄 {heroes}）超过手牌格数 {slots}：多出来的牌无处安放"

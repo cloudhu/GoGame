@@ -300,6 +300,24 @@ pub struct GearCfg {
     pub pantheon: String,
     /// T1 战力当量。**声明值**，由 `Config::check_equipment` 逐件对账实算。
     pub pv_t1: u32,
+    /// 同名叠加上限：**1 = 唯一件，3 = 可叠三件**。
+    ///
+    /// # 它取代了 `slots.same_name_stacking`
+    ///
+    /// 那个布尔是全局的：要么全 20 件都能叠，要么都不能。而"能不能叠"
+    /// 本来就是**每件装备自己的设定**——唯一神器叠三把没有意义，
+    /// 量产护具叠三件才是玩家会做的事。
+    ///
+    /// 省略时默认 1（唯一件）。选择"默认不可叠"而不是"默认可叠"：
+    /// 可叠是会改变强度的（三件同名人物的白值是三倍），
+    /// 漏填一件就静默变成三倍，而漏填一件唯一件只是维持原样。
+    #[serde(default = "one_stack")]
+    pub stack_limit: u8,
+}
+
+/// `stack_limit` 的缺省值：不可叠。
+fn one_stack() -> u8 {
+    1
 }
 
 impl GearCfg {
@@ -491,28 +509,24 @@ impl PvByTierCfg {
 /// 三槽规则。
 #[derive(Debug, Clone, Copy, Deserialize)]
 pub struct GearSlotsCfg {
-    /// 每个神祇的槽数。
+    /// 每个神祇的槽数。**这是唯一的件数上限。**
+    ///
+    /// # `per_team` 为什么在 2026-12-04 退役
+    ///
+    /// 它原本压在这里，写法是"全队合计三件"，依据是 `docs/04 §4.3` 的
+    /// 单局预算（1,500–1,800 淬炼石养一件 T5 或铺三件 T3）。
+    ///
+    /// 但它与 `per_god` **互相抵消**：四人阵容全队只有三件，一个人最多
+    /// 拿到一件多，"每个英雄三槽"永远不会成为约束——那个 3 写在结构里，
+    /// 却一次也没生效过。更糟的是它把"同名叠三件"变成不可能：
+    /// 一个人叠满三件就吃掉了全队的额度。
+    ///
+    /// 裁定（2026-12-04）：**全队上限退役，只按每英雄三槽**。代价写在
+    /// `docs/18 §6.26`：一局的装备总量上限从 3 变成 `per_god × 上阵数`，
+    /// `docs/04 §4.3` 的预算表与 §3.12 的"20 选 3 = 1140 种"要按新上限重算。
     pub per_god: u8,
-    /// 全队合计槽数。
-    ///
-    /// # 为什么必须单独写，而不是 `per_god × 上阵数`
-    /// 因为装备是**一局三件**，不是"六尊神各三件"。
-    /// 依据是 `docs/04 §4.3` 的单局预算——1,500–1,800 淬炼石刚好养满一件 T5
-    /// 或铺三件 T3，那条预算表整张都建立在"一局只有三件"上。
-    ///
-    /// 写成乘积的话（6 神 × 3 槽 = 18 件）会有两个后果：
-    /// 一是 20 件库存配 18 个位置，"选哪件"变成"哪件没被落下"，
-    /// 取舍消失；二是 `docs/04 §3.12` 的验收口径"20 选 3 = 1140 种"直接失效——
-    /// 18 个位置的组合数是天文数字，没有量具跑得动。
-    ///
-    /// 这条是 2026-12-01 接线时发现的：schema 3 之前只有 `per_god`，
-    /// 而文档、预算表、验收线全都按"全队三件"写。**结构里没写的那个数，
-    /// 谁也没发现它缺。**
-    pub per_team: u8,
     /// 是否允许混搭。
     pub mixed_allowed: bool,
-    /// 同名是否叠加。
-    pub same_name_stacking: bool,
     /// 是否可拆卸。
     pub removable: bool,
     /// 铸造是否可回退。
@@ -533,43 +547,31 @@ pub struct GearSlotsCfg {
 ///
 /// # 规则
 ///
-/// 1. 全队已穿够 [`GearSlotsCfg::per_team`] 件 → 不再穿。这是**真上限**，
-///    `GearPool::equip` 与量具都读同一个数；
-/// 2. 在还有空槽的神里挑**穿得最少**的那一尊（同数取阵容靠前的）。
-///    不按阵容顺序把第一尊填满：全队只有三件时，"三件都给关胜"会变成规则，
+/// 1. 在还有空槽的神里挑**穿得最少**的那一尊（同数取阵容靠前的）。
+///    不按阵容顺序把第一尊填满：一个都没穿的时候，"三件都给关胜"会变成规则，
 ///    而规则该是"每人都有份先"；
-/// 3. 给它挑一件**没人穿且原型相同**的；同原型没货就借第一件没人穿的。
+/// 2. 给它挑一件**还有空闲份数、且原型相同**的；同原型没货就借第一件有货的。
 ///    兜底不是仁慈——`combat.ron` 里某个原型没有装备时，"宁可空着"会让
 ///    自动路径永远少一件，而日志上只会看到"穿得比预期少"，看不出为什么。
 ///
-/// # `gear_unavailable` 与 `worn_now` 为什么必须是两个参数
+/// # `gear_free` 为什么是"份数"而不是布尔
 ///
-/// 它们原本是一个：`taken` 里 `true` 的个数被当成"已经穿了几件"。
-/// 装备系统接通后 `taken` 的含义扩成"**未拥有，或已被穿**"——一件装备
-/// 没铸造出来，它同样不可分配。于是 20 件里 17 件未拥有时，
-/// 规则 1 读到"已穿 17 件 ≥ 3"，**当场返回 `None`，一件都不给穿**。
+/// 2026-12-04：同名装备可以有多份（`GearCfg::stack_limit`，1 或 3）。
+/// 一个 `bool` 只能回答"这件还能不能分配"，回答不了"还能分几份"——
+/// 于是叠到第二件时，自动路径会以为整件都没货了，一件都穿不上。
 ///
-/// 而失败是静默的：`auto_equip` 只是返回 0，日志上什么都不打；战报里那句
-/// "装备触发 N 次"又在数战技（`with_gear` 的第 0 条永远是 `god.art.trigger()`），
-/// 于是整局看起来一切正常。（2026-12-03 实机第一局：三件都铸了、淬炼石 350、
-/// 一次升阶都没有，查到最后是这里。）
-///
-/// 分开之后，`gear_unavailable` 只回答"这件能不能分配"，
-/// `worn_now` 只回答"全队穿了几件"。两个问题不会再被同一个布尔量回答。
+/// 份数由调用方算（`GearEntry::free_copies`），这里只按 `> 0` 判断。
+/// 同名上限与每神槽位不在这里判：它们是**穿的时候**的规则
+/// （`GearPool::equip`），分配规则不该再写一份。`auto_equip` 拿到
+/// `equip` 的失败之后会把该件标成 0 继续试下一件。
 #[must_use]
 pub fn next_auto_equip(
     god_protos: &[ProtoKeyCfg],
     god_worn: &[u8],
     gear_protos: &[ProtoKeyCfg],
-    gear_unavailable: &[bool],
-    worn_now: usize,
+    gear_free: &[u8],
     slots: &GearSlotsCfg,
 ) -> Option<(usize, usize)> {
-    if worn_now >= usize::from(slots.per_team) {
-        return None;
-    }
-    // 挑"穿得最少"的那一尊；`god_worn` 比 `god_protos` 短时按 0 算，
-    // 让调用方可以只传它关心的那一截。
     let thinnest = god_protos
         .iter()
         .enumerate()
@@ -580,9 +582,9 @@ pub fn next_auto_equip(
     let pick = gear_protos
         .iter()
         .enumerate()
-        .find(|(i, p)| !gear_unavailable.get(*i).copied().unwrap_or(true) && **p == proto)
+        .find(|(i, p)| gear_free.get(*i).copied().unwrap_or(0) > 0 && **p == proto)
         .map(|(i, _)| i)
-        .or_else(|| gear_unavailable.iter().position(|t| !t))?;
+        .or_else(|| gear_free.iter().position(|n| *n > 0))?;
     Some((pick, thinnest))
 }
 
@@ -592,19 +594,18 @@ mod tests {
 
     const SLOTS: GearSlotsCfg = GearSlotsCfg {
         per_god: 3,
-        per_team: 3,
         mixed_allowed: true,
-        same_name_stacking: false,
         removable: true,
         forge_irreversible: true,
     };
 
-    /// 全队三件是**跨神**的上限：四尊神也只穿三件。
+    /// 上限是**每神三件**，不是全队三件。
     ///
-    /// 这条是这轮对账的地基。量具原来按"每神 n 件"分配，四尊就是四件，
-    /// 而实机永远只有三件——于是同一个 k 在两边是两条不同的曲线。
+    /// 2026-12-04：`per_team` 退役。四尊神能穿 12 件而不是 3 件，
+    /// 这正是玩家会说的"每个英雄最多三张"。全队三件那版下，
+    /// `per_god: 3` 一次都没生效过——一个人最多拿到一件多。
     #[test]
-    fn 全队上限跨神生效() {
+    fn 每个英雄三件四尊就是十二件() {
         let gods = [
             ProtoKeyCfg::Warrior,
             ProtoKeyCfg::Tank,
@@ -617,22 +618,16 @@ mod tests {
             ProtoKeyCfg::Mage,
             ProtoKeyCfg::Support,
         ];
-        let mut taken = [false; 4];
+        let mut free = [3u8; 4];
         let mut worn = [0u8; 4];
         let mut got = Vec::new();
-        let mut worn_total = 0usize;
-        while let Some((g, god)) = next_auto_equip(&gods, &worn, &gears, &taken, worn_total, &SLOTS)
-        {
-            taken[g] = true;
+        while let Some((g, god)) = next_auto_equip(&gods, &worn, &gears, &free, &SLOTS) {
+            free[g] -= 1;
             worn[god] += 1;
-            worn_total += 1;
             got.push((g, god));
         }
-        assert_eq!(got.len(), 3, "全队三件就是三件：{got:?}");
-        assert!(
-            worn.iter().all(|w| *w <= 1),
-            "三件分给四尊，谁都不该拿第二件：{worn:?}"
-        );
+        assert_eq!(got.len(), 12, "四尊各三件：{got:?}");
+        assert!(worn.iter().all(|w| *w == 3), "人人满三件：{worn:?}");
     }
 
     /// 先给穿得最少的，而不是按阵容顺序把第一尊填满。
@@ -643,10 +638,10 @@ mod tests {
     fn 先补穿得最少的那一尊() {
         let gods = [ProtoKeyCfg::Warrior, ProtoKeyCfg::Warrior];
         let gears = [ProtoKeyCfg::Warrior, ProtoKeyCfg::Warrior];
-        let taken = [false; 2];
+        let free = [1u8; 2];
         // 第一尊已经穿了 1 件
         let worn = [1u8, 0];
-        let (gear, god) = next_auto_equip(&gods, &worn, &gears, &taken, 1, &SLOTS).expect("还有槽");
+        let (gear, god) = next_auto_equip(&gods, &worn, &gears, &free, &SLOTS).expect("还有槽");
         assert_eq!(god, 1, "第二尊穿得少，该轮到它");
         assert_eq!(gear, 0);
     }
@@ -656,13 +651,13 @@ mod tests {
     fn 同原型优先没货才借用() {
         let gods = [ProtoKeyCfg::Mage];
         let gears = [ProtoKeyCfg::Tank, ProtoKeyCfg::Mage];
-        let taken = [false; 2];
+        let free = [1u8; 2];
         let worn = [0u8; 1];
-        let (gear, _) = next_auto_equip(&gods, &worn, &gears, &taken, 0, &SLOTS).expect("能穿");
+        let (gear, _) = next_auto_equip(&gods, &worn, &gears, &free, &SLOTS).expect("能穿");
         assert_eq!(gear, 1, "应当挑法师件，而不是库存里第一件坦克件");
     }
 
-    /// 每神槽位也生效：per_god=1 / per_team=3 时，一尊神拿不到第二件。
+    /// 每神槽位独立生效：`per_god = 1` 时一尊神拿不到第二件。
     #[test]
     fn 每神槽位独立生效() {
         let slots = GearSlotsCfg {
@@ -671,44 +666,61 @@ mod tests {
         };
         let gods = [ProtoKeyCfg::Warrior];
         let gears = [ProtoKeyCfg::Warrior, ProtoKeyCfg::Warrior];
-        let taken = [false; 2];
+        let free = [1u8; 2];
         let worn = [1u8];
         assert_eq!(
-            next_auto_equip(&gods, &worn, &gears, &taken, 1, &slots),
+            next_auto_equip(&gods, &worn, &gears, &free, &slots),
             None,
             "per_god=1 时这尊神已经满了，而队伍里没有第二尊"
         );
     }
 
-    /// 未拥有的装备**不能**被算成"已经穿了几件"。
+    /// 同一件装备有三份时，能连穿三次给同一尊——同名叠加。
     ///
-    /// 这条钉的是 2026-12-03 实机第一局的那个 bug：`taken` 的语义从
-    /// "已被穿"扩成"未拥有或已被穿"之后，规则 1 把 17 件未拥有的装备
-    /// 数成了 17 件已穿，于是 `worn >= per_team` 立刻成立、一件都不给穿。
+    /// 这是 2026-12-04 加 `stack_limit` 的直接目的。若 `gear_free` 还是布尔，
+    /// 第二份会被当成"整件都没货"，一个人最多穿一件同名装备，
+    /// 而卡面上写着"可叠三件"。
+    #[test]
+    fn 同名三份可以叠给同一尊() {
+        let gods = [ProtoKeyCfg::Warrior];
+        let gears = [ProtoKeyCfg::Warrior];
+        let mut free = [3u8];
+        let mut worn = [0u8];
+        let mut n = 0;
+        while let Some((g, god)) = next_auto_equip(&gods, &worn, &gears, &free, &SLOTS) {
+            assert_eq!((g, god), (0, 0), "只有一件装备、一尊神");
+            free[g] -= 1;
+            worn[god] += 1;
+            n += 1;
+        }
+        assert_eq!(n, 3, "三份全叠给这尊");
+    }
+
+    /// 没有空闲份数的装备**不能**被当成候选。
+    ///
+    /// 这条钉的是 2026-12-03 实机第一局的那个 bug：不可分配的那一堆
+    /// （没铸出来 / 已经穿完）若被算成"已穿几件"，规则会当场判定全队已满、
+    /// 一件都不给穿。现在它只回答"这件还有几份空闲"。
     ///
     /// 断言写成"三件全穿满"而不是"能返回一个 Some"：只断言不返回 `None`
     /// 的话，一个"永远只给第一件"的实现也能过，而那正是这条 bug 降级之后的样子。
     #[test]
-    fn 未拥有的装备不算已穿() {
+    fn 没有空闲份数的装备不算候选() {
         // 20 件定义，只有 3 件到手，其余 17 件仍是空气。
         let mut gears = [ProtoKeyCfg::Warrior; 20];
         gears[1] = ProtoKeyCfg::Tank;
         gears[2] = ProtoKeyCfg::Mage;
         let gods = [ProtoKeyCfg::Warrior, ProtoKeyCfg::Tank, ProtoKeyCfg::Mage];
-        let mut unavailable = [true; 20];
-        unavailable[0] = false;
-        unavailable[1] = false;
-        unavailable[2] = false;
+        let mut free = [0u8; 20];
+        free[0] = 1;
+        free[1] = 1;
+        free[2] = 1;
 
         let mut worn = [0u8; 3];
-        let mut worn_total = 0usize;
         let mut got = Vec::new();
-        while let Some((g, god)) =
-            next_auto_equip(&gods, &worn, &gears, &unavailable, worn_total, &SLOTS)
-        {
-            unavailable[g] = true;
+        while let Some((g, god)) = next_auto_equip(&gods, &worn, &gears, &free, &SLOTS) {
+            free[g] -= 1;
             worn[god] += 1;
-            worn_total += 1;
             got.push((g, god));
         }
         assert_eq!(got.len(), 3, "三件到手就该穿上三件：{got:?}");

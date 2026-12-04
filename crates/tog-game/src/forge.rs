@@ -415,10 +415,15 @@ fn forge_once(
         .iter()
         .copied()
         .find(|&i| {
-            !pool.entries()[i].owned
+            pool.entries()[i].can_grant()
                 && want.is_some_and(|p| pool.entries()[i].cfg.target_proto == p)
         })
-        .or_else(|| targets.iter().copied().find(|&i| !pool.entries()[i].owned))
+        .or_else(|| {
+            targets
+                .iter()
+                .copied()
+                .find(|&i| pool.entries()[i].can_grant())
+        })
         .ok_or_else(|| ForgeError::AllForged {
             material: mat.name.clone(),
             dirs: targets.len(),
@@ -642,7 +647,7 @@ fn forge_free(
         .entries()
         .iter()
         .enumerate()
-        .find(|(_, e)| !e.owned && e.cfg.target_proto == want)
+        .find(|(_, e)| e.can_grant() && e.cfg.target_proto == want)
         .map(|(i, e)| (i, e.cfg.name.clone()))
         .ok_or_else(|| ForgeError::FreeAllForged {
             proto: proto_name.clone(),
@@ -1036,8 +1041,9 @@ mod tests {
     /// 幕一整局（9 波、4 个战斗房）走下来，玩家手上的东西够不够穿满三件。
     ///
     /// 这是 `docs/22 §8` 那条"第一局真实终点"的输入侧：装备线的产出量
-    /// 必须与 `slots.per_team = 3` 对得上。少了，三槽永远空一格；
-    /// 多了，第一局的取舍消失（反正都会穿满）。
+    /// 必须与 `slots.per_god = 3` 对得上。2026-12-04 `per_team` 退役后，
+    /// 这条测试的判据从"刚好三件"放宽成"**多于一个人的三槽**"——
+    /// 只有多于一个人的槽数，"给谁穿 / 穿哪件"才是第一局真正的取舍。
     #[test]
     fn 幕一的产出刚好够穿满三槽并留一次升阶() {
         let d = data();
@@ -1054,10 +1060,14 @@ mod tests {
             4,
             "起手 1 件 + 幕一掉 3 件（房 1/2 战斗 + 房 3 精英）"
         );
-        assert_eq!(
-            u32::from(d.config.equipment.slots.per_team),
-            3,
-            "全队三槽，产出正好三件——这是刻意的，不多不少"
+        // 上限现在是"每神三槽"（2026-12-04 `per_team` 退役）。
+        // 产出 4 件 > 单人三槽：一个人穿不满，得分散到两尊——
+        // 取舍正好出现在这里。原来全队三件时，4 件产出等于全穿满，没有选择。
+        assert_eq!(u32::from(d.config.equipment.slots.per_god), 3, "每神三槽");
+        assert!(
+            f.total_materials() > u32::from(d.config.equipment.slots.per_god),
+            "产出 {} 件没超过单人三槽：一局里没有「给谁穿」的选择",
+            f.total_materials()
         );
         assert_eq!(f.stones, 500, "精英 350 + BOSS 150");
         // 500 能做什么：一件升到 T3（50+150=200）后还剩 300，
@@ -1143,9 +1153,7 @@ mod tests {
         let mut pool = GearPool::from_config(&d.config);
         let slots = GearSlotsCfg {
             per_god: 3,
-            per_team: 3,
             mixed_allowed: true,
-            same_name_stacking: false,
             removable: true,
             forge_irreversible: true,
         };

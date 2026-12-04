@@ -887,30 +887,18 @@ impl Config {
                 "每个神祇至少要有 1 个装备槽".to_string(),
             ));
         }
-        // 全队槽位：`docs/04 §4.3` 的预算表与 §3.12 的"20 选 3"都按三件写，
-        // 结构里缺这个数会导致"6 神各 3 槽 = 18 个位置配 20 件库存"，
-        // 那时取舍与量具同时失效。它必须落在 (0, per_god × 上阵上限] 里。
-        let slots = &self.equipment.slots;
-        // 人头数取**基础**人口的顶格，不取几何容量（32）——
-        // 这条上界的意思是"人头装得下多少槽"，用 32 会把守卫直接废掉。
-        // 修正项（天赋 +3 → 9 人）会让实际人头更多，但这个上界本来就只是防呆，
-        // 不是"全队槽位的目标值"（目标值在 `per_team`，见 docs/04 §4.3）。
-        let deploy_max = u32::from(
-            self.pilot
-                .levels
-                .iter()
-                .map(|l| l.deploy_cap)
-                .max()
-                .unwrap_or(1),
-        );
-        let cap = u32::from(slots.per_god) * deploy_max.max(1);
-        if slots.per_team == 0 || u32::from(slots.per_team) > cap {
-            return Err(ConfigError::Validation(format!(
-                "slots.per_team = {} 越界：应在 1..={cap}（per_god {} × 上阵上限 {deploy_max}）之间。\
-                 上界存在的意义是「全队槽位不能超过人头能装下的量」，\
-                 下界存在的意义是「一局至少能穿一件」——写 0 会让装备系统静默失效",
-                slots.per_team, slots.per_god
-            )));
+        // 同名叠加上限：1 = 唯一件，3 = 可叠三件。上限不能超过槽数——
+        // 写了 4 的世界里"叠四件"和"四槽"是同一个限制，玩家分不出哪个先挡住他，
+        // 而 `stack_limit > per_god` 只是把一个写法错误变成一个永不触发的分支。
+        let per_god = self.equipment.slots.per_god;
+        for g in &self.equipment.gear {
+            if g.stack_limit == 0 || g.stack_limit > per_god {
+                return Err(ConfigError::Validation(format!(
+                    "装备「{}」的 stack_limit = {} 越界：应在 1..={per_god}（每神槽数）之间。\
+                     写 0 等于这件装备永远穿不上，写超过槽数等于这条限制永不生效",
+                    g.name, g.stack_limit
+                )));
+            }
         }
 
         let battle = self.rules()?.battle;

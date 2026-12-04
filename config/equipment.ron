@@ -1,7 +1,7 @@
 // config/equipment.ron
 // 6 基础件 → 定向铸造 → 20 成装 → T1-T5 淬炼
 // 对应文档：docs/04-装备系统.md
-// 约束：每神祇 3 槽不分类型；同名不叠加；铸造不可回退；同系共鸣需三件同神系
+// 约束：每神祇 3 槽不分类型；同名上限逐件设定（1 或 3）；铸造不可回退；同系共鸣需三件同神系
 //
 // 【schema 3：强度拆成「白值 + 条件 + 代价」三份】
 //
@@ -49,9 +49,23 @@
 //
 // 所以这一版不是"加了个字段"，是**把文档正文里的那个数搬进结构**，
 // 让它以后能被校验、被谁都不假思索地读对。
+//
+// 【schema 5：per_team 退役，叠加上限下沉到每件装备】
+//
+// 2026-12-04 的两条裁定：
+//
+// 1. **全队三件退役。** 它与 `per_god: 3` 互相抵消——四人阵容全队只有三件，
+//    "每个英雄三槽"永远不会触发。玩家说的是"每个英雄最多三张"，
+//    那就只按每英雄槽数算。代价：`docs/04 §4.3` 的预算表与 §3.12 的
+//    "20 选 3 = 1140 种"要按 `per_god × 上阵数` 重算（见 docs/18 §6.26）。
+//
+// 2. **能不能叠是每件装备自己的事。** 原来的 `same_name_stacking` 是全局布尔：
+//    要么 20 件全能叠，要么都不能。现在每件写自己的 `stack_limit`
+//    （省略 = 1 = 唯一件）。分配原则：**输出件唯一，生存/功能件可叠三件**——
+//    三把破军没有意义，三件玄冰甲才是玩家会做的事。
 
 (
-    schema_version: 4,
+    schema_version: 5,
 
     // ── 六种基础件 ─────────────────────────────────────────
     materials: [
@@ -126,37 +140,37 @@
         (id: "armor_busimu", name: "不死木", material: "divinewood", target_proto: Tank,
          standing: [(stat: Atk, pct: 0.154), (stat: Hp, pct: 0.616)],
          cond: [(when: EveryNthHurt(4), burst: Dodge)],
-         pantheon: "Wood", pv_t1: 50),
+         pantheon: "Wood", stack_limit: 3, pv_t1: 50),
 
         (id: "armor_fanshang", name: "反伤甲", material: "divinewood", target_proto: Tank,
          standing: [(stat: Atk, pct: 0.243), (stat: Hp, pct: 0.809)],
          drawback: [(stat: Atk, pct: -0.15)],
          cond: [(when: EveryNthHurt(5), burst: Dodge)],
-         pantheon: "Fire", pv_t1: 50),
+         pantheon: "Fire", stack_limit: 3, pv_t1: 50),
 
         (id: "armor_shengmingshu", name: "生命树", material: "divinewood", target_proto: Support,
          standing: [(stat: Mag, pct: 0.128), (stat: Hp, pct: 0.512)],
          cond: [(when: EveryNthHurt(4), burst: Dodge), (when: OnHpBelow(35), burst: HealSelf(0.15))],
-         pantheon: "Water", pv_t1: 50),
+         pantheon: "Water", stack_limit: 3, pv_t1: 50),
 
         // ── 玄冰系（减伤，3 件） ───────────────────────────────
 
         (id: "guard_bingxin", name: "冰心", material: "frostiron", target_proto: Tank,
          standing: [(stat: Atk, pct: 0.144), (stat: Hp, pct: 0.718)],
          cond: [(when: OnHpBelow(40), burst: HealSelf(0.25))],
-         pantheon: "Metal", pv_t1: 50),
+         pantheon: "Metal", stack_limit: 3, pv_t1: 50),
 
         (id: "guard_xuanbing", name: "玄冰甲", material: "frostiron", target_proto: Tank,
          standing: [(stat: Atk, pct: 0.219), (stat: Hp, pct: 0.875)],
          drawback: [(stat: Atk, pct: -0.2)],
          cond: [(when: EveryNthHurt(4), burst: Dodge)],
-         pantheon: "Fire", pv_t1: 50),
+         pantheon: "Fire", stack_limit: 3, pv_t1: 50),
 
         (id: "guard_jingbi", name: "镜壁", material: "frostiron", target_proto: Support,
          standing: [(stat: Mag, pct: 0.157), (stat: Hp, pct: 0.628)],
          drawback: [(stat: Mag, pct: -0.1)],
          cond: [(when: EveryNthHurt(3), burst: Dodge)],
-         pantheon: "Wood", pv_t1: 50),
+         pantheon: "Wood", stack_limit: 3, pv_t1: 50),
 
         // ── 雷髓系（进攻节奏，3 件） ─────────────────────────────
 
@@ -189,13 +203,13 @@
          standing: [(stat: Mag, pct: 0.219), (stat: Hp, pct: 0.875)],
          drawback: [(stat: Mag, pct: -0.2)],
          cond: [(when: EveryNthHurt(4), burst: Dodge)],
-         pantheon: "Metal", pv_t1: 50),
+         pantheon: "Metal", stack_limit: 3, pv_t1: 50),
 
         (id: "orb_lunhuijing", name: "轮回镜", material: "moonlight", target_proto: Tank,
          standing: [(stat: Atk, pct: 0.19), (stat: Hp, pct: 0.864)],
          drawback: [(stat: Atk, pct: -0.15)],
          cond: [(when: OnHpBelow(35), burst: HealSelf(0.30))],
-         pantheon: "Earth", pv_t1: 50),
+         pantheon: "Earth", stack_limit: 3, pv_t1: 50),
 
 
     ],
@@ -222,16 +236,12 @@
     pv_by_tier: (t1: 50, t2: 65, t3: 88, t4: 120, t5: 170),
 
     // ── 三槽规则 ───────────────────────────────────────────
-    // per_team 是这一轮（C 行：接进游戏层）补上的字段。
-    // 之前只有 per_god，而 docs/04 §4.3 的预算表、§3.12 的验收口径
-    // 全都是「一局三件」。结构里没写的那个数，谁也没发现它缺——
-    // 直到要给装备找消费者时才撞上：6 神 × 3 槽 = 18 个位置配 20 件库存，
-    // 玩家没有取舍，1140 种的量具也无从跑起。
+    // 2026-12-04：`per_team` 与 `same_name_stacking` 退役。
+    // 前者让"每神三槽"永不生效（全队才三件），后者该是按件设定的
+    // （见每件装备的 `stack_limit`）。
     slots: (
-        per_god: 3,
-        per_team: 3,                      // 全队合计三件：一局养得起的就是这个数
+        per_god: 3,                       // 每个英雄最多三件，这是唯一件数上限
         mixed_allowed: true,              // 不分武器/防具/功能
-        same_name_stacking: false,        // 同名不叠加
         removable: true,                  // 可拆卸转移
         forge_irreversible: true,         // 铸造不可回退
     ),

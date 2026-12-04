@@ -4539,21 +4539,19 @@ fn run_run() {
     let gear_triggers: Vec<Vec<tog_core::gear::GearTrigger>> =
         cfg.equipment.gear.iter().map(|g| g.triggers()).collect();
 
-    // `SIM_GEAR=n`：全队最多穿 n 件（与 `TOG_AUTO_EQUIP` 同一个口径）。
+    // `SIM_GEAR=n`：全队最多穿 n 件（量具旋钮，用来量"少穿几件"）。
     //
-    // 默认取满 `slots.per_team`——"一局三件"是 `docs/04 §4.3` 的预算与
-    // §3.12 的"20 选 3"共同写死的那个数。原来默认 1 而语义是"每神 1 件"：
-    // 四尊阵容会穿四件，比游戏上限多一件，于是曲线被标得偏松。
-    // 要量"少穿几件"就显式给 `SIM_GEAR=1`。
+    // 2026-12-04：`slots.per_team` 退役，**默认不再有全队上限**——
+    // 上限变成每神三槽（`next_auto_equip` 读 `per_god`）。
+    // 所以默认是 `None`（不额外设限），要压总量才显式给 `SIM_GEAR=1`。
     let team_cap = std::env::var("SIM_GEAR")
         .ok()
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .unwrap_or_else(|| usize::from(cfg.equipment.slots.per_team))
-        .min(usize::from(cfg.equipment.slots.per_team));
-    let slots = tog_config::equipment::GearSlotsCfg {
-        per_team: u8::try_from(team_cap).unwrap_or(cfg.equipment.slots.per_team),
-        ..cfg.equipment.slots
-    };
+        .and_then(|s| s.trim().parse::<usize>().ok());
+    // 日志里的一句话：默认按每神槽数描述，给了 `SIM_GEAR` 才说全队总量。
+    let gear_cap_note = team_cap.map_or_else(
+        || format!("每神至多 {} 件", cfg.equipment.slots.per_god),
+        |n| format!("全队至多 {n} 件（SIM_GEAR）"),
+    );
     // 每尊神分到的装备：`(装备下标, 阶位)`。`SIM_NO_GEAR=1` 时全空（量"最原始起手"用）。
     //
     // # 2026-12-03：从"开局三件 T1"改成"逐房获得 + 可升阶"
@@ -4590,26 +4588,34 @@ fn run_run() {
         god_protos: &[ProtoKeyCfg],
         gear_protos: &[ProtoKeyCfg],
         slots: &tog_config::equipment::GearSlotsCfg,
+        stack_limits: &[u8],
+        team_cap: Option<usize>,
     ) -> bool {
-        let taken: Vec<bool> = (0..gear_protos.len())
-            .map(|i| owned.iter().any(|v| v.iter().any(|(g, _)| *g == i)))
+        let worn_total: usize = owned.iter().map(Vec::len).sum();
+        if team_cap.is_some_and(|cap| worn_total >= cap) {
+            return false;
+        }
+        // 每件还剩几份可分配：`stack_limit` 减去已经被穿走的份数。
+        // 2026-12-04 之前这里是 `Vec<bool>`——一个布尔答不了"还能叠几份"，
+        // 于是同名第二件会被当成没货，叠加在量具里整个失效。
+        let free: Vec<u8> = (0..gear_protos.len())
+            .map(|i| {
+                let worn = owned.iter().flatten().filter(|(g, _)| *g == i).count();
+                let worn = u8::try_from(worn).unwrap_or(u8::MAX);
+                stack_limits
+                    .get(i)
+                    .copied()
+                    .unwrap_or(1)
+                    .saturating_sub(worn)
+            })
             .collect();
         let god_worn: Vec<u8> = owned
             .iter()
             .map(|v| u8::try_from(v.len()).unwrap_or(u8::MAX))
             .collect();
-        // 量具里"已拥有"与"已穿"是同一件事（拿到就穿上），于是 `taken` 的个数
-        // 恰好等于已穿件数。仍然显式传 `worn_now`：两边共用这条规则，
-        // 实机那边两者不同源，靠巧合相等的地方迟早会分叉。
-        let worn_now = owned.iter().map(Vec::len).sum();
-        if let Some((gear, god)) = tog_config::equipment::next_auto_equip(
-            god_protos,
-            &god_worn,
-            gear_protos,
-            &taken,
-            worn_now,
-            slots,
-        ) {
+        if let Some((gear, god)) =
+            tog_config::equipment::next_auto_equip(god_protos, &god_worn, gear_protos, &free, slots)
+        {
             owned[god].push((gear, 1));
             true
         } else {
@@ -4801,15 +4807,26 @@ fn run_run() {
         // 起手一件基础件——与实机 `Forge::starting_counts` 同一条理由：
         // 零起手时第 1 波血线 23%，那已经不是"教学波"了。
         //
-        // 2026-12-03：起手从"一件"改成 `shop.ron` 的 `start_gear` 张装备牌
-        // （实机开局直接发 3 张，玩家点一下就上身）。量具还按 1 件算，
-        // 第 1 波就是**少两件 T1 ≈ 100 PV** 的口径——而第 1 波恰好是
-        // 玩家判断"这局能不能玩"的那一波，偏差落在最刺眼的位置。
-        // 张数从配置读，不写死：`start_gear` 再调时量具自动跟上。
+        // 张数从配置读（`shop.start_gear`），不写死。
+        // 2026-12-04：配置从 3 改回 1——文档（docs/04 §4.3、docs/22）一直写的是
+        // "起手一件基础件、其余靠掉落与铸造"，3 是实机与量具一起走偏的那一版。
+        let stack_limits: Vec<u8> = config()
+            .equipment
+            .gear
+            .iter()
+            .map(|g| g.stack_limit)
+            .collect();
         if !no_gear {
-            let want = usize::from(config().shop.start_gear).min(team_cap);
+            let want = usize::from(config().shop.start_gear);
             for _ in 0..want {
-                grant_one(&mut owned, &god_protos, &gear_protos, &slots);
+                grant_one(
+                    &mut owned,
+                    &god_protos,
+                    &gear_protos,
+                    &config().equipment.slots,
+                    &stack_limits,
+                    team_cap,
+                );
             }
         }
         while let Some(w) = run.current().copied() {
@@ -5057,7 +5074,14 @@ fn run_run() {
                 };
                 if !no_gear
                     && matches!(kind, "battle" | "elite")
-                    && grant_one(&mut owned, &god_protos, &gear_protos, &slots)
+                    && grant_one(
+                        &mut owned,
+                        &god_protos,
+                        &gear_protos,
+                        &config().equipment.slots,
+                        &stack_limits,
+                        team_cap,
+                    )
                 {
                     ember += flame_cfg.ember_on_forge;
                 }
@@ -5088,7 +5112,14 @@ fn run_run() {
                     && run.flame() >= run.flame_max()
                     && run.ember() >= flame_cfg.ember_per_burn
                     && !no_gear
-                    && grant_one(&mut owned, &god_protos, &gear_protos, &slots)
+                    && grant_one(
+                        &mut owned,
+                        &god_protos,
+                        &gear_protos,
+                        &config().equipment.slots,
+                        &stack_limits,
+                        team_cap,
+                    )
                 {
                     let _ = run.spend_ember(flame_cfg.ember_per_burn);
                 }
@@ -5104,21 +5135,18 @@ fn run_run() {
     println!();
     println!("{}", "═".repeat(96));
     // 这行字的上一版是硬编码的「每神 1 件装备（对标 TOG_AUTO_EQUIP=3）」，
-    // 而它是**假的**：实机的 `TOG_AUTO_EQUIP=n` 是**全队** n 件
-    // （`equipment.ron` 的 `slots.per_team`），不是每神 n 件。
-    // 现在两边调同一个 `next_auto_equip`，这里直接打真实件数。
+    // 而它是**假的**：实机的 `TOG_AUTO_EQUIP=n` 是**全队** n 件。
+    // 现在两边调同一个 `next_auto_equip`，这里直接打真实上限。
+    //
+    // 2026-12-04：`slots.per_team` 退役，上限改成每神三槽。
+    // `gear_cap_note` 因此有两种写法：默认印每神槽数，给了 `SIM_GEAR` 才印全队总量。
     //
     // "至多"两个字是装备线接通之后补的：这里是**上限**，不是开局持有量。
-    // 起手张数改读 `shop.start_gear`（2026-12-03 起是 3 张），其余靠房间掉落 + 淬炼升阶。
-    // 写成"全队 3 件装备"会让人以为量具抄了近路，而它抄没抄近路恰恰是这条曲线
-    // 唯一要说明的事——所以起手几件也一并印出来。
+    // 起手张数读 `shop.start_gear`（2026-12-04 起是 1 张），其余靠房间掉落 + 淬炼升阶。
     println!(
-        "单局推进 · {scope} · {shape_note} + 全队至多 {team_cap} 件装备（= slots.per_team；\
-         起手 {} 件 = shop.start_gear，其余来自房间掉落与升阶）",
-        config()
-            .shop
-            .start_gear
-            .min(u8::try_from(team_cap).unwrap_or(u8::MAX))
+        "单局推进 · {scope} · {shape_note} + {gear_cap_note}，\
+         起手 {} 件 = shop.start_gear（其余来自房间掉落与升阶）",
+        config().shop.start_gear
     );
     println!(
         "  起手香火 {}（economy.ron 的 faith.start_faith）· 敌人曲线来自 enemies.ron",
@@ -5138,7 +5166,7 @@ fn run_run() {
         if no_gear {
             "全卸（裸装）".to_string()
         } else {
-            format!("全队至多 {team_cap} 件")
+            gear_cap_note.clone()
         },
         if no_arts { "全关" } else { "开" },
         f64::from(res_pct) * 100.0

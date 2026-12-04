@@ -634,6 +634,7 @@ impl Plugin for CardPlugin {
         app.add_systems(PreStartup, init_cards)
             .init_resource::<UiSig>()
             .add_message::<SpecialPlay>()
+            .add_message::<EquipRequest>()
             .add_systems(Startup, setup_card_ui)
             .add_systems(
                 Update,
@@ -649,6 +650,9 @@ impl Plugin for CardPlugin {
                     // 放到 `Derive` 组会让手牌栏晚一帧更新——玩家看到
                     // 那张牌还在原地闪一下，然后消失。
                     resolve_special_plays.in_set(crate::state::SimSet::Input),
+                    // 装备牌的结算。与上面同一个组、同一条理由（都在 `Input`、
+                    // 都在 `refresh_card_ui` 之前）。
+                    resolve_equip_requests.in_set(crate::state::SimSet::Input),
                     // 自动局里没人点牌，所以非英雄牌要靠这一条自动用掉。
                     // 排在结算之前（同一组内靠插入顺序）——不保证也只是一帧的事。
                     auto_use_special.in_set(crate::state::SimSet::Input),
@@ -2602,18 +2606,30 @@ fn auto_use_special(
     state: Res<State<AppState>>,
     hand: Res<Hand>,
     mut special: MessageWriter<SpecialPlay>,
+    mut equip: MessageWriter<EquipRequest>,
 ) {
     if !crate::flags::get().auto_deploy || *state.get() != AppState::Ready {
         return;
     }
-    let Some(slot) = hand
-        .slots
-        .iter()
-        .position(|s| s.as_ref().is_some_and(|c| c.as_hero().is_none()))
-    else {
+    let Some((slot, is_gear)) = hand.slots.iter().enumerate().find_map(|(i, s)| {
+        let c = s.as_ref()?;
+        // 英雄牌走布阵，不在这条路上。
+        if c.as_hero().is_some() {
+            return None;
+        }
+        Some((i, matches!(c, HandCard::Gear(_))))
+    }) else {
         return;
     };
-    special.write(SpecialPlay { slot });
+    if is_gear {
+        // 自动路径没有"拖给谁"这一步，交给结算自选：挑穿得最少的一尊
+        // （`god_id: None`）。**不能**走 `SpecialPlay`——那条路现在只负责
+        // 提示玩家"装备要拖到英雄身上"，牌不会被消耗，于是每帧重发同一条，
+        // 装备在自动局里永远上不了身。
+        equip.write(EquipRequest { slot, god_id: None });
+    } else {
+        special.write(SpecialPlay { slot });
+    }
 }
 
 /// 一次「非英雄牌」的使用请求。
@@ -2628,6 +2644,116 @@ fn auto_use_special(
 pub(crate) struct SpecialPlay {
     /// 手牌槽位。
     pub slot: usize,
+}
+
+/// 一次「把装备牌穿给某尊」的请求。
+///
+/// # 为什么装备牌不复用 `SpecialPlay`
+///
+/// 它和其它非英雄牌有一条根本区别：**有落点**。锦囊与效果牌拖到哪儿都一样，
+/// 装备牌拖到谁身上就是谁的。`SpecialPlay` 只有一个 `slot`，
+/// 硬塞一个字段进去会让"松手就结算"那条规则变成"看情况结算"，
+/// 而那正是这轮要修掉的东西。
+///
+/// `god_id = None` 是**自动路径**：由 `auto_use_special` 发出，让结算自己挑
+/// 一尊穿得最少的。玩家手动拖拽永远给 `Some`——拖到谁就是谁。
+#[derive(Message)]
+pub(crate) struct EquipRequest {
+    /// 手牌槽位。
+    pub slot: usize,
+    /// 穿给谁。`None` = 自动挑一尊。
+    pub god_id: Option<u32>,
+}
+
+/// 结算装备牌：**先判能不能穿，再落账**，失败不消耗手牌。
+///
+/// # 为什么不能先扣牌
+///
+/// `grant` 会把一份装备记进库存。若先 grant 再 `equip` 失败（该神三槽满了 /
+/// 同名到上限 / 这件没货），那张牌就得回滚——回滚路径一旦漏掉，
+/// 玩家看到的是"牌没了，装备也没穿上"。把判据放在前面，就没有回滚这回事；
+/// 仍保留一次 `revoke` 兜底，因为 `equip` 还可能在 grant 之后失败。
+fn resolve_equip_requests(
+    mut requests: MessageReader<EquipRequest>,
+    state: Res<State<AppState>>,
+    data: Res<GameData>,
+    roster: Res<Roster>,
+    mut hand: ResMut<Hand>,
+    mut gear: ResMut<GearPool>,
+    mut toast: ResMut<Toast>,
+) {
+    // 与 `resolve_special_plays` 同一条：不在整备阶段就把队列读空。
+    if *state.get() != AppState::Ready {
+        requests.clear();
+        return;
+    }
+    let slots = &data.config.equipment.slots;
+    let tiers = &data.config.equipment.tiers;
+
+    for req in requests.read() {
+        let Some(HandCard::Gear(card)) = hand.slots.get(req.slot).and_then(Option::as_ref) else {
+            continue;
+        };
+        let (idx, tier, name) = (card.idx, card.tier, card.name.clone());
+        // 自动路径：挑穿得最少的一尊（同数按阵容顺序）。
+        let god_id = req.god_id.or_else(|| {
+            roster
+                .gods
+                .iter()
+                .min_by_key(|g| gear.worn_on(g.id).len())
+                .map(|g| g.id)
+        });
+        let Some(god_id) = god_id else {
+            toast.warn("阵中还没有英雄，装备无处可穿");
+            continue;
+        };
+        let god_name = roster
+            .gods
+            .iter()
+            .find(|g| g.id == god_id)
+            .map_or_else(|| "英雄".to_string(), |g| g.name.clone());
+        // 手里这一份还没入库？可叠的件在`copies < stack_limit`时仍然算"新的一份"。
+        let need_grant = gear.entries().get(idx).is_some_and(|e| e.can_grant());
+        if need_grant && !gear.grant(idx, tier, tiers) {
+            toast.warn(format!("{name} 已经到叠加上限，穿不上更多"));
+            continue;
+        }
+        match gear.equip(idx, god_id, &roster, slots) {
+            Ok(fit) => {
+                // 穿上了才消耗手牌。顺序反过来的话，equip 失败时牌已经没了。
+                hand.take(req.slot);
+                // 打一行日志：装备牌这条路**必须能被日志回答**。
+                // 自动局里没人按 G，若"装备牌到底上没上身"只写在 toast 里，
+                // 跑完一局也判不出来——`docs/18 §6.26` 记的就是这个坑。
+                println!(
+                    "▶ 装备：{god_name} 穿上 {name}（{}/{} 槽 · {}）",
+                    gear.worn_on(god_id).len(),
+                    slots.per_god,
+                    match fit {
+                        crate::gear::Fit::Native => "适配",
+                        crate::gear::Fit::OffProto => "跨原型，收益打折",
+                    }
+                );
+                match fit {
+                    crate::gear::Fit::Native => {
+                        toast.show(format!("{god_name} 穿上 {name}（适配）"));
+                    }
+                    crate::gear::Fit::OffProto => {
+                        let want = gear.entries()[idx].cfg.target_proto.name();
+                        toast.show(format!("{god_name} 穿上 {name}（本是{want}件，收益打折）"));
+                    }
+                }
+            }
+            Err(err) => {
+                // 这一份是刚 grant 的就撤回去：别留下一件"到手却没人穿"的孤儿。
+                if need_grant {
+                    gear.revoke(idx, tiers);
+                }
+                println!("▶ 装备：{name} 没穿上 —— {}", err.message());
+                toast.warn(err.message());
+            }
+        }
+    }
 }
 
 /// 效果牌档位 → 玩家等级（1–2 阶 / 3–4 阶 / 5–6 阶，见 `EffectCardCfg::rank_range`）。
@@ -2688,14 +2814,11 @@ fn resolve_special_plays(
                 hand.slots[req.slot] = Some(HandCard::Hero(c));
             }
             HandCard::Gear(g) => {
-                if gear.grant(g.idx, g.tier, tiers) {
-                    let worn = gear.auto_equip(&roster, slots_cfg, usize::from(slots_cfg.per_team));
-                    toast.show(format!("{} 到手 · 全队已穿 {worn} 件", g.name));
-                } else {
-                    // 同一件被发了两次（两张牌指向同一个 idx）。不报错，
-                    // 说清楚下一步就行——按 G 能换人穿。
-                    toast.warn(format!("{} 已经在库里，按 G 换人穿", g.name));
-                }
+                // 装备牌**不再"点一下就到手"**（2026-12-04）。
+                // 它必须拖到某个英雄身上——见 `end_drag` 与 `resolve_equip_requests`。
+                // 放回去而不是吞掉：玩家点过的那张牌不能凭空消失。
+                hand.slots[req.slot] = Some(HandCard::Gear(g));
+                toast.warn("装备要拖到英雄身上才穿得上");
             }
             HandCard::Trick => {
                 // 档位取**打开这一刻**的棋手等级，不是发出那一刻。
@@ -2756,11 +2879,13 @@ fn resolve_special_plays(
                     }
                     EffectKind::Gear(tier) => {
                         let roll = deploy.next_rand();
+                        // `can_grant` 而不是 `!owned`：可叠三件的装备
+                        // 在拿到第一件之后仍然能被效果牌选中。
                         let free: Vec<usize> = gear
                             .entries()
                             .iter()
                             .enumerate()
-                            .filter(|(_, e)| !e.owned)
+                            .filter(|(_, e)| e.can_grant())
                             .map(|(i, _)| i)
                             .collect();
                         // `max(1)` 防除零；空表时 `get(0)` 自然是 `None`。
@@ -2771,14 +2896,15 @@ fn resolve_special_plays(
                             Some(i) => {
                                 let name = gear.entries()[i].cfg.name.clone();
                                 gear.grant(i, tier, tiers);
-                                let worn = gear.auto_equip(
-                                    &roster,
-                                    slots_cfg,
-                                    usize::from(slots_cfg.per_team),
-                                );
+                                // `n` 是全队件数：按每神槽数铺满。
+                                // 效果牌给的是"一件装备"，但自动路径顺手把它穿上，
+                                // 免得玩家为一张效果牌再拖一次。
+                                let cap = usize::from(slots_cfg.per_god)
+                                    .saturating_mul(roster.gods.len());
+                                let worn = gear.auto_equip(&roster, slots_cfg, cap);
                                 format!("{name} T{tier} 到手 · 全队已穿 {worn} 件")
                             }
-                            None => "库存里已经没有未拥有的装备了".to_string(),
+                            None => "库存里已经没有可到手的装备了".to_string(),
                         }
                     }
                     EffectKind::RecruitHero => {
@@ -2985,6 +3111,10 @@ struct DragEnd<'w, 's> {
     hand: Res<'w, Hand>,
     /// 非英雄牌改为"松开就结算"，不看落点。
     special: MessageWriter<'w, SpecialPlay>,
+    /// 阵容：装备牌必须落在**有英雄的格子**上。
+    roster: Res<'w, Roster>,
+    /// 装备牌的落点请求。
+    equip: MessageWriter<'w, EquipRequest>,
 }
 
 fn end_drag(
@@ -3007,10 +3137,42 @@ fn end_drag(
         trace(format!("drag end：不在整备阶段（{:?}），丢弃", state.get()));
         return;
     }
-    // 非英雄牌：拖到哪儿都一样，松手就算"用了它"。
+    // 装备牌：**有落点**。拖到哪个英雄身上就穿给谁（2026-12-04）。
+    //
+    // 这里必须先算落点，不能沿用下面"非英雄牌松手就结算"那条：
+    // 装备的语义是"给这尊神穿"，没有对象就没有意义。
+    if matches!(
+        end.hand.slots.get(slot).and_then(Option::as_ref),
+        Some(HandCard::Gear(_))
+    ) {
+        let Some((camera, cam_transform)) = cameras.iter().next() else {
+            trace("drag end：找不到相机");
+            return;
+        };
+        let Some((row, col)) =
+            cell_at_screen(event.pointer.position, camera, cam_transform, &shape)
+        else {
+            trace("drag end：装备牌松手在棋盘外");
+            end.toast.warn("装备要拖到英雄身上");
+            return;
+        };
+        let Some(god) = end.roster.occupant(row, col) else {
+            trace(format!("drag end：装备牌落在空格 ({row},{col})"));
+            end.toast.warn("这一格没有英雄，装备要拖到英雄身上");
+            return;
+        };
+        let god_id = god.id;
+        trace(format!("drag end：槽 {slot} 装备 → 神 {god_id}"));
+        end.equip.write(EquipRequest {
+            slot,
+            god_id: Some(god_id),
+        });
+        return;
+    }
+    // 其余非英雄牌（锦囊 / 效果）：拖到哪儿都一样，松手就算"用了它"。
     //
     // 放在"算落点"之前，因为它没有落点可言——而先算落点会得到
-    // "没有落在己方格子"这种**错误的劝退**：玩家拖的是装备牌，
+    // "没有落在己方格子"这种**错误的劝退**：玩家拖的是锦囊牌，
     // 提示却说他的位置不对。
     if !matches!(
         end.hand.slots.get(slot).and_then(Option::as_ref),
