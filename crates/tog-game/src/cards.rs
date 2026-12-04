@@ -386,6 +386,17 @@ pub struct Shop {
     pub turn: u32,
     /// 同一回合内第几次刷新。进种子——少了它，同一回合连刷会得到同一手牌。
     pub reroll_count: u32,
+    /// 本局已补过几次货（买走一格补一格）。
+    ///
+    /// 进种子的第四个分量。少了它，同一回合连买两张会补出两张一样的牌——
+    /// `turn` / `reroll_count` 在那两次之间一个都没变。
+    pub refills: u32,
+    /// 刚买走、等着补货的格子下标。
+    ///
+    /// [`buy`] 只记账，补货由 [`refill_purchased`] 结算：`buy` 有三个调用点，
+    /// 其中"点卡面"那个 observer 拿不到卡池与棋手，把补货塞进 `buy`
+    /// 就要给它再加四个参数——而 `ctx.rs` 的规矩是不靠 allow 绕过参数上限。
+    pending_refill: Vec<usize>,
     /// 每尊神本局已持有几张（手牌 + 场上）。
     pub held: std::collections::HashMap<String, u8>,
     /// 每尊神的持有上限（`shop.ron` 的 `pools.hero_hold_cap`）。
@@ -644,6 +655,22 @@ impl Plugin for CardPlugin {
                     // 起手没有英雄牌，自动局必须先买人才能开战。
                     // 与布阵共用 `TOG_AUTO_DEPLOY`：能自动布阵的人才谈得上自动买牌。
                     auto_buy.in_set(crate::state::SimSet::Input),
+                    // 买不到才刷：排在 `auto_buy` 之后，同一帧里"能买就不刷"由
+                    // `auto_refresh` 自己的判据保证（它也调 `auto_buy_pick`）。
+                    auto_refresh.in_set(crate::state::SimSet::Input),
+                    // 补货排在所有买卡入口之后、刷新**之前**。
+                    //
+                    // 前后各有一个理由，缺一条都会丢单：
+                    // - 在买卡之后：同一帧内买走 → 补上，玩家看不到空位。
+                    // - 在刷新之前：`reroll_offers` 会清空补货队列（整排换掉，
+                    //   旧下标已无意义）。排在刷新之后的话，同一帧里
+                    //   "买一张 → 自动刷一次"就等于把那格的补货吞掉。
+                    //   实测正是这个顺序丢了 8 单补货（13 次成交只补了 5 次）。
+                    refill_purchased
+                        .in_set(crate::state::SimSet::Input)
+                        .after(card_hotkeys)
+                        .after(auto_buy)
+                        .before(auto_refresh),
                     sync_talent_effects.in_set(crate::state::SimSet::Derive),
                     sync_roster_capacity.in_set(crate::state::SimSet::Derive),
                     refresh_card_ui,
@@ -818,13 +845,17 @@ pub(crate) fn reset_run_start(
     stamina.per_turn = pilot.stamina_per_turn(config);
     shop.turn = 0;
     shop.reroll_count = 0;
+    shop.refills = 0;
+    shop.pending_refill.clear();
     shop.held.clear();
     shop.pity = PityStreak::default();
     let pity_cfg = PityCfg {
         pantheon_misses: config.shop.pity.pantheon_misses,
         rank_drought_waves: config.shop.pity.rank_drought_waves,
     };
-    reroll_offers(shop, &pool.0, 1, 2, pity_cfg, None);
+    // 开局这一手没有 `Roster` 可看（还没上阵任何人），教学货架无从挑牌，
+    // 所以给 `None`：第 1 波开战前的 `start_round` 会补上。
+    reroll_offers(shop, &pool.0, 1, 2, pity_cfg, None, None);
 }
 
 /// 从配置建卡池、手牌、商店、体力。
@@ -912,6 +943,8 @@ fn init_cards(mut commands: Commands, data: Res<GameData>, pilot: Res<crate::pil
         offers: Vec::new(),
         turn: 0,
         reroll_count: 0,
+        refills: 0,
+        pending_refill: Vec::new(),
         held: std::collections::HashMap::new(),
         hold_cap: data.config.shop.pools.hero_hold_cap,
         table,
@@ -923,7 +956,7 @@ fn init_cards(mut commands: Commands, data: Res<GameData>, pilot: Res<crate::pil
         pantheon_misses: data.config.shop.pity.pantheon_misses,
         rank_drought_waves: data.config.shop.pity.rank_drought_waves,
     };
-    reroll_offers(&mut shop, &pool, 1, 2, pity_cfg, None);
+    reroll_offers(&mut shop, &pool, 1, 2, pity_cfg, None, None);
 
     let mut slots = vec![None; usize::from(cfg.hand_slots)];
     fill_start_deck(&data.config, &pool, &mut slots);
@@ -1079,15 +1112,24 @@ impl Source for HeroSource<'_> {
     }
 }
 
-/// 种子：三项缺一不可（`docs/16 §6.3`）。
+/// 种子：四项缺一不可（`docs/16 §6.3`）。
 ///
 /// - `run_seed` —— 同一局内的连续性
 /// - `turn` —— 不同回合不同结果（少了它，每回合的自动上货都是同一手牌）
 /// - `reroll_count` —— 同一回合连刷不重复（少了它，连按 F 也是同一手）
-fn shop_seed(run_seed: u64, turn: u32, reroll_count: u32) -> u64 {
+/// - `salt` —— 同一回合内的**补货**序号（上货固定 0）
+///
+/// 第四项是"买一格补一格"接进来之后补的：前两项在那两次补货之间完全相同，
+/// 少了 `salt`，一回合里连买两张会补出一模一样的两张牌。
+fn shop_seed(run_seed: u64, turn: u32, reroll_count: u32, salt: u32) -> u64 {
     let mut s = run_seed ^ 0x9E37_79B9_7F4A_7C15;
     s = (s ^ u64::from(turn)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     s = (s ^ u64::from(reroll_count)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    // `salt = 0` 必须走**旧的那条路径**（异或 0 不改 s），否则加这一项的那一天，
+    // 之前所有基线（止步点、血线、逐波 PV）全部作废——它们量的是另一条散列链。
+    // 于是 0 被**整排上货**占住，补货从 1 起排（见 `refill_salt`）：
+    // 谁也不能用 0，用了就是同一串散列，补货会补回刚买走的那张。
+    s ^= u64::from(salt).wrapping_mul(0xA24B_AED4_963E_E407);
     s ^ (s >> 29)
 }
 
@@ -1108,40 +1150,169 @@ fn native_pantheon(roster: &crate::board::Roster) -> Option<&str> {
         .map(|(id, _)| id)
 }
 
-/// 重掷候选。刷新是"重开货架"，不是"补货"——买走的位也一起重掷。
+/// 教学货架：挑一张"打出去就能合成"的牌。
 ///
-/// # 为什么这里要"阶位"
+/// # 它补的是哪一段
 ///
-/// 老实现是"从 32 张里均匀抽 3 张"，等于**没有等级门控**：
-/// Lv1 抽到奥丁与抽到海姆达尔的概率相同，"升级"只在人口上限上有一点回报。
-/// 现在阶位由 `shop.ron` 的概率表决定，而概率表与棋手等级挂钩——
-/// **这是"升到 Lv5 就能刷 6 阶"唯一的实现点**。
-fn reroll_offers(
-    shop: &mut Shop,
+/// 起手不再发英雄牌之后（`shop.ron` 的 `start_deck: []`），
+/// `docs/21 §4` 里第 2 波那句「教『并（合成）』」就落空了。
+/// 原来它靠"起手两张关胜"，现在同名只能等货架随机刷——
+/// 而 Lv1 的商店只出 1–2 阶，随机撞上同名的概率低到一局可能一次都没有。
+/// 玩家于是会得出"这游戏没有合成"的结论，而合成恰好是这一轮的核心
+/// （3 次合成换一张锦囊）。
+///
+/// # 为什么是"钉一张"，不是"多给几张"
+///
+/// 教学要的效果是**第一次合成发生在第 2 波**，不是"货架变好"。
+/// 钉的那张必须满足合成契约三要素（同名 + 同阶 + 同形态，见 `deploy::play_card`），
+/// 所以它从场上那尊的**镜像**里取，而不是重新抽：
+///
+/// - 重新抽要过概率表，而概率表按等阶给权重——抽到的同名卡未必同阶，
+///   同阶也未必同形态，于是"教学牌买回来合不了"，比不给更糟。
+/// - 镜像还顺带绕过了 `rank_cap`：场上那尊若是 3 阶而当前等级只到 2 阶，
+///   按表永远抽不出来，但"补一张你能合的"本来就该抽得出。
+///
+/// 绕过 `rank_cap` 不等于开后门：候选仍要求 `g.rank <= top_rank`，
+/// 所以教学货架不会成为买高阶卡的第二条路。
+///
+/// # 三条停止条件
+///
+/// 1. **超出窗口**（`tutor_waves`）：窗口外不给。
+/// 2. **本局已经合成过**（`merged_total`）：教学的目标是"发生第一次合成"。
+///    注意不能拿 `pact()` 判——它在换到锦囊时会被扣掉，于是玩家刚学会
+///    "又变回没合过"，货架在第 3 波再塞一张。
+/// 3. **已经买过两张同名**（`held >= 2`）：他手里那张打出去就是合成，
+///    再给一张只会占格。
+///
+/// 第 3 条读的是 `shop.held`（买过几张）而不是"手牌里有没有"：
+/// 后者会把"第 1 波买了一张但还没打出去"也算成"已经有了"，
+/// 而那正是最该给第二张的时刻——他手上那只是本体候选，打出去不会合成。
+///
+/// # 为什么按叠得多的优先
+///
+/// 教的是"打出同名牌"这个动作。挑一尊已经叠了两次的，
+/// 这一张打出去就同时教到"叠满 → 觉醒"——比把它均匀撒在几尊上
+/// 更容易让玩家看见完整的那条线。
+fn tutor_card(
+    cfg: &Config,
+    shop: &Shop,
+    gods: &[crate::board::GodEntry],
+    book: &crate::board::MergeBook,
     pool: &[Card],
-    level: u8,
     top_rank: u8,
-    pity_cfg: PityCfg,
-    native: Option<&str>,
-) {
-    if pool.is_empty() {
-        shop.offers = vec![None; shop.offer_count];
+) -> Option<Card> {
+    let waves = cfg.shop.pools.tutor_waves;
+    if waves == 0 || shop.turn > u32::from(waves) || book.merged_total() > 0 {
+        return None;
+    }
+    let max = cfg.shop.pools.same_name_max_stacks;
+    let mut cands: Vec<&crate::board::GodEntry> = gods
+        .iter()
+        .filter(|g| !g.awake && g.merges < max && g.rank <= top_rank)
+        .filter(|g| shop.held.get(&g.name).copied().unwrap_or(0) < 2)
+        .collect();
+    cands.sort_by_key(|g| std::cmp::Reverse(g.merges));
+    cands.into_iter().find_map(|g| {
+        pool.iter()
+            .find(|c| c.name == g.name && c.rank == g.rank && c.proto == g.proto)
+            .cloned()
+    })
+}
+
+/// 把一张牌钉在货架第一格。
+///
+/// 先找随机结果里有没有**同名同阶同形态**的：有就把那张挪到第一格，
+/// 没有才覆盖。直接覆盖的话，货架上会出现两张一样的——
+/// 玩家买一张就够合成了，另一张是白占一格。
+fn pin_offer(offers: &mut [Option<Card>], card: Card) {
+    if offers.is_empty() {
         return;
+    }
+    let dup = offers.iter().position(|o| {
+        o.as_ref()
+            .is_some_and(|c| c.name == card.name && c.rank == card.rank && c.proto == card.proto)
+    });
+    match dup {
+        Some(i) => offers.swap(0, i),
+        None => offers[0] = Some(card),
+    }
+}
+
+/// 一次抽货的全部输入。**上货（[`reroll_offers`]）与补货（[`refill_slot`]）共用。**
+///
+/// 抽货要的东西就这几样：卡池、分布（等级 + 阶位上限 + 本命阵营）、张数、
+/// 种子的一项、保底。上货是"整排 + 吃保底"，补货是"一张 + 不吃保底"——
+/// 差的是后两项的取值，不是另一套抽法。
+///
+/// 拆成两份实现的症状不会报错，只会让**同一个货架上出现两种水位**：
+/// 补出来的牌比开战上货差一档，玩家觉得"刷新有好有坏，说不清为什么"。
+#[derive(Clone, Copy)]
+struct DrawCtx<'a> {
+    /// 卡池。
+    pool: &'a [Card],
+    /// 棋手等级，决定阶位分布。
+    level: u8,
+    /// 当前最高可用阶。
+    top_rank: u8,
+    /// 本命阵营 id。
+    native: Option<&'a str>,
+    /// 抽几张：上货是整排（`offer_count`），补货是 1。
+    count: usize,
+    /// 种子的第四项。上货固定 0，补货用 [`refill_salt`]（从 1 起，避开上货占的 0）。
+    salt: u32,
+    /// 保底阈值。`None` = 这次抽货不借保底（补货走这条）。
+    pity: Option<PityCfg>,
+}
+
+/// 抽货的"分布"部分：卡池、等级、阶位上限、本命阵营。
+///
+/// `count` / `salt` / `pity` 留给调用方补——那三项正是上货与补货的差别，
+/// 前面四项是两者**必须一致**的东西。
+fn draw_ctx<'a>(
+    cfg: &Config,
+    roster: &'a crate::board::Roster,
+    pool: &'a [Card],
+    pilot: &Pilot,
+) -> DrawCtx<'a> {
+    DrawCtx {
+        pool,
+        level: pilot.level(),
+        top_rank: pilot.rank_cap(cfg),
+        native: native_pantheon(roster),
+        count: 0,
+        salt: 0,
+        pity: None,
+    }
+}
+
+/// 按 `ctx` 抽 `ctx.count` 张，返回（牌位、是否命中顶阶、是否命中本命）。
+///
+/// **不写 `shop.pity`**：保底的计数由调用方决定记不记——
+/// 上货记（它是"每 N 次上货"的承诺），补货不记（见 [`refill_slot`]）。
+fn draw_batch(shop: &Shop, ctx: &DrawCtx<'_>) -> (Vec<Option<Card>>, bool, bool) {
+    if ctx.pool.is_empty() {
+        return (vec![None; ctx.count], false, false);
     }
 
     // 保底判定读的是**上一轮**攒下的计数，所以在本次抽取之前决定。
-    let force_pantheon = pity_cfg.pantheon_misses > 0
-        && shop.pity.pantheon_misses >= pity_cfg.pantheon_misses
-        && native.is_some();
-    let force_rank = pity_cfg.rank_drought_waves > 0
-        && shop.pity.rank_drought_waves >= pity_cfg.rank_drought_waves
-        && top_rank > 0;
+    let force_pantheon = ctx.pity.is_some_and(|p| {
+        p.pantheon_misses > 0
+            && shop.pity.pantheon_misses >= p.pantheon_misses
+            && ctx.native.is_some()
+    });
+    let force_rank = ctx.pity.is_some_and(|p| {
+        p.rank_drought_waves > 0
+            && shop.pity.rank_drought_waves >= p.rank_drought_waves
+            && ctx.top_rank > 0
+    });
 
     let table = shop.table.clone();
-    let src = HeroSource::new(pool, shop.held.clone(), shop.hold_cap);
+    let src = HeroSource::new(ctx.pool, shop.held.clone(), shop.hold_cap);
 
     // 两条保底合成一个谓词：满足任一条就算数。
     // 分两次抽会让张数变多，那不是保底是补偿。
+    let top_rank = ctx.top_rank;
+    let native = ctx.native;
     let pred = |_kind: CardKind, rank: u8, idx: usize| {
         if force_rank && rank == top_rank {
             return true;
@@ -1154,7 +1325,7 @@ fn reroll_offers(
         false
     };
 
-    let mut state = shop_seed(shop.run_seed, shop.turn, shop.reroll_count);
+    let mut state = shop_seed(shop.run_seed, shop.turn, shop.reroll_count, ctx.salt);
     let mut roll = move |upper: u32| -> u32 {
         if upper == 0 {
             return 0;
@@ -1170,8 +1341,8 @@ fn reroll_offers(
     let picked = tog_core::shop::draw(
         &table,
         &Request {
-            level,
-            count: shop.offer_count,
+            level: ctx.level,
+            count: ctx.count,
             prefer,
         },
         &src,
@@ -1187,8 +1358,52 @@ fn reroll_offers(
         native.is_some_and(|want| told.iter().flatten().any(|c| c.pantheon_id == want));
 
     let mut offers: Vec<Option<Card>> = told.into_iter().flatten().cloned().map(Some).collect();
+    offers.resize(ctx.count, None);
+    (offers, hit_top, hit_native)
+}
+
+/// 重掷候选。刷新是"重开货架"，不是"补货"——买走的位也一起重掷。
+///
+/// # 为什么这里要"阶位"
+///
+/// 老实现是"从 32 张里均匀抽 3 张"，等于**没有等级门控**：
+/// Lv1 抽到奥丁与抽到海姆达尔的概率相同，"升级"只在人口上限上有一点回报。
+/// 现在阶位由 `shop.ron` 的概率表决定，而概率表与棋手等级挂钩——
+/// **这是"升到 Lv5 就能刷 6 阶"唯一的实现点**。
+///
+/// # 第 7 个参数 `pin`
+///
+/// 教学货架（[`tutor_card`]）算出的一张牌，钉在第一格。
+/// 钉在"抽完之后"而不是"少抽一张"：`draw` 的 `count` 决定随机序列的长度，
+/// 改它会让同一颗种子的货架在"有没有教学"两种情况下整排不同——
+/// 而种子固定本来是为了"同一局的录像能复现"。
+fn reroll_offers(
+    shop: &mut Shop,
+    pool: &[Card],
+    level: u8,
+    top_rank: u8,
+    pity_cfg: PityCfg,
+    native: Option<&str>,
+    pin: Option<Card>,
+) {
+    let ctx = DrawCtx {
+        pool,
+        level,
+        top_rank,
+        native,
+        count: shop.offer_count,
+        salt: 0,
+        pity: Some(pity_cfg),
+    };
+    let (mut offers, hit_top, hit_native) = draw_batch(shop, &ctx);
     offers.resize(shop.offer_count, None);
+    if let Some(card) = pin {
+        pin_offer(&mut offers, card);
+    }
     shop.offers = offers;
+    // 整排换掉之后，"第 3 格买走了"这条待办已经指不到原来那一格。
+    // 不清的话，下一帧的补货会拿一张新牌去覆盖刚上货的某一格。
+    shop.pending_refill.clear();
 
     // 记这一轮，供下一轮判定。
     shop.pity.note_rank(hit_top, pity_cfg.rank_drought_waves);
@@ -1233,6 +1448,42 @@ struct RerollCtx<'a> {
     pity: PityCfg,
     /// 本命阵营 id。
     native: Option<&'a str>,
+    /// 教学货架要钉在第一格的牌（[`tutor_card`]）。
+    ///
+    /// 放在 `ctx` 里而不是给 `reroll` 加第 6 个参数：`RerollCtx` 本来就是
+    /// "刷新的全部输入"的载体，而刷新与回合开战必须走同一套判据——
+    /// 玩家按 `F` 刷一下就把教学牌刷没了，他会以为刷新是"刷掉好东西"。
+    pin: Option<Card>,
+}
+
+/// 组装一次刷新的全部输入：**所有刷新入口共用**（`F` 键与自动路径）。
+///
+/// # 为什么必须共用
+///
+/// 刷新有三件事只有"一处知道"才不会出错：阶位分布按棋手等级、保底按
+/// `shop.ron` 的阈值、教学牌按 [`tutor_card`] 重算。各写一遍的症状分别是
+/// "刷新出的货比开战上货差一档"、"保底被刷新冲掉"、
+/// "按一下 F 就把唯一一张能合的刷没了"——三者都不报错。
+fn reroll_ctx<'a>(
+    cfg: &Config,
+    shop: &Shop,
+    roster: &'a crate::board::Roster,
+    pool: &'a [Card],
+    pilot: &Pilot,
+) -> RerollCtx<'a> {
+    let d = draw_ctx(cfg, roster, pool, pilot);
+    RerollCtx {
+        level: d.level,
+        top_rank: d.top_rank,
+        native: d.native,
+        pity: PityCfg {
+            pantheon_misses: cfg.shop.pity.pantheon_misses,
+            rank_drought_waves: cfg.shop.pity.rank_drought_waves,
+        },
+        // 刷新也要给教学牌：玩家按 `F` 一下就把唯一一张能合的刷没了，
+        // 他会以为"刷新是刷掉好东西"——那是与教学相反的学习结果。
+        pin: tutor_card(cfg, shop, &roster.gods, &roster.book, pool, d.top_rank),
+    }
 }
 
 /// 刷新：扣费、重掷、提示。所有刷新入口都必须走这里。
@@ -1249,11 +1500,112 @@ fn reroll(
     }
     stamina.current -= stamina.reroll_cost;
     shop.reroll_count = shop.reroll_count.saturating_add(1);
-    reroll_offers(shop, pool, ctx.level, ctx.top_rank, ctx.pity, ctx.native);
+    reroll_offers(
+        shop,
+        pool,
+        ctx.level,
+        ctx.top_rank,
+        ctx.pity,
+        ctx.native,
+        ctx.pin.clone(),
+    );
     toast.show("货架已刷新");
+    // 与「购入 …」同一格式：刷新是本局的主要花法之一，必须能被 diff。
+    // 少这一行，"体力为什么少了一点"只能靠猜——而猜出来的账不会有人复算。
+    println!(
+        "刷新 · 本回合第 {} 次 · 体力 → {}",
+        shop.reroll_count, stamina.current
+    );
 }
 
 /// 购买：检查空位与体力、移动卡、扣费。所有购买入口都必须走这里。
+/// 补一格货：买走一格之后，那一格立刻补一张新牌，**不收费**。
+///
+/// # 为什么补的是"一格"，不是"整排"
+///
+/// `economy.ron` 里这两条本来就是分开的：`shop.reroll` 是"买牌后自动刷新
+/// （被买走的那一格），不额外收费"，整体刷新花 1 点体力。
+/// 混成一条会得出两种都错的实现——免费换整排（刷新键没人按），
+/// 或者买完留个空位（玩家以为货架被买空了）。**这一格是补货，那一排是刷新。**
+///
+/// # 为什么不吃保底
+///
+/// 保底是"每 N 次**上货**必出一张"的承诺，`rank_drought_waves` 这个量纲就是波数。
+/// 一回合最多能补三格：让补货也吃保底，一次保底会在同一回合里被兑现三次，
+/// 每张都是顶阶——那不是保底，是送。所以补货按**同一个阶位分布**抽，
+/// 但既不借用保底、也不推进计数。
+///
+/// # 种子第四项
+///
+/// 见 [`refill_salt`]：**不能**直接拿 `shop.refills` 当盐。
+fn refill_slot(shop: &mut Shop, base: &DrawCtx<'_>, index: usize) {
+    let ctx = DrawCtx {
+        count: 1,
+        salt: refill_salt(shop),
+        pity: None,
+        ..*base
+    };
+    let (drawn, _, _) = draw_batch(shop, &ctx);
+    shop.refills = shop.refills.saturating_add(1);
+    let Some(Some(card)) = drawn.into_iter().next() else {
+        // 抽不出来（池空，或可抽的神都到了持有上限）就留空位。
+        // 硬填一张已经拿满的牌，等于给玩家一张打不出去的卡。
+        return;
+    };
+    println!("补货 {}（{}）", card.name, card.subtitle());
+    shop.offers[index] = Some(card);
+}
+
+/// 补货的种子第四项。**从 1 起排，不是从 0。**
+///
+/// # 为什么不能直接拿 `shop.refills`
+///
+/// `refills` 初值是 0，而 0 这个盐已经被**整排上货**占着
+/// （[`reroll_offers`] 里 `salt = 0`）。本局第一次补货若也用 0，
+/// 它的种子就与这一排上货那次**逐位相同**——同一串散列、同一个排列，
+/// 补回来的正是玩家刚买走的那一张。
+///
+/// 这不是推演，是跑出来的：17 笔成交里唯一一次「补货同名」就发生在第一笔
+/// （买走侯健、补回侯健），当时 17 笔的其余 16 笔盐都不为 0。
+/// 危害不止是难看——买一张等于白得一张同名，合成进度白送。
+///
+/// 上货占 0，补货从 1 起排，两条散列链才不相交。
+#[must_use]
+fn refill_salt(shop: &Shop) -> u32 {
+    shop.refills.saturating_add(1)
+}
+
+/// 把这一帧买走的格子依次补满。
+fn refill_pending(shop: &mut Shop, base: &DrawCtx<'_>) {
+    let pending = std::mem::take(&mut shop.pending_refill);
+    for index in pending {
+        refill_slot(shop, base, index);
+    }
+}
+
+/// 结算补货：买走 → 补上，同一帧内完成。
+///
+/// # 为什么补货不写在 `buy` 里
+///
+/// `buy` 有三个调用点（快捷键、自动路径、点卡面），其中"点卡面"那个 observer
+/// 手里只有 `Shop`/`Hand`/`Stamina`/`Toast`——要补货就得再给卡池、棋手、配置、
+/// 阵容四样，参数表越过 `clippy` 的 7 项线，而 `ctx.rs` 立的规矩是**不靠 allow 绕过**。
+///
+/// 走一条"买走的格子"队列之后，抽货的全部输入只在这里构造一次，
+/// 三个入口只管成交——与 `SpecialPlay` → `resolve_special_plays` 同一个形状。
+fn refill_purchased(mut wallet: CardWallet) {
+    if wallet.shop.pending_refill.is_empty() {
+        return;
+    }
+    let base = draw_ctx(
+        &wallet.data.config,
+        &wallet.roster,
+        &wallet.pool.0,
+        &wallet.pilot,
+    );
+    refill_pending(&mut wallet.shop, &base);
+}
+
 fn buy(shop: &mut Shop, hand: &mut Hand, stamina: &mut Stamina, toast: &mut Toast, index: usize) {
     let Some(Some(card)) = shop.offers.get(index).cloned() else {
         toast.warn("这个位置已经买走了");
@@ -1270,6 +1622,10 @@ fn buy(shop: &mut Shop, hand: &mut Hand, stamina: &mut Stamina, toast: &mut Toas
     stamina.current -= card.cost;
     hand.slots[slot] = Some(HandCard::Hero(card.clone()));
     shop.offers[index] = None;
+    // 这一格要补一张（[`refill_purchased`] 结算，不收费）。
+    // 不在这里补：补货要卡池、棋手、配置、阵容，而 `buy` 的三个调用点里
+    // 有一个（点卡面）只拿得到四个资源。
+    shop.pending_refill.push(index);
     // 持有数按"买过几张"记，不按"手里几张"记：下阵回手牌、单位阵亡都不减，
     // 因为上限防的是"把同一尊神抽到 8 张堆等级"，而它是否在场与此无关
     // （`docs/16 §6.2`）。
@@ -2004,16 +2360,13 @@ fn card_hotkeys(
         return;
     }
     if keys.just_pressed(KeyCode::KeyF) {
-        let cfg = &wallet.data.config;
-        let ctx = RerollCtx {
-            level: wallet.pilot.level(),
-            top_rank: wallet.pilot.rank_cap(cfg),
-            pity: PityCfg {
-                pantheon_misses: cfg.shop.pity.pantheon_misses,
-                rank_drought_waves: cfg.shop.pity.rank_drought_waves,
-            },
-            native: native_pantheon(&wallet.roster),
-        };
+        let ctx = reroll_ctx(
+            &wallet.data.config,
+            &wallet.shop,
+            &wallet.roster,
+            &wallet.pool.0,
+            &wallet.pilot,
+        );
         reroll(
             &mut wallet.shop,
             &wallet.pool.0,
@@ -2129,6 +2482,106 @@ fn auto_buy_pick(
     offers
         .iter()
         .position(|o| o.as_ref().is_some_and(&affordable))
+}
+
+/// 本回合最多刷几次：正好是**一张牌的钱**。
+///
+/// 6 点/回合的两种花法本来就是"两张牌"或"一张牌 + 三次刷新"，
+/// 上限取 3 就是后者。取别的数没有依据——而这个数必须在代码里有个名字，
+/// 否则"自动路径刷几次"会变成一个只有日志才能反推出来的隐参数。
+const AUTO_REFRESH_PER_TURN: u32 = 3;
+
+/// 自动路径该不该刷新货架。
+///
+/// # 为什么这是必需品，不是优化
+///
+/// 刷新是 1 点体力，而 `economy.ron` 把每回合的 6 点定义成
+/// 「一张牌（3）+ 三次刷新（3）」或「两张牌（6）」——**刷新是这笔钱的主要去处**。
+/// 自动路径原先从不刷新，于是同一个事实在两个方向上被读错：
+///
+/// 1. **读成"体力过剩"。** 日志里连续 `体力 12 → 14 / 14`：买不到牌
+///    （人口满、货架没同名）时剩下的钱无处可去，看着像 6 点给多了。
+///    实际是有一半的钱没有出口——给出口，它就被花掉。
+/// 2. **读成"玩家不合成"。** 同名卡只能靠每波免费上货撞上，而真人会刷。
+///    自动局因此把合成次数记成玩家的**下界**（`docs/18 §6.23.5`）。
+///
+/// # 三条停止条件
+///
+/// 1. **本回合刷够 [`AUTO_REFRESH_PER_TURN`]**：`shop.reroll_count` 每回合在
+///    `start_round` 里清零，正好是"这一回合刷了几次"。不封顶的话这个系统
+///    每帧刷一次，6 点体力在 6 帧里烧光——日志上看像"体力凭空消失"。
+/// 2. **留够买一张牌的钱**：`budget >= card_cost + reroll_cost`。刷出好牌
+///    却买不起，等于把 1 点体力换成一次看货。
+/// 3. **场上还有能合的目标**：刷新的目的是找同名。全都觉醒了或都叠满了，
+///    刷出来的同名也合不了（`已觉醒：这张同名卡不再生效` / 叠满即觉醒）。
+fn auto_should_refresh(
+    gods: &[crate::board::GodEntry],
+    refreshes_this_turn: u32,
+    budget: u32,
+    card_cost: u32,
+    reroll_cost: u32,
+    max_merges: u8,
+) -> bool {
+    if refreshes_this_turn >= AUTO_REFRESH_PER_TURN {
+        return false;
+    }
+    if budget < card_cost + reroll_cost {
+        return false;
+    }
+    gods.iter().any(|g| !g.awake && g.merges < max_merges)
+}
+
+/// 自动路径：货架上没有值得买的，就刷一次（判据见 [`auto_should_refresh`]）。
+///
+/// 与 `auto_buy` 共用 `TOG_AUTO_DEPLOY`——能自动布阵的人才谈得上自动刷新。
+fn auto_refresh(state: Res<State<AppState>>, mut wallet: CardWallet) {
+    if !crate::flags::get().auto_deploy || *state.get() != AppState::Ready {
+        return;
+    }
+    if !wallet.hand.has_room() {
+        // 买不了，刷也白刷：`auto_buy` 也在同一处挡住。
+        return;
+    }
+    let cfg = &wallet.data.config;
+    let st = &cfg.economy.stamina;
+    let want_new = wallet.hand.heroes().next().is_none() && wallet.roster.has_room();
+    // 货架上已经有值得买的那一张（同名，或该补的新面孔），先让 `auto_buy` 成交。
+    // 这条同时保证两个系统不会抢同一回合的那几点体力：
+    // 能买就不刷，刷完再买。
+    if auto_buy_pick(
+        &wallet.shop.offers,
+        &wallet.roster.gods,
+        wallet.stamina.current,
+        want_new,
+    )
+    .is_some()
+    {
+        return;
+    }
+    if !auto_should_refresh(
+        &wallet.roster.gods,
+        wallet.shop.reroll_count,
+        wallet.stamina.current,
+        st.card_cost,
+        st.reroll_cost,
+        cfg.shop.pools.same_name_max_stacks,
+    ) {
+        return;
+    }
+    let ctx = reroll_ctx(
+        cfg,
+        &wallet.shop,
+        &wallet.roster,
+        &wallet.pool.0,
+        &wallet.pilot,
+    );
+    reroll(
+        &mut wallet.shop,
+        &wallet.pool.0,
+        &mut wallet.stamina,
+        &mut wallet.toast,
+        &ctx,
+    );
 }
 
 /// 自动路径：把手牌里的非英雄牌用掉。
@@ -2880,6 +3333,16 @@ pub(crate) fn start_round(
         pantheon_misses: config.shop.pity.pantheon_misses,
         rank_drought_waves: config.shop.pity.rank_drought_waves,
     };
+    // 教学货架：先挑，再抽。pin 是"覆盖第一格"的输入，不是抽的一部分
+    // （理由见 `reroll_offers` 的文档：改 `count` 会让同一颗种子的整排货架变样）。
+    let pin = tutor_card(
+        config,
+        shop,
+        &roster.gods,
+        &roster.book,
+        pool,
+        pilot.rank_cap(config),
+    );
     reroll_offers(
         shop,
         pool,
@@ -2887,6 +3350,7 @@ pub(crate) fn start_round(
         pilot.rank_cap(config),
         pity_cfg,
         native_pantheon(roster),
+        pin,
     );
 
     // 打一行货架。无头环境里没有眼睛，"这一回合换没换货"必须能被 diff 出来：
@@ -3169,6 +3633,9 @@ mod tests {
                 rank_drought_waves: 6,
             },
             native: None,
+            // 掷骰类测试要的是"纯随机货架"。教学货架由 `tutor_card` 单独测，
+            // 混进这里会让"连续两回合不一样"这类断言依赖场上有没有人。
+            pin: None,
         }
     }
 
@@ -3178,6 +3645,8 @@ mod tests {
             offers: vec![Some(card(cost)), None, None],
             turn: 0,
             reroll_count: 0,
+            refills: 0,
+            pending_refill: Vec::new(),
             held: std::collections::HashMap::new(),
             hold_cap: 3,
             table: test_table(),
@@ -3252,6 +3721,135 @@ mod tests {
 
         assert_eq!(st.current, 2, "体力不足时不该扣");
         assert!(hand.slots[0].is_none(), "体力不足时不该进手牌");
+    }
+
+    // ── 补货：买走一格补一格（[`refill_slot`] / [`refill_pending`]）──
+    //
+    // 规则原文在 `economy.ron` 的 `shop.reroll`：买牌后自动刷新**被买走的那一格**，
+    // 不额外收费；整排刷新才花 1 点体力。这两条混成一条会写出两种都错的东西。
+
+    fn wide_pool(n: usize) -> Vec<Card> {
+        (0..n)
+            .map(|i| {
+                let mut c = card(3);
+                c.name = format!("神{i}");
+                c
+            })
+            .collect()
+    }
+
+    /// 补货用的抽货输入：分布照抄上货，但不借保底。
+    fn refill_ctx(pool: &[Card]) -> DrawCtx<'_> {
+        DrawCtx {
+            pool,
+            level: 1,
+            top_rank: 2,
+            native: None,
+            count: 0,
+            salt: 0,
+            pity: None,
+        }
+    }
+
+    /// 买走一格 → 那一格补一张新牌，**且只扣买牌的钱**。
+    #[test]
+    fn 买走一格之后补一张新牌() {
+        let mut shop = shop_with(3);
+        let mut hand = hand(3, 0);
+        let mut st = stamina(8);
+        buy(&mut shop, &mut hand, &mut st, &mut Toast::default(), 0);
+
+        assert_eq!(st.current, 5, "只该扣买牌的 3 点");
+        assert!(shop.offers[0].is_none(), "成交那一刻这一格是空的");
+        assert_eq!(shop.pending_refill, vec![0], "买走的格子进补货队列");
+
+        let pool = wide_pool(12);
+        refill_pending(&mut shop, &refill_ctx(&pool));
+
+        assert!(shop.offers[0].is_some(), "补货必须把那一格填回来");
+        assert_eq!(shop.refills, 1, "补过一次");
+        assert!(shop.pending_refill.is_empty(), "补完就该清队列");
+        assert_eq!(st.current, 5, "补货不收费");
+    }
+
+    /// 补货的盐不能是 0。0 被整排上货占着，用了就是同一串散列——
+    /// 第一次补货会把玩家刚买走的那张原样补回来（实测买走侯健、补回侯健）。
+    #[test]
+    fn 补货的盐从1起() {
+        let shop = shop_with(3);
+        assert_eq!(shop.refills, 0, "refills 的初值是 0");
+
+        let salt = refill_salt(&shop);
+        assert_eq!(salt, 1, "上货占了 0，第一次补货必须从 1 起");
+
+        // 盐不同，散列就必须不同；相同则等于这一项没加。
+        assert_ne!(
+            shop_seed(7, 1, 0, 0),
+            shop_seed(7, 1, 0, salt),
+            "补货的种子不能与上货的种子撞上"
+        );
+    }
+
+    /// 手牌满时成交不了，也就不该有"待补货"。
+    #[test]
+    fn 手牌满时不进补货队列() {
+        let mut shop = shop_with(3);
+        let mut hand = hand(3, 3);
+        buy(
+            &mut shop,
+            &mut hand,
+            &mut stamina(8),
+            &mut Toast::default(),
+            0,
+        );
+        assert!(shop.pending_refill.is_empty());
+    }
+
+    /// 补货不是一次「上货」，不能推进保底。
+    ///
+    /// 一回合最多补三格。让补货也吃保底，一次保底会在这个回合里被兑现三次，
+    /// 每张都是顶阶——那不是保底，是送。
+    #[test]
+    fn 补货不推进保底计数() {
+        let mut shop = shop_with(3);
+        shop.pity.note_rank(false, 99);
+        shop.pity.note_pantheon(false, 99);
+        let before = (shop.pity.rank_drought_waves, shop.pity.pantheon_misses);
+        assert_ne!(before, (0, 0), "先攒出非零计数，否则这条测不出东西");
+
+        shop.pending_refill.push(0);
+        let pool = wide_pool(12);
+        refill_pending(&mut shop, &refill_ctx(&pool));
+
+        assert_eq!(
+            (shop.pity.rank_drought_waves, shop.pity.pantheon_misses),
+            before,
+            "补货不该推进保底"
+        );
+    }
+
+    /// 整排上货会清掉待补货的格子——旧下标已经指不到原来那一格了。
+    #[test]
+    fn 整排上货会丢掉待补的格子() {
+        let mut shop = shop_with(3);
+        shop.pending_refill.push(2);
+        let pool = wide_pool(12);
+        reroll_offers(
+            &mut shop,
+            &pool,
+            1,
+            2,
+            PityCfg {
+                pantheon_misses: 0,
+                rank_drought_waves: 0,
+            },
+            None,
+            None,
+        );
+        assert!(
+            shop.pending_refill.is_empty(),
+            "整排换过之后补货会覆盖刚上货的某一格"
+        );
     }
 
     /// 阶位是门：Lv1 只该出 1–2 阶的牌。
@@ -3349,12 +3947,17 @@ mod tests {
     /// 同种子同结果、不同回合不同结果——种子的三个分量各管一件事。
     #[test]
     fn 种子三项缺一不可() {
-        let a = shop_seed(42, 7, 0);
-        let b = shop_seed(42, 7, 0);
-        assert_eq!(a, b, "同输入必须同结果（截图/录像要可复现）");
-        assert_ne!(a, shop_seed(42, 8, 0), "回合变了，种子必须变");
-        assert_ne!(a, shop_seed(42, 7, 1), "同回合连刷，种子必须变");
-        assert_ne!(a, shop_seed(43, 7, 0), "换局，种子必须变");
+        let a = shop_seed(42, 7, 0, 0);
+        let b = shop_seed(42, 7, 0, 0);
+        assert_eq!(a, b, "同输入必须同结果（录像要能复现）");
+        assert_ne!(a, shop_seed(42, 8, 0, 0), "回合变了，种子必须变");
+        assert_ne!(a, shop_seed(42, 7, 1, 0), "同回合连刷，种子必须变");
+        assert_ne!(
+            a,
+            shop_seed(42, 7, 0, 1),
+            "同一回合的第二次补货，种子必须变"
+        );
+        assert_ne!(a, shop_seed(43, 7, 0, 0), "换局，种子必须变");
     }
 
     #[test]
@@ -3613,12 +4216,263 @@ mod tests {
         assert_eq!(auto_buy_pick(&offers, &gods, 9, true), Some(1));
     }
 
+    // ── 自动刷新的判据（[`auto_should_refresh`]）──
+    //
+    // 这套判据存在的理由只有一个：刷新是 1 点体力，是每回合那 6 点的
+    // 主要去处之一。自动路径不刷，就会把"钱没花掉"量成"钱给多了"。
+
+    fn hero_with_merges(merges: u8) -> crate::board::GodEntry {
+        let mut g = board_hero("甲", ProtoKeyCfg::Mage, false);
+        g.merges = merges;
+        g
+    }
+
+    /// 本回合刷满 3 次就不再刷——不封顶的话这个系统每帧刷一次，
+    /// 6 点体力在 6 帧里烧光，日志上像"体力凭空消失"。
+    #[test]
+    fn 刷够三次就不再刷() {
+        let gods = [hero_with_merges(0)];
+        assert!(auto_should_refresh(&gods, 2, 9, 3, 1, 3));
+        assert!(!auto_should_refresh(&gods, 3, 9, 3, 1, 3));
+    }
+
+    /// 刷完还得买得起一张：否则那 1 点只买到"看过一次货架"。
+    #[test]
+    fn 刷完买不起就不刷() {
+        let gods = [hero_with_merges(0)];
+        assert!(
+            !auto_should_refresh(&gods, 0, 3, 3, 1, 3),
+            "3 点只够买一张，刷了就买不起"
+        );
+        assert!(
+            auto_should_refresh(&gods, 0, 4, 3, 1, 3),
+            "4 点 = 刷一次（1）+ 买一张（3）"
+        );
+    }
+
+    /// 没有可合的目标就不刷：觉醒后同名不再生效，刷出来也合不了。
+    #[test]
+    fn 全场觉醒后不再刷() {
+        let gods = [board_hero("甲", ProtoKeyCfg::Mage, true)];
+        assert!(!auto_should_refresh(&gods, 0, 9, 3, 1, 3));
+    }
+
+    /// 叠满（`same_name_max_stacks`）的同名不再算可合。
+    #[test]
+    fn 叠满之后不再刷() {
+        let gods = [hero_with_merges(3)];
+        assert!(!auto_should_refresh(&gods, 0, 9, 3, 1, 3));
+        assert!(auto_should_refresh(&gods, 0, 9, 3, 1, 4));
+    }
+
     /// 买不起就不买（哪怕它是同名）。
     #[test]
     fn 买不起就不买() {
         let gods = [board_hero("甲", ProtoKeyCfg::Mage, false)];
         let offers = [offered("甲", ProtoKeyCfg::Mage, 3)];
         assert_eq!(auto_buy_pick(&offers, &gods, 2, true), None);
+    }
+
+    // ── 教学货架（[`tutor_card`] / [`pin_offer`]）──
+    //
+    // 起手不发英雄牌之后，`docs/21 §4` 第 2 波那句「教『并（合成）』」落空了：
+    // 同名只能等货架随机刷，而 Lv1 只出 1–2 阶，一局可能一次都不撞上。
+    // 教学货架把它接回来：前几波把一张"打出去就能合成"的牌钉在第一格。
+    //
+    // 三条停止条件各一条 assert。它们的失效方式都长一样——**多给了一张**——
+    // 而多给一张在实机里看不出来（货架本来就是随机的）。
+
+    fn tutor_cfg(waves: u8) -> Config {
+        let mut c = Config::load_dir(&Config::default_dir()).expect("配置应能加载");
+        c.shop.pools.tutor_waves = waves;
+        c
+    }
+
+    fn named_card(name: &str, rank: u8, proto: ProtoKeyCfg) -> Card {
+        let mut c = card(3);
+        c.name = name.to_string();
+        c.rank = rank;
+        c.proto = proto;
+        c
+    }
+
+    #[test]
+    fn 教学货架给一张能合的牌() {
+        let c = tutor_cfg(3);
+        let mut shop = shop_with(3);
+        shop.turn = 1;
+        let gods = [board_hero("甲", ProtoKeyCfg::Mage, false)];
+        let book = crate::board::MergeBook::default();
+        let pool = [named_card("甲", 1, ProtoKeyCfg::Mage)];
+        let got = tutor_card(&c, &shop, &gods, &book, &pool, 2)
+            .expect("窗口内、没合过、手牌空 —— 应当给一张");
+        assert_eq!(got.name, "甲");
+        assert_eq!(got.rank, 1, "必须同阶：合成要求名字 + 阶位 + 形态三者一致");
+        assert_eq!(got.proto, ProtoKeyCfg::Mage, "形态也要一致");
+    }
+
+    #[test]
+    fn 教学窗口之外不给() {
+        let c = tutor_cfg(3);
+        let mut shop = shop_with(3);
+        shop.turn = 4;
+        let gods = [board_hero("甲", ProtoKeyCfg::Mage, false)];
+        let book = crate::board::MergeBook::default();
+        let pool = [named_card("甲", 1, ProtoKeyCfg::Mage)];
+        assert!(
+            tutor_card(&c, &shop, &gods, &book, &pool, 2).is_none(),
+            "第 4 波已经在教学窗口外"
+        );
+    }
+
+    #[test]
+    fn 配置为零等于关闭() {
+        let c = tutor_cfg(0);
+        let mut shop = shop_with(3);
+        shop.turn = 1;
+        let gods = [board_hero("甲", ProtoKeyCfg::Mage, false)];
+        let book = crate::board::MergeBook::default();
+        let pool = [named_card("甲", 1, ProtoKeyCfg::Mage)];
+        assert!(
+            tutor_card(&c, &shop, &gods, &book, &pool, 2).is_none(),
+            "tutor_waves = 0 是关闭，不是「窗口为 0 波」的特例"
+        );
+    }
+
+    #[test]
+    fn 已经合过就不再给() {
+        let c = tutor_cfg(3);
+        let mut shop = shop_with(3);
+        shop.turn = 1;
+        let gods = [board_hero("甲", ProtoKeyCfg::Mage, false)];
+        let pool = [named_card("甲", 1, ProtoKeyCfg::Mage)];
+        let mut book = crate::board::MergeBook::default();
+        let key = || crate::board::MergeKey::of("甲", 1, ProtoKeyCfg::Mage);
+        book.record_copy(key(), 3); // 本体，不算合成
+        assert!(
+            tutor_card(&c, &shop, &gods, &book, &pool, 2).is_some(),
+            "打出本体还不算学会合成"
+        );
+        book.record_copy(key(), 3); // 第一次合成
+        assert!(
+            tutor_card(&c, &shop, &gods, &book, &pool, 2).is_none(),
+            "合过一次之后教学就该停"
+        );
+    }
+
+    #[test]
+    fn 已经买过两张同名就不再给() {
+        let c = tutor_cfg(3);
+        let mut shop = shop_with(3);
+        shop.turn = 1;
+        let gods = [board_hero("甲", ProtoKeyCfg::Mage, false)];
+        let book = crate::board::MergeBook::default();
+        let pool = [named_card("甲", 1, ProtoKeyCfg::Mage)];
+        // 只买过一张 = 手上/场上那张是本体候选，他正需要第二张才能合。
+        *shop.held.entry("甲".to_string()).or_insert(0) = 1;
+        assert!(
+            tutor_card(&c, &shop, &gods, &book, &pool, 2).is_some(),
+            "只买过本体那张时，第二张正是要给的"
+        );
+        // 买过两张 = 那张打出去就是合成，再给只会占一格。
+        *shop.held.entry("甲".to_string()).or_insert(0) = 2;
+        assert!(
+            tutor_card(&c, &shop, &gods, &book, &pool, 2).is_none(),
+            "已经有一对本名，再给就是白占一格"
+        );
+    }
+
+    #[test]
+    fn 已觉醒的不教() {
+        let c = tutor_cfg(3);
+        let mut shop = shop_with(3);
+        shop.turn = 1;
+        let gods = [board_hero("甲", ProtoKeyCfg::Mage, true)];
+        let book = crate::board::MergeBook::default();
+        let pool = [named_card("甲", 1, ProtoKeyCfg::Mage)];
+        assert!(
+            tutor_card(&c, &shop, &gods, &book, &pool, 2).is_none(),
+            "觉醒后的同名卡不再生效，给一张等于给一张永远打不出去的牌"
+        );
+    }
+
+    #[test]
+    fn 超出当前阶位上限的不教() {
+        let c = tutor_cfg(3);
+        let mut shop = shop_with(3);
+        shop.turn = 1;
+        let mut god = board_hero("甲", ProtoKeyCfg::Mage, false);
+        god.rank = 5;
+        let book = crate::board::MergeBook::default();
+        let pool = [named_card("甲", 5, ProtoKeyCfg::Mage)];
+        assert!(
+            tutor_card(&c, &shop, &[god], &book, &pool, 2).is_none(),
+            "教学货架不能成为买高阶卡的第二条路"
+        );
+    }
+
+    #[test]
+    fn 钉住时随机结果里已有同一张就挪到第一格() {
+        let a = named_card("甲", 1, ProtoKeyCfg::Mage);
+        let b = named_card("乙", 1, ProtoKeyCfg::Warrior);
+        let mut offers = vec![Some(b), Some(a.clone()), None];
+        pin_offer(&mut offers, a);
+        assert_eq!(
+            offers[0].as_ref().map(|c| c.name.as_str()),
+            Some("甲"),
+            "教学牌要在第一格"
+        );
+        let dup = offers
+            .iter()
+            .filter(|o| o.as_ref().is_some_and(|c| c.name == "甲"))
+            .count();
+        assert_eq!(dup, 1, "货架上只该有一张能合的，另一格是白占");
+    }
+
+    #[test]
+    fn 钉住时没有重复就覆盖第一格() {
+        let a = named_card("甲", 1, ProtoKeyCfg::Mage);
+        let b = named_card("乙", 1, ProtoKeyCfg::Warrior);
+        let mut offers = vec![Some(b), None, None];
+        pin_offer(&mut offers, a);
+        assert_eq!(offers[0].as_ref().map(|c| c.name.as_str()), Some("甲"));
+        assert!(offers[1].is_none(), "只占第一格，不塌缩其余位置");
+    }
+
+    /// 端到端：`start_round` 必须真的把教学牌钉上去。
+    ///
+    /// 单测 `tutor_card` 与 `pin_offer` 都过，也可能一行都没接上——
+    /// 本项目在 `docs/18 §6.18.6` / §6.22.6 栽过两次，症状都是"规则写好了，没人调它"。
+    #[test]
+    fn 开战前的货架第一格是教学牌() {
+        let c = tutor_cfg(3);
+        let mut shop = shop_with(3);
+        let mut stamina = Stamina {
+            current: 6,
+            max: 14,
+            per_turn: 6,
+            reroll_cost: 1,
+        };
+        let mut pilot = Pilot::from_config(&c);
+        let mut roster = crate::board::Roster::empty(3);
+        roster
+            .deploy(board_hero("甲", ProtoKeyCfg::Mage, false))
+            .expect("空棋盘应当放得下");
+        let pool = [named_card("甲", 1, ProtoKeyCfg::Mage)];
+        start_round(
+            &mut stamina,
+            &mut pilot,
+            &mut shop,
+            &pool,
+            &roster,
+            &c,
+            false,
+        );
+        assert_eq!(
+            shop.offers[0].as_ref().map(|c| c.name.as_str()),
+            Some("甲"),
+            "第 1 波开战前的货架第一格应当是那尊神的同名卡"
+        );
     }
 
     /// 背水那一次是补满，不是 +per_turn。
