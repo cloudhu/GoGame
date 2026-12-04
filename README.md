@@ -50,7 +50,14 @@ run.bat 4      :: 跑全部测试
 run.bat 5      :: clippy
 run.bat 7      :: RON 配置校验
 run.bat 8      :: 八流派千局模拟
+run.bat F      :: 第一局（干净起手，手动验收）
 ```
+
+`run.bat F` 与 `run.bat 1` 都启动默认游戏，区别是前者按**第一局验收**来跑：
+先清掉全部 `TOG_*` 开发开关（包括 `AUTO_TALENT` / `AUTO_FORGE` / `AUTO_EQUIP` /
+`DEMO_PILOT` 这些此前漏清的），再打印验收清单——序章、幕一「放」、幕二「并」、
+幕三「舍」，以及藏在整备窗口里的 D1–D3 三个决策点。
+从跑过自动化的 shell 里点它，不会把无人值守的开关带进手动测试。
 
 脚本正文有意全用 ASCII —— `cmd.exe` 按系统代码页（zh-CN 为 GBK）解码 `.bat`，
 写中文会乱码；中文说明统一放在这里。

@@ -31,12 +31,13 @@ echo   [7]  Validate RON config (python)
 echo   [8]  Battle sim - 8 archetypes x 1000 runs
 echo   [9]  Open screenshots folder
 echo   [A]  Attribute snapshot (6 prototypes x level x party size)
+echo   [F]  First run - clean manual start (27 waves / 3 acts)
 echo   [P]  Party dissection (same PV split across n units)
 echo   [0]  Exit
 echo  ============================================================
 echo.
 set "SEL="
-set /p "SEL=Select [0-9 / A / P]: "
+set /p "SEL=Select [0-9 / A / F / P]: "
 
 :DISPATCH
 if "%SEL%"=="1" goto LAUNCH
@@ -49,6 +50,7 @@ if "%SEL%"=="7" goto VALIDATE
 if "%SEL%"=="8" goto SIM
 if "%SEL%"=="9" goto FOLDER
 if /i "%SEL%"=="A" goto CURVE
+if /i "%SEL%"=="F" goto FIRST_RUN
 if /i "%SEL%"=="P" goto UNITS
 if "%SEL%"=="0" goto END
 echo  Invalid selection.
@@ -57,18 +59,33 @@ goto MENU
 
 rem ------------------------------------------------------------
 :CLEAR_ENV
-set "TOG_DEMO_LEVELS="
-set "TOG_CAPTURE="
-set "TOG_CAPTURE_DELAY="
+rem  ALL TOG_* switches live here, not just the ones a preset sets.
+rem  The first run must be reproducible from a shell that was used for
+rem  automated runs; leftover AUTO_* / DEMO_PILOT switches silently turn
+rem  a manual test into a different game. Keep this list in sync with
+rem  crates/tog-game/src/flags.rs and the other std::env::var call sites.
 set "TOG_AUTOBATTLE="
 set "TOG_AUTOFLOW="
-set "TOG_SHOP="
-set "TOG_DEMO_HAND="
-set "TOG_SIM_INPUT="
 set "TOG_AUTOPLAY="
+set "TOG_AUTO_RESTART="
 set "TOG_AUTO_DEPLOY="
 set "TOG_AUTO_DEPLOY_MAX="
-set "TOG_AUTO_RESTART="
+set "TOG_AUTO_EQUIP="
+set "TOG_AUTO_TALENT="
+set "TOG_AUTO_FORGE="
+set "TOG_GEAR_ALL="
+set "TOG_CAPTURE="
+set "TOG_CAPTURE_DELAY="
+set "TOG_CONFIG_DIR="
+set "TOG_DEBUG_INPUT="
+set "TOG_DEMO_HAND="
+set "TOG_DEMO_LEVELS="
+set "TOG_DEMO_PILOT="
+set "TOG_DEMO_PILOT_LV="
+set "TOG_EXPORT_PARTY="
+set "TOG_SHOP="
+set "TOG_SIM_INPUT="
+set "TOG_UI_DEBUG="
 goto :eof
 
 :NEED_CARGO
@@ -101,6 +118,25 @@ echo  Launching prototype with demo levels...
 cargo run
 echo.
 echo  Prototype exited with code !ERRORLEVEL!.
+pause
+goto MENU
+
+rem ------------------------------------------------------------
+rem  First-run acceptance: default 27-wave run, no dev switches.
+rem  Manual checklist: prologue, act 1 deploy, act 2 merge,
+rem  act 3 let go; three decisions (D1-D3) live in prep windows.
+rem ------------------------------------------------------------
+:FIRST_RUN
+call :CLEAR_ENV
+call :NEED_CARGO
+echo.
+echo  First run: clean state, 27 waves / 3 acts, manual controls.
+echo  Watch: prologue - act1 deploy - act2 merge - act3 let go.
+echo  D1/D2/D3 happen inside prep windows, not on the room gates.
+echo  Keys: Space fight, B shop, F reroll, A buy, G gear, R restart.
+cargo run
+echo.
+echo  First run exited with code !ERRORLEVEL!.
 pause
 goto MENU
 
