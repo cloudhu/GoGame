@@ -165,6 +165,7 @@ impl Plugin for InputSimPlugin {
 }
 
 /// 从一张卡造一个上场单位。字段口径与 `deploy::play_card` 完全一致。
+/// `level` 由调用方按「香火加成 + 阶位个人等级」算好，这里不再碰 `Run`。
 fn entry_of(card: &Card, row: u8, col: u8, level: u16) -> GodEntry {
     GodEntry {
         id: 0,
@@ -203,7 +204,13 @@ fn prime_awake(
         println!("[sim] 手牌第一格不是英雄牌，觉醒预置跳过");
         return;
     };
-    let god = entry_of(&card, FIRST_SEAT.0, FIRST_SEAT.1, session.run.level());
+    let own = tog_core::personal_level(card.rank, 0, session.rank_levels, session.merge_levels);
+    let god = entry_of(
+        &card,
+        FIRST_SEAT.0,
+        FIRST_SEAT.1,
+        session.run.level().saturating_add(own),
+    );
     let Some(id) = roster.deploy(god) else {
         println!("[sim] 无法上阵（容量已满），觉醒预置跳过");
         return;
@@ -246,7 +253,13 @@ fn prime_full(
             println!("[sim] 卡池里没有 {name}，满员预置不完整");
             continue;
         };
-        roster.deploy(entry_of(card, row, col, session.run.level()));
+        let own = tog_core::personal_level(card.rank, 0, session.rank_levels, session.merge_levels);
+        roster.deploy(entry_of(
+            card,
+            row,
+            col,
+            session.run.level().saturating_add(own),
+        ));
     }
     // 手里换成一张不在场上的牌：双击它 = 请求上阵 = 被人口上限拒绝。
     if let Some(card) = pool.by_name("秦明") {

@@ -764,7 +764,7 @@ fn forge_hotkeys(
                 toast.show(format!("添薪 · 神火 {left}/{cap}"));
             }
             Ignite::Faith { gained, level } => {
-                println!("添薪：火已满，折成 {gained} 香火（全队 Lv{level}）");
+                println!("添薪：火已满，折成 {gained} 香火（全队 +{level} 级）");
                 toast.show(format!("火已满 · 折 {gained} 香火（Lv{level}）"));
             }
             Ignite::NotEnough { have, need } => {
@@ -945,7 +945,7 @@ fn auto_forge(
         {
             Ignite::Flame { left, cap } => println!("▶ TOG_AUTO_FORGE：添薪 · 神火 {left}/{cap}"),
             Ignite::Faith { gained, level } => {
-                println!("▶ TOG_AUTO_FORGE：添薪 · 火已满，折 {gained} 香火（全队 Lv{level}）")
+                println!("▶ TOG_AUTO_FORGE：添薪 · 火已满，折 {gained} 香火（全队 +{level} 级）")
             }
             Ignite::NotEnough { .. } => {}
         }
@@ -989,6 +989,7 @@ mod tests {
             XpCurve {
                 base: 15.0,
                 per_level: 1.2,
+                bonus_divisor: 12,
             },
             &curve,
             0,
@@ -1401,6 +1402,7 @@ mod tests {
             XpCurve {
                 base: 15.0,
                 per_level: 1.2,
+                bonus_divisor: 12,
             },
             &curve,
             0,

@@ -212,11 +212,13 @@ pub(crate) enum ClickOutcome {
 /// 分开传会让"忘了传其中一个"变成编译期看得见、运行期看不出的事。
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DeployCtx {
-    /// 新上阵单位的等级。
+    /// 香火折算的**全队加成**（不含个人等级）。
     ///
-    /// 取单局推进的全队等级，不取 1：第 5 波买的新牌若是 1 级，
-    /// 在全员 120 级的场上等于废牌，而卡面并不会告诉玩家这一点。
-    pub level: u16,
+    /// 新牌入场时个人等级由它自己的阶位和合成次数算，再加上这一个加成型。
+    /// 不取绝对等级：那会让每张新买的牌白拿别人的成长，合成就永远没有正反馈。
+    pub faith_bonus: u16,
+    /// 商店阶位每阶给的个人等级。
+    pub rank_levels: u16,
     /// 同名卡每次转化的等级。
     pub merge_levels: u16,
     /// 同名版本局最多叠几次。**叠满的那一张触发觉醒**。
@@ -337,9 +339,25 @@ fn play_card(
         let god = &mut roster.gods[idx];
         god.merges = state.merges();
         god.awake = state.awake;
-        // 立即加到等级上，不必等下一次结算重算——玩家在这一拍就该看到数字变了。
-        // 下一次 `apply_levels` 会用账本里的合成次数重算，结果相同。
-        god.level = god.level.saturating_add(ctx.merge_levels).max(ctx.level);
+        // 立即重算个人等级，不必等下一次结算——玩家在这一拍就该看到数字变了。
+        // 用完整公式而不是在原等级上 +8：原等级里含香火加成，直接加会重复计一份。
+        let own = tog_core::personal_level(god.rank, god.merges, ctx.rank_levels, ctx.merge_levels);
+        // saturating_add 在 u16 上已封顶，等价于 min(u16::MAX)；
+        // 下一次 apply_levels 会按 rules 的 max（999）再收一次。
+        god.level = own.saturating_add(ctx.faith_bonus);
+        // 打一行账：合成是玩家唯一能主动刷个人等级的操作，必须能对出来。
+        // 只写 toast 的话，自动局跑完看不到"合成到底有没有兑现等级"。
+        println!(
+            "▶ 合成：{name} 第 {} 张 → 个人 Lv{own}（阶位 {}+{} · 合成 {}+{}）+ 香火 {} = Lv{}",
+            god.merges,
+            god.rank,
+            u16::from(god.rank).saturating_mul(ctx.rank_levels),
+            god.merges,
+            u16::from(god.merges).saturating_mul(ctx.merge_levels),
+            ctx.faith_bonus,
+            god.level,
+            name = god.name
+        );
         let out = if state.awake {
             ClickOutcome::Awakened {
                 god: god.clone(),
@@ -400,12 +418,15 @@ fn play_card(
             is_neutral: card.is_neutral,
         },
         proto: card.proto,
-        // 等级 = 当前全队等级 + 账本里已经攒下的合成次数。
-        // 少了这一项，"撤下再上阵"会让一尊合过 2 次的神退回裸等级，
+        // 等级 = 香火全队加成 + 这张牌自己的个人等级（阶位 + 账本里的合成次数）。
+        // 少了个人等级这一项，"撤下再上阵"会让一尊合过 2 次的神退回裸等级，
         // 而牌已经交出去了——这是本轮之前就存在的缺陷，觉醒把它放大成致命伤。
-        level: ctx
-            .level
-            .saturating_add(u16::from(state.merges()) * ctx.merge_levels),
+        level: ctx.faith_bonus.saturating_add(tog_core::personal_level(
+            card.rank,
+            state.merges(),
+            ctx.rank_levels,
+            ctx.merge_levels,
+        )),
         merges: state.merges(),
         awake: state.awake,
         rank: card.rank,
@@ -666,10 +687,10 @@ fn apply_outcome(outcome: ClickOutcome, ex: &mut Deployer, shape: &BoardShape) {
             max,
             ..
         } => {
-            // 自动局没人看 toast。合成次数是本轮新规则的计数源
-            // （每 3 次换一张锦囊），而"每 3 次"里的前两次只有这一行能看见——
-            // 缺了它，日志里"锦囊没出现"与"一次都没合"长得一模一样。
-            println!("▶ 合成：{name} Lv{level}（{stacks}/{max}）");
+            // 控制台那一行由 `play_card` 里的「▶ 合成：... 个人 Lv.. + 香火 ..」
+            // 统一出（带完整账目），这里不再重复打一遍——两条并排会让
+            // 自动局的读数像合成发生了两次。
+            // toast 仍要显示：它带 {stacks}/{max} 进度，玩家靠它看到锦囊还差几次。
             ex.toast
                 .show(format!("{name} 同名转化：Lv{level}（{stacks}/{max}）"));
         }
@@ -1147,7 +1168,8 @@ mod tests {
     /// `awake_pv_mult = 1.2` 一致。
     fn ctx() -> DeployCtx {
         DeployCtx {
-            level: 100,
+            faith_bonus: 100,
+            rank_levels: 2,
             merge_levels: 8,
             merge_max: 3,
             awake_mult: 1.2,
@@ -1449,7 +1471,8 @@ mod tests {
         let ClickOutcome::Deployed(god) = first else {
             panic!("第一张应当上阵，实际 {first:?}");
         };
-        assert_eq!(god.level, 100, "新上阵单位取单局等级，不是 1 级");
+        // 香火加成 100 + 阶位 5×2 = 110；新牌自带阶位底子，不是白拿全队等级
+        assert_eq!(god.level, 100 + 5 * 2, "新上阵单位取香火加成加自身阶位底子");
         assert_eq!(roster.gods.len(), 1);
 
         // 第二张同名：转化，不新增。
@@ -1463,7 +1486,7 @@ mod tests {
         };
         assert_eq!(stacks, 1);
         assert_eq!(max, 3);
-        assert_eq!(level, 108, "100 级 + 8");
+        assert_eq!(level, 100 + 5 * 2 + 8, "香火加成 + 阶位底子 + 8");
         assert_eq!(roster.gods.len(), 1, "同名转化绝不能新增单位");
         assert!(hand.slots[0].is_none(), "牌必须被消耗");
         assert_eq!(roster.gods[0].merges, 1);
@@ -1495,7 +1518,11 @@ mod tests {
         };
         assert!(god.awake);
         assert_eq!(god.merges, 3);
-        assert_eq!(god.level, 124, "100 + 3 × 8：觉醒这一张同样 +8 级");
+        assert_eq!(
+            god.level,
+            100 + 5 * 2 + 3 * 8,
+            "香火加成 + 阶位底子 + 3×8：觉醒这一张同样 +8 级"
+        );
         assert!((mult - 1.2).abs() < 1e-6, "乘区来自 ctx，不是写死的");
         // 第 3 次合成同时兑现「攒 3 次合成 → 一张锦囊」，锦囊落在
         // 刚被 `take` 空出来的那一格上。所以这里不再是"槽位空"，
@@ -1577,7 +1604,7 @@ mod tests {
         assert_eq!(god.merges, 2, "账本里的进度必须跟着英雄，且新牌继续推进");
         assert_eq!(
             god.level,
-            100 + 16,
+            100 + 5 * 2 + 2 * 8,
             "上阵等级要点算已攒的合成，否则换位置等于白交牌"
         );
         assert!(!god.awake, "2 次合成还没到觉醒点");
@@ -1680,7 +1707,8 @@ mod tests {
         match out {
             ClickOutcome::Merged { stacks, level, .. } => {
                 assert_eq!(stacks, 1);
-                assert_eq!(level, ctx().level + ctx().merge_levels);
+                // 个人等级 = 阶位 5×2 + 合成 1 次×8 = 18，再加香火加成 100。
+                assert_eq!(level, 100 + 5 * 2 + 8);
             }
             other => panic!("满员时同名卡应升级，实际 {other:?}"),
         }
@@ -1762,6 +1790,7 @@ mod tests {
         let session = crate::run::Session {
             run: crate::run::build_run(&plan, &rules),
             plan,
+            rank_levels: c.shop.pools.rank_levels,
             merge_levels: c.shop.pools.same_name_levels,
             merge_max: c.shop.pools.same_name_max_stacks,
             awake_mult: c.shop.pools.awake_pv_mult,

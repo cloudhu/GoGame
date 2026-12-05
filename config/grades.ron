@@ -12,6 +12,9 @@
         // XP(L) = base + per_level × L
         xp_base: 15,
         xp_per_level: 1.2,
+        // 香火 / 12 再折算等级加成：第 1 波 500 香火只给 +2 级，
+        // 而不是白送全队 19 级。原始折算（faith_tier）仍用于敌人 PV 配平。
+        faith_bonus_divisor: 12,
         // 累计(L) = 15×(L-1) + 0.6×L×(L-1)
         cumulative_formula: "15*(L-1) + 0.6*L*(L-1)",
     ),

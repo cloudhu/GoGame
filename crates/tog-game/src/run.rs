@@ -31,6 +31,8 @@ pub struct Session {
     /// 装配好的波次序列。保留它是因为重开一局要重新建 `Run`，
     /// 而重建只该复用同一份序列——重新装配会让"重开"变成"换一局"。
     pub plan: RunPlan,
+    /// 商店阶位每阶给的个人等级（`shop.ron` 的 `pools.rank_levels`）。
+    pub rank_levels: u16,
     /// 同名卡每次转化给的等级（`shop.ron` 的 `pools.same_name_levels`）。
     pub merge_levels: u16,
     /// 同名卡本局最多叠几次（`pools.same_name_max_stacks`）。叠满即觉醒。
@@ -52,7 +54,8 @@ impl Session {
     #[must_use]
     pub fn deploy_ctx(&self) -> crate::deploy::DeployCtx {
         crate::deploy::DeployCtx {
-            level: self.run.level(),
+            faith_bonus: self.run.level(),
+            rank_levels: self.rank_levels,
             merge_levels: self.merge_levels,
             merge_max: self.merge_max,
             awake_mult: self.awake_mult,
@@ -465,6 +468,7 @@ fn init_session(
     let session = Session {
         run,
         plan,
+        rank_levels: pools.rank_levels,
         merge_levels: pools.same_name_levels,
         merge_max: pools.same_name_max_stacks,
         awake_mult: pools.awake_pv_mult,
@@ -479,11 +483,19 @@ fn init_session(
     // 是最难被怀疑到的一类偏差：后面每一场都对得上。
     apply_levels(&mut roster, &session, &data.rules);
     println!(
-        "▶ 一局开始：{} 波（{} 房）· 起手香火 {} · 全队 Lv{}",
+        "▶ 一局开始：{} 波（{} 房）· 起手香火 {} · 全队 +{} 级",
         session.plan.len(),
         session.plan.rooms().len(),
         session.plan.start_faith,
         session.run.level()
+    );
+    // 香火是自动进度（非钱包），原理不说玩家就只会盯着数字发呆：
+    // 打赢波次会给香火、什一税每波 extras、香火牌一次性 +800、满火添薪折香火；
+    // 香火每 /12 折算一级全队加成。个人等级靠买高阶牌与同名卡合成，那才是他能操作的。
+    println!(
+        "▶ 等级口径：英雄等级 = 个人（阶位×{} + 合成×{}）+ 香火全队加成；\
+         香火 /{} 折一级，靠打赢波次、什一税、香火牌、满火添薪累积",
+        session.rank_levels, session.merge_levels, data.config.grades.level.faith_bonus_divisor,
     );
     commands.insert_resource(session);
 }
@@ -523,7 +535,9 @@ pub fn apply_levels(roster: &mut Roster, session: &Session, rules: &Rules) {
     if std::env::var("TOG_DEMO_LEVELS").is_ok() {
         return;
     }
-    let base = session.run.level();
+    // 香火加成是全队普涨的那一份；个人等级（阶位 + 合成）才是玩家挣来的。
+    // 两者分开相加，合成的 24 级才不会被"新买的也白拿 19 级"稀释掉。
+    let faith = session.run.level();
     let max = rules.level.range().max;
     // 先把账本读成快照，再写回 `gods`：同一时刻既要 `&roster.gods` 又要
     // `&mut roster.gods` 编译不过，而分两段就够——账本在这一步里不会变。
@@ -533,8 +547,13 @@ pub fn apply_levels(roster: &mut Roster, session: &Session, rules: &Rules) {
         // 让战斗组装与单位牌不必每次反查哈希表。
         god.merges = state.merges();
         god.awake = state.awake;
-        let merged = u16::from(god.merges) * session.merge_levels;
-        god.level = base.saturating_add(merged).min(max);
+        let own = tog_core::personal_level(
+            god.rank,
+            god.merges,
+            session.rank_levels,
+            session.merge_levels,
+        );
+        god.level = faith.saturating_add(own).min(max);
     }
 }
 
@@ -747,12 +766,12 @@ mod tests {
         );
     }
 
-    /// 上阵等级必须等于香火折算的全队等级——否则"看到的"和"打出去的"不是同一个数。
+    /// 上阵等级必须含上香火加成——否则"看到的"和"打出去的"不是同一个数。
     ///
     /// 这条守的是一个真的犯过的错：`init_session` 建完局没有把等级写进阵容，
     /// 于是那一场用的是 `Roster` 里的起步等级，而 HUD 写着香火折算的等级。
-    /// 起手香火归零之后它在第一帧看不出来（两者都是 1），但第 2 波会原样复现：
-    /// 结算把全队抬到 Lv19，新上阵的人却还拿 1 级。
+    /// 起手香火归零之后两者都是 0，但第 2 波会原样复现：
+    /// 结算把加成抬到 +2，新上阵的人却还拿 0。
     #[test]
     fn 上阵等级等于香火折算的全队等级() {
         let c = config();
@@ -760,11 +779,7 @@ mod tests {
         let plan = c.run_plan(1).expect("幕一应能装配");
         let mut run = build_run(&plan, &rules);
         let start = run.level();
-        assert_eq!(
-            start,
-            rules.level.range().min,
-            "起手香火为 0：等级应当就是下限"
-        );
+        assert_eq!(start, 0, "起手香火为 0：加成从 0 起算");
 
         // 赢一波：香火进来，全队等级被抬起来——这是"起手不白送等级"之后
         // 唯一的成长来源，所以它必须真的动。
@@ -774,6 +789,7 @@ mod tests {
         let session = Session {
             run,
             plan,
+            rank_levels: c.shop.pools.rank_levels,
             merge_levels: c.shop.pools.same_name_levels,
             merge_max: c.shop.pools.same_name_max_stacks,
             awake_mult: c.shop.pools.awake_pv_mult,
@@ -784,16 +800,16 @@ mod tests {
         roster.deploy(god("关胜", 0, 2));
         roster.deploy(god("宋江", 0, 4));
         apply_levels(&mut roster, &session, &rules);
-        let expect = session.run.level();
+        let expect = session.run.level() + c.shop.pools.rank_levels;
         for g in &roster.gods {
-            assert_eq!(g.level, expect, "{} 的等级没跟上全队等级", g.name);
+            assert_eq!(g.level, expect, "{} 的等级没跟上香火加成加自身底子", g.name);
         }
         // 新上阵的人走的是 `deploy_ctx`：必须是**当前**全队等级，
         // 而不是建局那一刻的快照——那正是上面那个错的老形态。
         assert_eq!(
-            session.deploy_ctx().level,
-            expect,
-            "出牌用的等级必须是当前全队等级"
+            session.deploy_ctx().faith_bonus,
+            session.run.level(),
+            "出牌用的是当前香火加成，个人底子由牌自己算"
         );
     }
 
@@ -807,6 +823,7 @@ mod tests {
         let session = Session {
             run: build_run(&plan, &rules),
             plan,
+            rank_levels: c.shop.pools.rank_levels,
             merge_levels: step,
             merge_max: c.shop.pools.same_name_max_stacks,
             awake_mult: c.shop.pools.awake_pv_mult,
@@ -836,9 +853,11 @@ mod tests {
                 .record_copy(Roster::merge_key(&roster.gods[1]), max);
         }
         apply_levels(&mut roster, &session, &rules);
-        assert_eq!(roster.gods[0].level, base + step);
-        assert_eq!(roster.gods[1].level, base + 3 * step);
-        assert_eq!(roster.gods[2].level, base, "没叠卡的不该跟着涨");
+        // 三尊都是 1 阶：个人底子相同，差距只来自合成
+        let own = c.shop.pools.rank_levels;
+        assert_eq!(roster.gods[0].level, base + own + step);
+        assert_eq!(roster.gods[1].level, base + own + 3 * step);
+        assert_eq!(roster.gods[2].level, base + own, "没叠卡的不该跟着涨");
         assert!(!roster.gods[0].awake, "2 次合成还没到觉醒点");
         assert!(roster.gods[1].awake, "3 次合成应当觉醒");
 

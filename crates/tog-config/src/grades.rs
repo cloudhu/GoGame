@@ -39,6 +39,13 @@ pub struct LevelCfg {
     pub xp_base: f64,
     /// 每级线性增量。
     pub xp_per_level: f64,
+    /// 香火→等级加成的折算尺度。见 `XpCurve::bonus_divisor`。
+    #[serde(default = "default_bonus_divisor")]
+    pub faith_bonus_divisor: u64,
+}
+
+fn default_bonus_divisor() -> u64 {
+    12
 }
 
 /// 基础档。

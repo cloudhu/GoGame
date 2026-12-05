@@ -4274,6 +4274,11 @@ struct Starter {
     proto: tog_config::combat::ProtoKeyCfg,
     /// 战技。
     art: tog_core::Art,
+    /// 商店阶位：个人等级底子（阶位 × `pools.rank_levels`）。
+    ///
+    /// 与游戏层的 `GodEntry::rank` 同源。少了它，量具只按香火加成算 PV，
+    /// 而实机每一尊都带阶位底子——"量的和玩的是两个游戏"。
+    rank: u8,
 }
 
 fn run_run() {
@@ -4360,6 +4365,7 @@ fn run_run() {
                 name: g.name.clone(),
                 proto: g.proto,
                 art: g.art.to_art(),
+                rank: g.rank,
             });
         }
         out
@@ -4433,6 +4439,7 @@ fn run_run() {
                 name: g.name.clone(),
                 proto: g.proto,
                 art: g.art.to_art(),
+                rank: g.rank,
             });
         }
         starters = out;
@@ -4457,6 +4464,7 @@ fn run_run() {
                 name: g.name.clone(),
                 proto: g.proto,
                 art: g.art.to_art(),
+                rank: g.rank,
             });
         }
         starters = out;
@@ -4854,8 +4862,23 @@ fn run_run() {
                         .collect()
                 })
                 .collect();
-            let lv = run.level();
-            let mult = rules.level.mult(lv);
+            // 与游戏层同一条口径：每尊等级 = 香火全队加成 + 自身阶位个人等级。
+            // 旧实现拿加成直接查倍率会得到 2 级对应的 1.01，而实机每尊是十几级。
+            let faith_bonus = run.level();
+            let rank_levels = cfg.shop.pools.rank_levels;
+            let merge_levels = cfg.shop.pools.same_name_levels;
+            let lv_own: Vec<u16> = starters
+                .iter()
+                .map(|st| {
+                    faith_bonus.saturating_add(tog_core::personal_level(
+                        st.rank,
+                        0,
+                        rank_levels,
+                        merge_levels,
+                    ))
+                })
+                .collect();
+            let lv = lv_own.first().copied().unwrap_or(faith_bonus);
             let n = starters.len();
             // 与 `state.rs::begin_battle` 同一条口径（`run::god_pv`）：
             // 逐人 PV = `基准 × 余量 × 倍率 × 羁绊 / 人数`，团队 PV 是逐人之和。
@@ -4874,11 +4897,13 @@ fn run_run() {
             };
             let pvs: Vec<f32> = starters
                 .iter()
-                .map(|st| {
+                .enumerate()
+                .map(|(i, st)| {
                     let c = counts
                         .iter()
                         .find(|(id, _)| *id == st.pantheon)
                         .map_or(0, |(_, c)| *c);
+                    let mult = rules.level.mult(lv_own[i]);
                     rules.base_stats.atk
                         * margin
                         * mult
@@ -4929,7 +4954,7 @@ fn run_run() {
                 let unit = Unit::new(
                     u32::try_from(i).unwrap_or(0) + 1,
                     Side::Player,
-                    lv,
+                    lv_own[i.min(lv_own.len().saturating_sub(1))],
                     stats,
                     BoardPos::new(row, col),
                 )

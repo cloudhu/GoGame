@@ -669,7 +669,7 @@ fn refresh_hud(
     // 最需要被看见的差别。
     if let Some(run) = run_session.as_ref() {
         status.push_str(&format!(
-            "   {}   香火 {}   全队 Lv{}",
+            "   {}   香火 {}   全队 +{} 级",
             run.progress_label(),
             run.run.faith(),
             run.run.level()

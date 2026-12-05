@@ -164,6 +164,7 @@ impl Config {
         let xp = XpCurve {
             base: self.grades.level.xp_base,
             per_level: self.grades.level.xp_per_level,
+            bonus_divisor: self.grades.level.faith_bonus_divisor,
         };
 
         // 碾压的解锁等级必须来自质变节点表，而不是另抄一个数字：
@@ -2277,6 +2278,7 @@ impl Config {
         let xp = XpCurve {
             base: self.grades.level.xp_base,
             per_level: self.grades.level.xp_per_level,
+            bonus_divisor: self.grades.level.faith_bonus_divisor,
         };
         let lv300 = xp.cumulative(300);
         let run_total = u64::from(self.economy.faith.run_total);

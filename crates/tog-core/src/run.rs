@@ -233,6 +233,11 @@ pub struct Run {
     cursor: usize,
     outcome: Outcome,
     faith: u64,
+    /// 香火折算出的**等级加成**（从 0 起算），不是绝对等级。
+    ///
+    /// 每个英雄的最终等级 = 个人等级（阶位 + 合成） + 这个值。
+    /// 旧实现把它当绝对等级直接写进所有英雄，导致新买的英雄白拿 19 级，
+    /// 合成 24 级反而被三个散人压过去。拆分见 `Run::faith_tier`。
     level: u16,
     xp: XpCurve,
     min_level: u16,
@@ -301,7 +306,7 @@ impl Run {
         if range.min == 0 || range.max < range.min {
             return Err(RunError::InvalidLevelRange);
         }
-        let level = level_for(&xp, start_faith, range.min, range.max);
+        let level = bonus_for(&xp, start_faith, range.min, range.max);
         Ok(Self {
             waves,
             cursor: 0,
@@ -446,7 +451,7 @@ impl Run {
             };
         }
         self.faith = self.faith.saturating_add(u64::from(to_faith));
-        self.level = level_for(&self.xp, self.faith, self.min_level, self.max_level);
+        self.level = bonus_for(&self.xp, self.faith, self.min_level, self.max_level);
         Ignite::Faith {
             gained: to_faith,
             level: self.level,
@@ -567,10 +572,26 @@ impl Run {
         self.waves.len()
     }
 
-    /// 全队等级（香火折算的结果）。
+    /// 香火折算出的**全队等级加成**（从 0 起算）。
+    ///
+    /// 这是要加到每个英雄个人等级上的数，不是英雄的最终等级。
+    /// `docs/03` 的"全队 LvX"若指配平锚点，请改用 [`Self::faith_tier`]。
     #[must_use]
     pub fn level(&self) -> u16 {
         self.level
+    }
+
+    /// 香火按原始 XP 曲线折算出的档位（1..=999）。
+    ///
+    /// # 为什么与 `level()` 分开
+    ///
+    /// 敌人 PV 是按这条曲线反查出来的（`LevelCurve::level_for_mult`），
+    /// `grades.ron` 的 `xp_anchors` 也锚在它上面。**它是配平量，不是玩家等级**：
+    /// 玩家真正顶在头上的是 `level()` 那份加成 + 自己的个人成长。
+    /// 把两者合成一个数，就会出现"改玩家成长顺手改了敌人强度"的隐形耦合。
+    #[must_use]
+    pub fn faith_tier(&self) -> u16 {
+        level_for(&self.xp, self.faith, self.min_level, self.max_level)
     }
 
     /// 当前香火总量。
@@ -596,7 +617,7 @@ impl Run {
             return;
         }
         self.faith = self.faith.saturating_add(amount);
-        self.level = level_for(&self.xp, self.faith, self.min_level, self.max_level);
+        self.level = bonus_for(&self.xp, self.faith, self.min_level, self.max_level);
     }
 
     /// 结局。
@@ -657,7 +678,7 @@ impl Run {
         // （战报与 HUD 读的那个数）少报一截，而香火是玩家唯一能对账的资源。
         let gained = u64::from(wave.faith) + u64::from(self.faith_bonus_per_wave);
         self.faith += gained;
-        self.level = level_for(&self.xp, self.faith, self.min_level, self.max_level);
+        self.level = bonus_for(&self.xp, self.faith, self.min_level, self.max_level);
         self.cursor += 1;
 
         let room_cleared = match self.waves.get(self.cursor) {
@@ -707,6 +728,7 @@ impl Run {
 /// 这里一行都不用改。区间只有几百级，20 次比较封顶。
 fn level_for(xp: &XpCurve, faith: u64, min: u16, max: u16) -> u16 {
     let (mut lo, mut hi) = (min, max);
+
     while lo < hi {
         let mid = lo + (hi - lo).div_ceil(2);
         if xp.cumulative(mid) <= faith {
@@ -716,6 +738,16 @@ fn level_for(xp: &XpCurve, faith: u64, min: u16, max: u16) -> u16 {
         }
     }
     lo
+}
+
+/// 香火折算出的**等级加成**：原始档位减去等级下限，从 0 起算。
+///
+/// 除以 `bonus_divisor` 是为了把"白送给每个新英雄的福利"压成"分享给全队的小加成"：
+/// 第一波 500 香火只给 +2 级（fold 到 41 香火），合成的 24 级才真正拉开差距。
+/// 原始档位另由 [`Run::faith_tier`] 提供，专供敌人 PV 配平。
+fn bonus_for(xp: &XpCurve, faith: u64, min: u16, max: u16) -> u16 {
+    let scaled = faith / xp.bonus_divisor.max(1);
+    level_for(xp, scaled, min, max).saturating_sub(min)
 }
 
 /// 五行羁绊：同阵营的人数落在哪一档，该阵营每尊战力就乘多少。
@@ -807,6 +839,7 @@ mod tests {
         XpCurve {
             base: 15.0,
             per_level: 1.2,
+            bonus_divisor: 12,
         }
     }
 
@@ -830,6 +863,40 @@ mod tests {
             0,
         )
         .expect("序列非空")
+    }
+
+    /// 玩家报的那个漏洞：旧实现把香火档位（19）直接写进每个英雄，
+    /// 于是买三个不同英雄 = 3×19 = 57 总等级，合成三次一个英雄 = 19+24 = 43，
+    /// 主动合成反而吃亏。这条钉死新口径下合成**必须**优于散买。
+    #[test]
+    fn 第一波后合成一尊胜过散买三尊() {
+        let rank_levels = 2u16;
+        let merge_levels = 8u16;
+        let mut run = demo();
+        assert!(run.settle(true).faith_gained > 0, "先赢下第一波");
+        let faith_bonus = run.level();
+
+        // 香火加成对每尊都相同，差别只在个人等级：散买三张同名卡没合成，
+        // 合成则是把三张喂给同一尊（1 本体 + 3 次 = 觉醒）。
+        let scatter = (0..3)
+            .map(|_| faith_bonus + personal_level_for_test(1, 0, rank_levels, merge_levels))
+            .sum::<u16>();
+        let focused = faith_bonus + personal_level_for_test(1, 3, rank_levels, merge_levels);
+        assert!(
+            focused > scatter,
+            "合成 {focused} 必须压过散买 {scatter}：否则玩家永远不去合卡"
+        );
+
+        // 加成本身必须远小于旧口径的 19，否则上面这条不等式会被福利抹平。
+        assert!(
+            faith_bonus <= 5,
+            "第一波香火加成 {faith_bonus} 过大，新买的英雄又会白拿福利"
+        );
+        assert_eq!(run.faith_tier(), 19, "配平档位仍是 19，敌人强度没被改");
+    }
+
+    fn personal_level_for_test(rank: u8, merges: u8, r: u16, m: u16) -> u16 {
+        crate::personal_level(rank, merges, r, m)
     }
 
     #[test]
@@ -888,10 +955,15 @@ mod tests {
     }
 
     #[test]
-    fn 起手香火直接折算成等级() {
-        // 7,425 是 100 级的累计需求（docs/grades.ron 的 xp_anchors）。
+    fn 起手香火直接折算成加成() {
+        // 7,425 是 100 级的累计需求（grades.ron 的 xp_anchors）——那是**配平档位**，
+        // 玩家拿到的加成要除以 divisor（12）再减 1，两者不能再混为一谈。
         let run = Run::new(vec![wave(1, 1, 1, 0)], xp(), &curve(), 7_425).expect("序列非空");
-        assert_eq!(run.level(), 100, "起手 7,425 香火应当正好是 100 级");
+        assert_eq!(run.faith_tier(), 100, "配平档位仍按原始曲线折算");
+        assert!(
+            run.level() > 0 && run.level() < 100,
+            "加成必须远小于配平档位"
+        );
         assert_eq!(run.faith(), 7_425);
     }
 
@@ -917,7 +989,8 @@ mod tests {
     #[test]
     fn 等级不会越过区间上限() {
         let run = Run::new(vec![wave(1, 1, 1, 0)], xp(), &curve(), u64::MAX / 2).expect("序列非空");
-        assert_eq!(run.level(), 999, "香火再多也停在等级上限");
+        assert_eq!(run.faith_tier(), 999, "配平档位仍受等级上限约束");
+        assert_eq!(run.level(), 998, "加成 = 档位 - 下限（min=1）");
     }
 
     #[test]

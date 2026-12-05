@@ -324,7 +324,7 @@ fn restart_run(
     }
     start_first_room(&mut table, &data, &mut commands, &roots, &mut next);
     println!(
-        "重开一局：起点全队 Lv{} · 香火 {}",
+        "重开一局：起点全队 +{} 级 · 香火 {}",
         table.session.run.level(),
         table.session.run.faith()
     );
@@ -1007,13 +1007,19 @@ fn settle_battle(
 
     if step.faith_gained > 0 {
         let lv = table.session.run.level();
+        // 倍率按**香火档位**查（那是配平量），加成只报"全队 +N 级"。
+        // 拿加成去查 mult 会得到 2 级对应的 1.01，而实际英雄是十几级，玩家一对数就发现不对。
+        let tier = table.session.run.faith_tier();
         let mut line = format!(
-            "> 香火 +{} · 全队 Lv{lv} ×{:.2}",
+            "> 香火 +{} · 全队 +{lv} 级（档位 Lv{tier} ×{:.2}）",
             step.faith_gained,
-            data.rules.level.mult(lv)
+            data.rules.level.mult(tier)
         );
         if step.leveled_up() {
-            line.push_str(&format!("（+{} 级）", step.level_after - step.level_before));
+            line.push_str(&format!(
+                "（加成 +{} 级）",
+                step.level_after - step.level_before
+            ));
         }
         table.log.push(line);
     }
@@ -1042,7 +1048,7 @@ fn settle_battle(
     // `TOG_AUTO_EQUIP` 的对照实验）里没有眼睛，只有 stdout——
     // "穿了装备的那场血线更高"这个结论必须能被 diff 出来。
     println!(
-        "战斗结果：{} 第 {} 波 · {how} · 血线 {hp:.0}% · 装备触发 {procs} 次 · 香火 {} · 全队 Lv{}",
+        "战斗结果：{} 第 {} 波 · {how} · 血线 {hp:.0}% · 装备触发 {procs} 次 · 香火 {} · 全队 +{} 级",
         if won { "[胜]" } else { "[败]" },
         // 读开战时存下的波号，不读 `cleared_waves()`：后者是"已清波数"，
         // 输的那一场会比实际小 1（结算不推进游标）。见 `BattleSession::wave_no`。
@@ -1100,7 +1106,7 @@ fn settle_battle(
                 .warn(format!("神火 -1（剩 {left}）· 退回房 {room} 第 1 波重打"));
         }
         println!(
-            "重打{}：房 {room} 第 1 波 · 神火剩 {left} · 体力 {} / {} · 香火 {} · 全队 Lv{}",
+            "重打{}：房 {room} 第 1 波 · 神火剩 {left} · 体力 {} / {} · 香火 {} · 全队 +{} 级",
             // 背水那一次必须标出来：自动跑时体力本来就常满，
             // "12 / 12"在两次重打里长得一模一样，而"那一次是补满，之后只 +3"
             // 正是这条规则的核心。不标，验证就只能靠读代码。

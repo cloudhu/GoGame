@@ -51,6 +51,7 @@ pub use combat::{
 pub use gear::{Burst, GearStat, GearState, GearTrigger, Proc, Standing, Trigger};
 pub use level::{
     CurveError, GradeGrant, GradeTier, Grades, LevelCurve, LevelRange, LevelSegment, XpCurve,
+    personal_level,
 };
 pub use pilot::{Draft, LevelUp, MAX_LEVEL, PilotError, PilotProgress};
 pub use power::PowerModel;

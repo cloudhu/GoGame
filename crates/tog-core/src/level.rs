@@ -317,6 +317,22 @@ impl Grades {
     }
 }
 
+/// 一个英雄的**个人等级**：阶位底子 + 同名卡合成，不含香火加成。
+///
+/// # 为什么单独算而不是直接写进 `GodEntry`
+///
+/// 个人等级是"这个英雄自己挣来的部分"：阶位是买牌时自带的，合成是玩家
+/// 一张张喂出来的。香火加成是全队普涨，谁上阵都有——把两者分开，玩家
+/// 才能看出"我合成的那尊比刚买的高 24 级"，而不会被"反正都涨到 19"抹平。
+///
+/// 数值全部由参数注入（`shop.ron`），这里不含任何常数。
+#[must_use]
+pub fn personal_level(rank: u8, merges: u8, rank_levels: u16, merge_levels: u16) -> u16 {
+    u16::from(rank)
+        .saturating_mul(rank_levels)
+        .saturating_add(u16::from(merges).saturating_mul(merge_levels))
+}
+
 /// XP 曲线：`to_next(L) = base + per_level × L`。
 ///
 /// 用 `f64` 而不是整数，是因为斜率本身是小数（1.2）；
@@ -327,6 +343,18 @@ pub struct XpCurve {
     pub base: f64,
     /// 每级线性增量。
     pub per_level: f64,
+    /// 香火→等级加成的折算尺度：`bonus = tier(faith / divisor) - min_level`。
+    ///
+    /// # 为什么原始折算不能直接用
+    ///
+    /// 原公式下第 1 波 500 香火就是 Lv19，而它是**每个新买的英雄白拿**的：
+    /// 买三个不同英雄 = 3×19 = 57 总等级，合成三次一个英雄 = 19+24 = 43。
+    /// 散买永远压过主动合成，玩家没有任何理由去合卡。
+    ///
+    /// 除以这个尺度之后，第 1 波只给 +2 级，合成的 24 级才真正成为主角。
+    /// 原始折算仍由 `Run::faith_tier()` 保留——敌人 PV 的配平锚在它上面，
+    /// 改这个值不等于改敌人强度。
+    pub bonus_divisor: u64,
 }
 
 impl XpCurve {
@@ -552,10 +580,21 @@ mod tests {
     }
 
     #[test]
+    fn 个人等级只由阶位与合成决定() {
+        // 香火加成不在公式里：它是全队普涨，不属于"这尊神自己挣的"。
+        assert_eq!(personal_level(1, 0, 2, 8), 2);
+        assert_eq!(personal_level(5, 0, 2, 8), 10);
+        assert_eq!(personal_level(1, 3, 2, 8), 26);
+        // 三个散人各 2 级 = 6，仍小于合成三次的一尊 26。
+        assert!(personal_level(1, 3, 2, 8) > 3 * personal_level(1, 0, 2, 8));
+    }
+
+    #[test]
     fn 累计xp锚点() {
         let xp = XpCurve {
             base: 15.0,
             per_level: 1.2,
+            bonus_divisor: 12,
         };
         assert_eq!(xp.cumulative(100), 7_425);
         assert_eq!(xp.cumulative(300), 58_305);
@@ -567,6 +606,7 @@ mod tests {
         let xp = XpCurve {
             base: 15.0,
             per_level: 1.2,
+            bonus_divisor: 12,
         };
         let budget = 58_500u64;
         assert!(xp.cumulative(300) <= budget, "300 级应买得起");
@@ -581,6 +621,7 @@ mod tests {
         let xp = XpCurve {
             base: 15.0,
             per_level: 1.2,
+            bonus_divisor: 12,
         };
         for level in 1..999 {
             assert!(xp.to_next(level + 1) >= xp.to_next(level));

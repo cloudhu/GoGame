@@ -878,6 +878,7 @@ mod tests {
             XpCurve {
                 base: 15.0,
                 per_level: 1.2,
+                bonus_divisor: 12,
             },
             &curve,
             0,
@@ -963,6 +964,7 @@ mod tests {
             XpCurve {
                 base: 15.0,
                 per_level: 1.2,
+                bonus_divisor: 12,
             },
             &curve,
             0,

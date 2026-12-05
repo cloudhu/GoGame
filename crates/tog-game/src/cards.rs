@@ -4692,6 +4692,7 @@ mod tests {
         let session = crate::run::Session {
             run: crate::run::build_run(&plan, &rules),
             plan,
+            rank_levels: c.shop.pools.rank_levels,
             merge_levels: c.shop.pools.same_name_levels,
             merge_max: c.shop.pools.same_name_max_stacks,
             awake_mult: c.shop.pools.awake_pv_mult,
