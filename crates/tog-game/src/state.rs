@@ -20,9 +20,12 @@ use tog_core::PowerModel;
 use tog_core::combat::{Battle, BattleEvent, BattleResult, BoardPos, Side, Unit};
 use tog_core::run::{Outcome, WaveSpec};
 
-use crate::board::{BoardShape, GOD_BASE_SCALE, GodRoot, March, Roster};
+use crate::board::{BoardShape, GOD_BASE_SCALE, GodEntry, GodRoot, March, Roster};
 use crate::ctx::{Sources, Table};
 use crate::data::GameData;
+use crate::gear::GearPool;
+use crate::pilot::Pilot;
+use crate::run::Session;
 
 /// 单局的大阶段。
 #[derive(States, Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -532,6 +535,46 @@ fn layered_stats(base: tog_core::combat::Stats, l: &StatLayers<'_>) -> tog_core:
     let mut stats = stats;
     l.talent.apply(&mut stats, l.is_front);
     stats
+}
+
+/// 整备期给检查面板用的属性预览。**必须与 [`begin_battle`] 走同一条链**——
+/// 面板上显示的攻防血若与开战后真正装配出来的数不同，玩家会照着面板
+/// 做决策，然后在战斗里得到一个说不通的结果。这属于"量的和玩的
+/// 是两个游戏"，`docs/18` 记过三次同型偏差，不能再加第四次。
+///
+/// 唯一刻意的区别：这里不取 `god_pv`（那是逐人分摊后的战力），
+/// 而是取**该原型的基准向量** `proto.stats(100)`。理由：尚未开战时，
+/// 一尊神分到多少 PV 取决于最终阵容（人数、共鸣），面板若显示一个
+/// 随别人上阵而跳动的数字，玩家没法比较两张牌。基准向量是配平锚点，
+/// 稳定、可对照——卡面说"这是谁"，面板说"它裸体时什么形状"。
+///
+/// 装备 / 觉醒 / 天赋这三道照旧生效：它们是已经落到这尊神身上的、确定的东西。
+#[must_use]
+pub(crate) fn preview_stats(
+    god: &GodEntry,
+    data: &crate::data::GameData,
+    shape: &crate::board::BoardShape,
+    gear: &GearPool,
+    session: &Session,
+    pilot: &Pilot,
+) -> Option<tog_core::combat::Stats> {
+    let model = data.config.combat.prototype_model(god.proto)?;
+    let standing = gear.white_for_god(god.id);
+    let talent = pilot.talent_bonus(&data.config);
+    let front_rows = shape.rows_per_side() / 2;
+    Some(layered_stats(
+        model.stats(100.0),
+        &StatLayers {
+            art: god.art,
+            kind: model.kind(),
+            carve_ratio: data.config.factions.arts.carve_ratio,
+            standing: &standing,
+            awake: god.awake,
+            awake_mult: session.awake_mult,
+            talent: &talent,
+            is_front: god.row < front_rows,
+        },
+    ))
 }
 
 /// 整备 → 交战：把**单局推进给出的那一波**造成一场战斗。

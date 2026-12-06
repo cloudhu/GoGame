@@ -37,6 +37,7 @@ mod forge;
 mod gear;
 mod hud;
 mod input_sim;
+mod inspect;
 mod menu;
 mod pilot;
 mod run;
@@ -122,6 +123,7 @@ fn main() -> AppExit {
             // 于是菜单永远不显示——而它不会报错）。
             menu::MenuPlugin,
             HudPlugin,
+            inspect::InspectPlugin,
             CardPlugin,
             DeployPlugin,
             GearPlugin,

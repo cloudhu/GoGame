@@ -204,9 +204,17 @@ fn panel_right(top: f32, width: f32, padding: f32) -> (Node, BackgroundColor, Bo
 #[derive(Component)]
 struct TalentRoot;
 
-/// 面板里的正文。
+/// 面板里的正文（标题 + 已拿列表）。
 #[derive(Component)]
 struct TalentBody;
+
+/// 三选一里的一行（可悬停查详情）。
+#[derive(Component)]
+struct TalentRow(usize);
+
+/// 天赋行的文字。文字 `Pickable::IGNORE`，命中的是行本体。
+#[derive(Component)]
+struct TalentRowText(usize);
 
 fn setup_talent_panel(mut commands: Commands) {
     commands
@@ -243,17 +251,52 @@ fn setup_talent_panel(mut commands: Commands) {
                 BorderColor::all(INK_HOT),
             ))
             .with_children(|panel| {
+                // 标题 + 三张可悬停的天赋行。三行各自是实体：
+                // 检查面板要回答"我悬停的是哪一张天赋"，整块 Text 做不到——
+                // 它只有一个实体，三行共用一个身份。
                 panel.spawn((Text::new(""), text_style(13.0, INK), TalentBody));
+                for i in 0..3 {
+                    panel
+                        .spawn((
+                            Node {
+                                width: Val::Percent(100.0),
+                                padding: UiRect::all(Val::Px(3.0)),
+                                border_radius: BorderRadius::all(Val::Px(4.0)),
+                                ..default()
+                            },
+                            BackgroundColor(Color::srgba(0.10, 0.12, 0.18, 0.75)),
+                            // 天赋面板里的行可拾取：悬停要看详情。
+                            // 面板本身 Full-Screen 遮挡由中间那块 panel 承担，
+                            // 这里只占三行，不会吃掉棋盘。
+                            Pickable::default(),
+                            TalentRow(i),
+                            crate::inspect::Inspectable(crate::inspect::Target::Talent(i)),
+                        ))
+                        .observe(crate::inspect::hover_in)
+                        .observe(crate::inspect::hover_out)
+                        .observe(crate::inspect::pin_click)
+                        .with_children(|r| {
+                            r.spawn((
+                                Text::new(""),
+                                text_style(12.0, INK),
+                                Pickable::IGNORE,
+                                TalentRowText(i),
+                            ));
+                        });
+                }
             });
         });
 }
 
 /// 有待选天赋就显示面板，选完就收起。
+#[allow(clippy::type_complexity)]
 fn refresh_talent_panel(
     pilot: Res<crate::pilot::Pilot>,
     data: Res<GameData>,
     mut root: Query<&mut Node, With<TalentRoot>>,
-    mut body: Query<&mut Text, With<TalentBody>>,
+    mut body: Query<&mut Text, (With<TalentBody>, Without<TalentRowText>)>,
+    mut rows: Query<(&TalentRow, &mut Node), (Without<TalentRowText>, Without<TalentRoot>)>,
+    mut labels: Query<(&TalentRowText, &mut Text), (Without<TalentBody>, Without<TalentRoot>)>,
 ) {
     let want = if pilot.has_pending_talent() {
         Display::Flex
@@ -270,11 +313,18 @@ fn refresh_talent_panel(
     };
 
     let mut text = format!(
-        "【升级 · Lv{} · {}档】按 1 / 2 / 3 选一张\n",
+        "【升级 · Lv{} · {}档】按 1 / 2 / 3 选一张 · 悬停看详情",
         offer.level,
         offer.tier.name()
     );
-    for (i, id) in offer.ids.iter().enumerate() {
+
+    // 三张卡各自的文字写进独立行节点；检查面板靠 TalentRow(i) 认身份。
+    for (row, mut node) in &mut rows {
+        let Some(id) = offer.ids.get(row.0) else {
+            node.display = Display::None;
+            continue;
+        };
+        node.display = Display::Flex;
         let Some(t) = data.config.pilot.talents.items.iter().find(|t| &t.id == id) else {
             continue;
         };
@@ -284,16 +334,16 @@ fn refresh_talent_panel(
         let mark = if t.status == tog_config::pilot::TalentStatus::Live {
             ""
         } else {
-            "（未实装 · 本局不生效）"
+            "（未实装）"
         };
-        text.push_str(&format!(
-            "\n  {}　{}{}\n      {}\n",
-            i + 1,
-            t.name,
-            mark,
-            t.desc
-        ));
+        let label = format!("{}　{}{}　— {}", row.0 + 1, t.name, mark, t.desc);
+        for (slot, mut label_text) in &mut labels {
+            if slot.0 == row.0 && label_text.0 != label {
+                label_text.0 = label.clone();
+            }
+        }
     }
+
     if !pilot.taken.is_empty() {
         let names: Vec<&str> = pilot
             .taken

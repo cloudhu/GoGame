@@ -76,12 +76,17 @@ impl Plugin for UnitPlatePlugin {
 
 /// 牌层的根。铺满屏幕，**完全不拦点击**——它压在棋盘上方，
 /// 一旦可拾取，玩家点格子布阵会点在牌上。
+///
+/// 但**单块牌本体**是可拾取的（`spawn_plate` 里挂 `Pickable`）：
+/// 它只有 88×34px、钉在单位头顶上方，不覆盖任何格子。
+/// 点它是"查看这尊神的属性"，点下面的格子仍是布阵/撤下——
+/// 两者落点不同，picking 的优先级因此不会把布阵吃掉。
 #[derive(Component)]
 struct PlateLayer;
 
 /// 一块单位牌。
 #[derive(Component)]
-struct UnitPlate {
+pub(crate) struct UnitPlate {
     /// 对应 `GodEntry::id`。
     id: u32,
     /// 已经写进 UI 的整行文本（名字 + 等级 + 合成进度）。变了才重写——
@@ -126,7 +131,7 @@ fn setup_layer(mut commands: Commands) {
 
 /// 建一块牌：一行文本 + 两条条。
 fn spawn_plate(commands: &mut Commands, layer: Entity, god_id: u32, label: &str) {
-    commands
+    let plate_e = commands
         .spawn((
             UnitPlate {
                 id: god_id,
@@ -144,7 +149,9 @@ fn spawn_plate(commands: &mut Commands, layer: Entity, god_id: u32, label: &str)
                 row_gap: Val::Px(2.0),
                 ..default()
             },
-            Pickable::IGNORE,
+            // 单块牌可拾取：点它查看属性。层根与所有子节点仍 IGNORE，
+            // 所以命中的永远是牌本体，不会是它肚子里的文字或血条。
+            Pickable::default(),
             ChildOf(layer),
         ))
         .with_children(|plate| {
@@ -206,7 +213,10 @@ fn spawn_plate(commands: &mut Commands, layer: Entity, god_id: u32, label: &str)
                         Pickable::IGNORE,
                     ));
                 });
-        });
+        })
+        .id();
+    let mut plate_cmd = commands.entity(plate_e);
+    crate::inspect::attach(&mut plate_cmd, crate::inspect::Target::God(god_id));
 }
 
 /// 屏幕与图层：把世界坐标换算成屏幕坐标要用的三样。

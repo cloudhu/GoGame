@@ -2104,6 +2104,10 @@ fn fill_hand(commands: &mut Commands, root: Entity, hand: &Hand, selected: Optio
             .observe(start_drag)
             .observe(update_drag)
             .observe(end_drag);
+        crate::inspect::attach(
+            &mut commands.entity(card_e),
+            crate::inspect::Target::Hand(slot),
+        );
         shown += 1;
     }
 }
@@ -2124,6 +2128,10 @@ fn fill_shop(commands: &mut Commands, row: Entity, shop: &Shop, stamina: &Stamin
                     false,
                 );
                 commands.entity(card_e).insert(ChildOf(row));
+                crate::inspect::attach(
+                    &mut commands.entity(card_e),
+                    crate::inspect::Target::Offer(i),
+                );
             }
             None => {
                 // 买走的位留着不塌缩：位置固定，玩家才不会觉得"刷新后牌跳了位"。

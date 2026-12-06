@@ -58,6 +58,8 @@ enum Step {
     ToCard,
     /// 移到某个己方格的中心（屏幕坐标由相机投影现场算）。
     ToCell(u8, u8),
+    /// 移到最左一尊上阵英雄的头顶牌中心（查属性）。
+    ToPlate,
     /// 移到右下「开战」按钮的中心。
     ///
     /// 按钮的位置是布局算出来的，脚本里没法写死——而且它必须由 UI 自己给出，
@@ -76,6 +78,7 @@ impl Step {
         match self {
             Step::ToCard => "ToCard".to_string(),
             Step::ToCell(r, c) => format!("ToCell({r},{c})"),
+            Step::ToPlate => "ToPlate".to_string(),
             Step::ToBattle => "ToBattle".to_string(),
             Step::Press => "Press".to_string(),
             Step::Release => "Release".to_string(),
@@ -98,6 +101,8 @@ enum Aim {
     Card,
     /// 己方格。
     Tile,
+    /// 上阵英雄头顶牌。
+    Plate,
     /// 开战按钮。
     Button,
 }
@@ -377,6 +382,23 @@ fn script(mode: &str) -> Vec<Step> {
             acts.extend([Step::ToCard]);
             acts.extend(click());
         }
+        // 属性面板：悬停预览 → 点击钉住 → 移开。
+        // 若钉住失效，移开后日志会打出"收起"——一眼就能判出来。
+        "inspect" => {
+            acts.extend([Step::ToCard, Step::Wait, Step::Wait]);
+            acts.extend(click());
+            acts.extend([Step::ToBattle, Step::Wait, Step::Wait]);
+        }
+        // 上阵英雄的检查面板：先布一尊，再悬停它的头顶牌。
+        "inspect_god" => {
+            acts.extend([Step::ToCard]);
+            acts.extend(click());
+            acts.extend([Step::ToCell(FIRST_SEAT.0, FIRST_SEAT.1)]);
+            acts.extend(click());
+            acts.extend([Step::ToPlate, Step::Wait, Step::Wait]);
+            acts.extend(click());
+            acts.extend([Step::ToBattle, Step::Wait, Step::Wait]);
+        }
         // 觉醒：局面已被 `prime_awake` 预置成"差一张"，只差最后一下双击。
         "awake" => {
             acts.extend([Step::ToCard, Step::Wait]);
@@ -391,7 +413,9 @@ fn script(mode: &str) -> Vec<Step> {
             acts.extend(double_click());
         }
         other => {
-            panic!("未知的 TOG_SIM_INPUT={other}（deploy/click/drag/merge/select/awake/full）")
+            panic!(
+                "未知的 TOG_SIM_INPUT={other}（deploy/click/drag/merge/select/awake/full/inspect）"
+            )
         }
     }
     acts
@@ -428,6 +452,8 @@ struct SimScreen<'w, 's> {
     cards: Query<'w, 's, (&'static ComputedNode, &'static UiGlobalTransform), With<HandSlot>>,
     /// 己方格（点哪一格）。
     tiles: Query<'w, 's, Entity, With<crate::board::CellTile>>,
+    /// 上阵英雄头顶牌（查属性）。
+    plates: Query<'w, 's, &'static UiGlobalTransform, With<crate::unit_plate::UnitPlate>>,
     /// 开战按钮。
     battle_button: Query<'w, 's, &'static UiGlobalTransform, With<crate::hud::BattleButton>>,
     /// 当前悬停命中（判断"上一次点击是否已经生效"）。
@@ -449,6 +475,7 @@ fn drive(
         targets,
         cards,
         tiles,
+        plates,
         battle_button,
         hover,
     } = screen;
@@ -506,6 +533,10 @@ fn drive(
             // 满员：人数不变，**而且真的生成了警告提示**。
             // 只验人数的话，"被静默吞掉"也会通过——上一版就是这么坏的。
             "full" => after == before && rules.toast.warn && rules.toast.ttl > 0.0,
+            // 面板：点卡只是钉住，不该把牌打出去。真正的"面板没被移开收掉"
+            // 由 inspect 模块的 ▶ 日志判定（钉住后移开不应出现"收起"）。
+            "inspect" => after == before,
+            "inspect_god" => after == before + 1 && seated,
             _ => false,
         };
         println!(
@@ -557,6 +588,7 @@ fn drive(
         Aim::Any => !hits.is_empty(),
         Aim::Card => hits.iter().any(|e| cards.contains(*e)),
         Aim::Tile => hits.iter().any(|e| tiles.contains(*e)),
+        Aim::Plate => hits.iter().any(|e| plates.contains(*e)),
         Aim::Button => hits.iter().any(|e| battle_button.contains(*e)),
     };
     if matches!(act, Step::Press) && !on_target {
@@ -585,6 +617,10 @@ fn drive(
                 camera.world_to_viewport(cam_transform, seat).ok()
             })
         }
+        Step::ToPlate => plates
+            .iter()
+            .map(|t| t.translation)
+            .min_by(|a, b| a.x.total_cmp(&b.x)),
         Step::ToBattle => battle_button.iter().next().map(|t| t.translation),
         Step::Press | Step::Release | Step::Wait => Some(sim.last),
     };
@@ -601,12 +637,13 @@ fn drive(
     match act {
         Step::ToCard => sim.aim = Aim::Card,
         Step::ToCell(..) => sim.aim = Aim::Tile,
+        Step::ToPlate => sim.aim = Aim::Plate,
         Step::ToBattle => sim.aim = Aim::Button,
         Step::Press | Step::Release | Step::Wait => {}
     }
 
     let action = match act {
-        Step::ToCard | Step::ToCell(..) | Step::ToBattle => PointerAction::Move {
+        Step::ToCard | Step::ToCell(..) | Step::ToPlate | Step::ToBattle => PointerAction::Move {
             delta: position - sim.last,
         },
         Step::Press => PointerAction::Press(PointerButton::Primary),
@@ -616,10 +653,18 @@ fn drive(
 
     // 脚本第一步的位置确定之后记一次基线：这时预置已经做完，
     // 而玩家的一次手势都还没发生。
-    if sim.baseline.is_none() && matches!(act, Step::ToCard | Step::ToCell(..) | Step::ToBattle) {
+    if sim.baseline.is_none()
+        && matches!(
+            act,
+            Step::ToCard | Step::ToCell(..) | Step::ToPlate | Step::ToBattle
+        )
+    {
         sim.baseline = Some(rules.roster.gods.len());
     }
-    if matches!(act, Step::ToCard | Step::ToCell(..) | Step::ToBattle) {
+    if matches!(
+        act,
+        Step::ToCard | Step::ToCell(..) | Step::ToPlate | Step::ToBattle
+    ) {
         sim.last = position;
     }
 
