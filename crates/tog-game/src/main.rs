@@ -24,6 +24,8 @@
 //! - [`pilot`]：棋手 1–6 级、人口上限、天赋记录（等级的唯一来源）
 //! - [`data`]：配置加载与规则参数包
 //! - [`state`]：`AppState` + `TurnPhase` 双层状态机、战斗推进、战报缓冲
+//! - [`route`]：三幕十五位次的地图——走哪条路，以及那一段装什么波次
+//! - [`settle`]：战后结算与结局结算两屏
 //! - [`hud`]：把等级 / 倍率 / 档位 / 战报搬上屏幕
 //! - [`unit_plate`]：每个上阵单位头顶的名称 / 等级 / 血条 / 蓝条
 
@@ -32,6 +34,7 @@ mod cards;
 mod ctx;
 mod data;
 mod deploy;
+mod enemy_preview;
 mod flags;
 mod forge;
 mod gear;
@@ -40,10 +43,13 @@ mod input_sim;
 mod inspect;
 mod menu;
 mod pilot;
+mod route;
 mod run;
 mod sale;
+mod settle;
 mod state;
 mod unit_plate;
+mod vfx;
 
 use bevy::camera::Hdr;
 use bevy::post_process::bloom::Bloom;
@@ -116,8 +122,17 @@ fn main() -> AppExit {
             BoardPlugin,
             // 单局推进要早于流程：它建的是 `Session`，而 `begin_battle`
             // 第一件事就是读当前该打哪一波。
+            //
+            // 它同时要 `Route`：开局只装第一站，其余十一站由玩家在图上选。
+            // `RoutePlugin` 因此排在它前面——`init_resource::<Route>` 是
+            // **构建期**插的，排在后面也能用，但那样"谁先谁后"就成了
+            // 一条隐含依赖，而不是读一眼注册顺序就能确认的事。
+            route::RoutePlugin,
             run::RunPlugin,
             FlowPlugin,
+            // 结算屏排在流程之后：它两个系统的运行条件都读 `State<AppState>`，
+            // 而那个资源是 `FlowPlugin` 的 `init_state` 插的。
+            settle::SettlePlugin,
             // 菜单排在 `FlowPlugin` 之后：`init_state::<AppState>()` 在那里，
             // 而菜单的 `Startup` 要读 `State<AppState>` 定初始显隐。
             // 顺序反了的话，读的是一个还不存在的资源（Bevy 会跳过整个系统，
@@ -133,7 +148,15 @@ fn main() -> AppExit {
             // `auto_equip` 排在同一帧的 `SimSet::Equip`——顺序由 `SimSet` 决定，
             // 插件注册先后不影响。放在这里只是为了读起来"先有装备、再谈铸造"。
             ForgePlugin,
+        ))
+        // 插件元组上限 16 个，多出来的单独挂一批。顺序仍是运行期注册顺序。
+        .add_plugins((
+            // 单位牌与特效都只画"场上有什么"，不参与任何推进判定，
+            // 所以挪到这批不影响别的插件。两者的先后仍然固定：
+            // 它们都在 Update 末尾写 UI / 3D 变换，顺序不定的话
+            // "飘字压在血条上还是下面"会变成随机的。
             unit_plate::UnitPlatePlugin,
+            vfx::VfxPlugin,
             // 开发期指针模拟：只在 `TOG_SIM_INPUT` 存在时生效，
             // 用来把"双击 / 拖拽出牌"跑成一条可复现的日志。
             input_sim::InputSimPlugin,

@@ -1,4 +1,14 @@
-//! 单位牌：浮在每个上阵单位头顶的名称、等级、血条、蓝条。
+//! 单位牌：浮在**双方**每个上阵单位头顶的名称、等级、觉醒状态、血条、蓝条。
+//!
+//! # 敌方为什么也要牌
+//! 整备期让玩家看见敌人之后，属性面板回答的是"这尊有多强"，
+//! 却回答不了"它还剩多少血、下一刀会不会出手"。战斗里没有牌，
+//! 玩家只能看着六尊灰紫色模型互相消失——谁残血、谁的行动条快满了，
+//! 全靠猜。所以敌方挂同一套牌：名称与等级取 [`EnemyPreview`]，
+//! 血量与行动条取 `BattleSession::bars_of`。
+//!
+//! 名字色用褪色玫瑰灰而不是白：敌我识别的第一眼信号必须还在，
+//! 而牌本身不该成为第二个色环。
 //!
 //! # 为什么用 UI 节点，而不是 3D 里的 `Text2d`
 //! 相机是 48° 俯视 + 50° 广角（`main.rs::setup_camera`）。把字放进世界空间，
@@ -8,20 +18,21 @@
 //!
 //! # 为什么每帧都投影，而不是挂在单位下面
 //! UI 节点必须挂在 UI 树上（父节点也得是 UI），挂不到 3D 实体下面。
-//! 所以位置每帧由 `world_to_viewport` 算一次。6 个单位的开销可以忽略，
+//! 所以位置每帧由 `world_to_viewport` 算一次。6+3 个单位的开销可以忽略，
 //! 而"把世界坐标抄成 UI 坐标"这件事只此一处——多一个地方抄，就多一个地方会忘。
 //!
 //! # 蓝条是什么
 //! 接的是 `Unit::atb`（行动条 0..100）：这个游戏里唯一一条"正在积累、
 //! 满了就出手"的资源。技能系统落地后如果引入真正的法力，改的是
-//! `BattleSession::player_bars` 的数据来源，本模块一行都不用动。
+//! `BattleSession::bars_of` 的数据来源，本模块一行都不用动。
 
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use bevy::transform::TransformSystems;
 use bevy::window::PrimaryWindow;
 
-use crate::board::{GodEntry, GodRoot, Roster};
+use crate::board::{GodRoot, Roster};
+use crate::enemy_preview::{EnemyMarker, EnemyPreview};
 use crate::hud::{INK, text_style};
 use crate::state::BattleSession;
 
@@ -56,6 +67,20 @@ const ATB_COLOR: Color = Color::srgb(0.32, 0.68, 0.98);
 /// 玩家扫一眼棋盘就知道哪一尊是金身。
 const AWAKE_INK: Color = Color::srgb(1.00, 0.93, 0.62);
 
+/// 敌方的名字色：褪色的玫瑰灰。
+///
+/// 不用纯白：六尊白字牌飘在两半场，敌我识别只剩下模型颜色一个信号，
+/// 而模型在俯视 + 缩放下本来就小。名字色是**第二个**信号，
+/// 它必须一眼就把两半场分开。饱和度低也是有意的——敌方不该抢饱和度，
+/// 那是己方的识别规则（见 `enemy_preview` 的配色注释）。
+const ENEMY_INK: Color = Color::srgb(0.80, 0.64, 0.64);
+
+/// 敌方的金身色：余烬金。
+///
+/// 比己方的白金暗一档并且偏橙：两边的 BOSS/觉醒单位要能各自被认出来，
+/// 而不是"两尊都发金光，分不清是谁家的"。
+const ENEMY_AWAKE_INK: Color = Color::srgb(0.96, 0.72, 0.46);
+
 /// 条槽底色。
 ///
 /// 不能太暗：槽是"满值"的参照物，槽看不见，玩家就不知道血还剩多少——
@@ -84,12 +109,48 @@ impl Plugin for UnitPlatePlugin {
 #[derive(Component)]
 struct PlateLayer;
 
+/// 牌属于哪一边。决定这行字去哪儿查数据、用什么颜色。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PlateSide {
+    Player,
+    Enemy,
+}
+
+/// 一尊单位在当前棋盘上的身份。
+///
+/// 单靠 `id` 其实也够（玩家 1..=6、敌方 100..=102 不重叠），但把边带上，
+/// "名字去哪里查""这行字用什么色"这两件由边决定的事就不用每个调用点
+/// 各自再写一遍 match——漏掉一处的症状是"敌方牌短暂显示成我方名字"。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct PlateKey {
+    pub side: PlateSide,
+    pub id: u32,
+}
+
+impl PlateKey {
+    /// 己方第 `id` 尊（`GodEntry::id`）。
+    fn player(id: u32) -> Self {
+        Self {
+            side: PlateSide::Player,
+            id,
+        }
+    }
+
+    /// 敌方第 `id` 尊（`EnemyUnit::id`）。
+    fn enemy(id: u32) -> Self {
+        Self {
+            side: PlateSide::Enemy,
+            id,
+        }
+    }
+}
+
 /// 一块单位牌。
 #[derive(Component)]
 pub(crate) struct UnitPlate {
-    /// 对应 `GodEntry::id`。
-    id: u32,
-    /// 已经写进 UI 的整行文本（名字 + 等级 + 合成进度）。变了才重写——
+    /// 对应 `GodEntry::id` 或 `EnemyUnit::id`。
+    key: PlateKey,
+    /// 已经写进 UI 的整行文本（名字 + 等级 + 觉醒/合成进度）。变了才重写——
     /// 每帧重写会触发整段文本重排。
     ///
     /// 存整串而不是只存等级：觉醒与合成进度都会改这一行，
@@ -101,18 +162,18 @@ pub(crate) struct UnitPlate {
     shown_atb: f32,
 }
 
-/// 血条填充节点。存 id 是为了把"哪个单位的条"这件事写进组件，
+/// 血条填充节点。存 key 是为了把"哪个单位的条"这件事写进组件，
 /// 而不是靠父子层级去猜——层级一改，猜法就错。
 #[derive(Component)]
-struct PlateHp(u32);
+struct PlateHp(PlateKey);
 
 /// 蓝条填充节点。
 #[derive(Component)]
-struct PlateAtb(u32);
+struct PlateAtb(PlateKey);
 
 /// 名称 + 等级文本。
 #[derive(Component)]
-struct PlateLabel(u32);
+struct PlateLabel(PlateKey);
 
 fn setup_layer(mut commands: Commands) {
     commands.spawn((
@@ -129,13 +190,22 @@ fn setup_layer(mut commands: Commands) {
     ));
 }
 
+/// 牌上那一行字，连同它的颜色。
+///
+/// 把颜色和文本绑在一起返回，是因为两者都由同一个判断（觉醒与否 / 属于哪边）
+/// 决定。分开算就得在调用点再 match 一次边与觉醒，而那正是最容易漏改的地方。
+struct PlateFace {
+    text: String,
+    color: Color,
+}
+
 /// 建一块牌：一行文本 + 两条条。
-fn spawn_plate(commands: &mut Commands, layer: Entity, god_id: u32, label: &str) {
+fn spawn_plate(commands: &mut Commands, layer: Entity, key: PlateKey, face: &PlateFace) {
     let plate_e = commands
         .spawn((
             UnitPlate {
-                id: god_id,
-                shown_label: label.to_string(),
+                key,
+                shown_label: face.text.clone(),
                 shown_hp: f32::NAN,
                 shown_atb: f32::NAN,
             },
@@ -156,9 +226,9 @@ fn spawn_plate(commands: &mut Commands, layer: Entity, god_id: u32, label: &str)
         ))
         .with_children(|plate| {
             plate.spawn((
-                Text::new(label.to_string()),
-                text_style(11.0, INK),
-                PlateLabel(god_id),
+                Text::new(face.text.clone()),
+                text_style(11.0, face.color),
+                PlateLabel(key),
                 Pickable::IGNORE,
             ));
 
@@ -184,7 +254,7 @@ fn spawn_plate(commands: &mut Commands, layer: Entity, god_id: u32, label: &str)
                             ..default()
                         },
                         BackgroundColor(HP_COLOR),
-                        PlateHp(god_id),
+                        PlateHp(key),
                         Pickable::IGNORE,
                     ));
                 });
@@ -209,14 +279,18 @@ fn spawn_plate(commands: &mut Commands, layer: Entity, god_id: u32, label: &str)
                             ..default()
                         },
                         BackgroundColor(ATB_COLOR),
-                        PlateAtb(god_id),
+                        PlateAtb(key),
                         Pickable::IGNORE,
                     ));
                 });
         })
         .id();
-    let mut plate_cmd = commands.entity(plate_e);
-    crate::inspect::attach(&mut plate_cmd, crate::inspect::Target::God(god_id));
+    // 点牌查属性：两边走同一个 `Target`，只是敌我各自的编号空间。
+    let target = match key.side {
+        PlateSide::Player => crate::inspect::Target::God(key.id),
+        PlateSide::Enemy => crate::inspect::Target::Enemy(key.id),
+    };
+    crate::inspect::attach(&mut commands.entity(plate_e), target);
 }
 
 /// 屏幕与图层：把世界坐标换算成屏幕坐标要用的三样。
@@ -275,15 +349,35 @@ struct Plates<'w, 's> {
     >,
 }
 
+/// 牌面要读的三样数据，全是只读。
+///
+/// 收成一份不是为了少打字：三个来源（己方阵容 / 敌方预览 / 战斗会话）
+/// 恰好就是"这行字从哪儿来"的完整答案，放在一个结构里，
+/// 增删来源时不会漏掉某个调用点。
+#[derive(SystemParam)]
+struct Sources<'w> {
+    /// 己方阵容：名字 / 等级 / 觉醒 / 合成进度。
+    roster: Res<'w, Roster>,
+    /// 敌方阵容：名字 / 等级 / 金身。
+    preview: Res<'w, EnemyPreview>,
+    /// 当前战斗。整备期没有，此时血满、条空。
+    session: Option<Res<'w, BattleSession>>,
+}
+
 /// 每帧：增删牌、摆位置、写数值。
 fn sync_plates(
     mut commands: Commands,
-    roots: Query<(&GodRoot, &GlobalTransform)>,
-    roster: Res<Roster>,
-    session: Option<Res<BattleSession>>,
+    gods: Query<(&GodRoot, &GlobalTransform)>,
+    enemies: Query<(&EnemyMarker, &GlobalTransform)>,
+    sources: Sources,
     screen: Screen,
     plated: Plates,
 ) {
+    let Sources {
+        roster,
+        preview,
+        session,
+    } = sources;
     let Screen {
         cameras,
         windows,
@@ -304,41 +398,42 @@ fn sync_plates(
         .map(|w| w.size())
         .unwrap_or(Vec2::new(1280.0, 720.0));
 
-    // 单位的头顶位置。用 `scale` 推高度而不是写死一个数：
-    // 等级会放大模型（`apply_level_visuals` 最高 ×1.35），
-    // 写死的话高级单位的牌会插进它自己的头里。
-    let heads: Vec<(u32, Vec3)> = roots
-        .iter()
-        .filter_map(|(root, transform)| {
-            roster.find(root.id)?;
-            let lift = transform.scale().y * 1.45 + 0.12;
-            Some((root.id, transform.translation() + Vec3::Y * lift))
-        })
-        .collect();
+    // 双方的头顶位置。用 `scale` 推高度而不是写死一个数：等级会放大己方模型
+    // （`apply_level_visuals` 最高 ×1.35），写死的话高级单位的牌会插进它自己的头里。
+    // 敌方不随等级缩放，但仍走同一个公式——"两边牌一样高"本身就是要读的信息。
+    let lift = |t: &GlobalTransform| t.translation() + Vec3::Y * (t.scale().y * 1.45 + 0.12);
+    let mut heads: Vec<(PlateKey, Vec3)> =
+        Vec::with_capacity(roster.gods.len() + preview.units.len());
+    for (root, transform) in &gods {
+        // 只在 `Roster` 里认得的才算上阵：`GodRoot` 的 despawn 与 `Roster`
+        // 的移除不是同一帧，中间那一帧不该留一块写着旧名字的孤牌。
+        if roster.find(root.id).is_some() {
+            heads.push((PlateKey::player(root.id), lift(transform)));
+        }
+    }
+    for (mark, transform) in &enemies {
+        heads.push((PlateKey::enemy(mark.0), lift(transform)));
+    }
 
     // ① 已经不在棋盘上的单位 → 拆牌
     for (entity, plate, _, _) in &plates {
-        if !heads.iter().any(|(id, _)| *id == plate.id) {
+        if !heads.iter().any(|(key, _)| *key == plate.key) {
             commands.entity(entity).despawn();
         }
     }
 
     // ② 新单位 → 建牌
-    for (id, _) in &heads {
-        if plates.iter().any(|(_, plate, _, _)| plate.id == *id) {
+    for (key, _) in &heads {
+        if plates.iter().any(|(_, plate, _, _)| plate.key == *key) {
             continue;
         }
-        let label = roster
-            .find(*id)
-            .and_then(|slot| roster.gods.get(slot))
-            .map(label_of)
-            .unwrap_or_default();
-        spawn_plate(&mut commands, layer, *id, &label);
+        let face = face_of(*key, &roster, &preview);
+        spawn_plate(&mut commands, layer, *key, &face);
     }
 
     // ③ 摆位置 + 写数值
     for (_, mut plate, mut node, mut visibility) in &mut plates {
-        let Some((_, head)) = heads.iter().find(|(id, _)| *id == plate.id) else {
+        let Some((_, head)) = heads.iter().find(|(key, _)| *key == plate.key) else {
             continue;
         };
         let Ok(screen) = camera.world_to_viewport(cam_transform, *head) else {
@@ -358,32 +453,36 @@ fn sync_plates(
         // 而"牌压在头上"比"牌飘高一点"难看得多。
         node.top = Val::Px(screen.y - PLATE_H);
 
-        // 文本变了才写（名字 / 等级 / 合成进度三者任一都会变）。
-        let Some(god) = roster.find(plate.id).and_then(|slot| roster.gods.get(slot)) else {
-            continue;
-        };
-        let want = label_of(god);
-        if plate.shown_label != want {
-            plate.shown_label = want.clone();
+        // 文本变了才写（名字 / 等级 / 觉醒 / 合成进度任一都会变）。
+        let face = face_of(plate.key, &roster, &preview);
+        if plate.shown_label != face.text {
+            plate.shown_label = face.text.clone();
             for (label, mut t, mut color) in &mut labels {
-                if label.0 == plate.id {
-                    *t = Text::new(want.clone());
-                    color.0 = if god.awake { AWAKE_INK } else { INK };
+                if label.0 == plate.key {
+                    *t = Text::new(face.text.clone());
+                    color.0 = face.color;
                 }
             }
         }
 
         // 血量与行动条。整备阶段没有 `BattleSession`：血满、条空，
         // 那是"还没开打"的诚实状态——把蓝条画满会让玩家以为技能已就绪。
-        let (hp, atb) = session
-            .as_ref()
-            .and_then(|s| roster.find(plate.id).and_then(|slot| s.player_bars(slot)))
-            .unwrap_or((1.0, 0.0));
+        //
+        // 己方按 `Roster` 下标去查（`player_ids` 是显式映射），
+        // 敌方按战斗 id 直接查；两边最终都落到 `bars_of` 的同一条除法上。
+        let (hp, atb) = match (session.as_ref(), plate.key.side) {
+            (Some(s), PlateSide::Player) => roster
+                .find(plate.key.id)
+                .and_then(|slot| s.player_bars(slot)),
+            (Some(s), PlateSide::Enemy) => s.bars_of(plate.key.id),
+            _ => None,
+        }
+        .unwrap_or((1.0, 0.0));
 
         if !nearly(plate.shown_hp, hp) {
             plate.shown_hp = hp;
             for (fill, mut n) in &mut hp_fills {
-                if fill.0 == plate.id {
+                if fill.0 == plate.key {
                     n.width = Val::Percent(hp * 100.0);
                 }
             }
@@ -391,7 +490,7 @@ fn sync_plates(
         if !nearly(plate.shown_atb, atb) {
             plate.shown_atb = atb;
             for (fill, mut n) in &mut atb_fills {
-                if fill.0 == plate.id {
+                if fill.0 == plate.key {
                     n.width = Val::Percent(atb * 100.0);
                 }
             }
@@ -399,19 +498,71 @@ fn sync_plates(
     }
 }
 
-/// 一块牌上那一行字：`关胜 Lv138 ●●○`，觉醒后变成 `关胜 Lv138 ★`。
+/// 一尊单位头顶那行字。
+///
+/// 己方：`关胜 Lv138 ●●○`，觉醒后 `关胜 Lv138 ★`。
+/// 敌方：`帷幕守卫 Lv21 ☆`，本房 BOSS 则是 `★`。
+///
+/// # 敌方的觉醒为什么是二态
+/// 它没有"叠同名卡"这条路，给三格进度会暗示一个不存在的成长过程——
+/// 玩家会以为自己再打两张牌就能让它觉醒。所以只给 ☆/★ 两态，
+/// 而 ☆ 也是诚实的一列：扫一眼就知道"这尊没金身"。
+fn face_of(key: PlateKey, roster: &Roster, preview: &EnemyPreview) -> PlateFace {
+    match key.side {
+        PlateSide::Player => match roster.find(key.id).and_then(|slot| roster.gods.get(slot)) {
+            Some(god) => player_face(&god.name, god.level, god.awake, god.merges),
+            None => PlateFace {
+                text: format!("单位 #{}", key.id),
+                color: INK,
+            },
+        },
+        PlateSide::Enemy => match preview.find(key.id) {
+            Some(unit) => enemy_face(&unit.name, unit.level, unit.awake),
+            // 预览是本次波次的快照，模型却由它生成——两边理论上同生同灭。
+            // 真走到这里（重载配置 / 状态切换的空档），宁可显示编号也不让牌消失：
+            // 牌没了，玩家会以为这一尊已经被打死了。
+            None => PlateFace {
+                text: format!("敌兵 #{}", key.id),
+                color: ENEMY_INK,
+            },
+        },
+    }
+}
+
+/// 己方：名字 + 等级 + 三格合成进度（觉醒后换成 ★）。
 ///
 /// # 为什么进度用符号而不是第三条填充条
 /// 牌上已经有血条与行动条两条，再加一条就三条并排——在 34px 高、88px 宽的牌上，
 /// 三条填充互相稀释，谁都读不准。而且合成进度是**离散的三步**，
 /// 填充条是给连续量用的；三个圆点把"还差几次"直接写成了可数的形状。
-fn label_of(god: &GodEntry) -> String {
-    if god.awake {
-        return format!("{} Lv{} ★", god.name, god.level);
+fn player_face(name: &str, level: u16, awake: bool, merges: u8) -> PlateFace {
+    if awake {
+        return PlateFace {
+            text: format!("{name} Lv{level} ★"),
+            color: AWAKE_INK,
+        };
     }
-    let done = god.merges.min(3);
+    // 超过 3 次也只画三格：账本里可能有 4 次（觉醒后再记的那一张），
+    // 但牌上画四个点会撑破 88px 的宽度，而"觉醒"本来就用 ★ 表示了。
+    let done = merges.min(3);
     let pips: String = (0..3).map(|i| if i < done { '●' } else { '○' }).collect();
-    format!("{} Lv{} {}", god.name, god.level, pips)
+    PlateFace {
+        text: format!("{name} Lv{level} {pips}"),
+        color: INK,
+    }
+}
+
+/// 敌方：名字 + 等级 + 金身标记。
+fn enemy_face(name: &str, level: u16, awake: bool) -> PlateFace {
+    let (mark, color) = if awake {
+        ('★', ENEMY_AWAKE_INK)
+    } else {
+        ('☆', ENEMY_INK)
+    };
+    PlateFace {
+        text: format!("{name} Lv{level} {mark}"),
+        color,
+    }
 }
 
 /// 浮点比较：变化小于半个像素就不重写。
@@ -424,4 +575,74 @@ fn nearly(a: f32, b: f32) -> bool {
         return false;
     }
     (a - b).abs() < 0.005
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 己方未觉醒画三格合成进度() {
+        let face = player_face("关胜", 138, false, 1);
+        assert_eq!(face.text, "关胜 Lv138 ●○○");
+        assert_eq!(face.color, INK);
+    }
+
+    #[test]
+    fn 己方觉醒后换符号也换色() {
+        let face = player_face("关胜", 138, true, 3);
+        assert_eq!(face.text, "关胜 Lv138 ★");
+        assert_eq!(
+            face.color, AWAKE_INK,
+            "金身必须换色，只换符号扫一眼看不出来"
+        );
+    }
+
+    #[test]
+    fn 进度超过三格也只画三格() {
+        // 觉醒那一张会再记一次账，账本里可能出现 4；牌上画第四个点会撑破 88px。
+        assert_eq!(player_face("关胜", 90, false, 9).text, "关胜 Lv90 ●●●");
+    }
+
+    #[test]
+    fn 敌方未觉醒也留一个可读的星位() {
+        let face = enemy_face("帷幕守卫", 21, false);
+        assert_eq!(face.text, "帷幕守卫 Lv21 ☆");
+        assert_eq!(face.color, ENEMY_INK);
+    }
+
+    #[test]
+    fn 两边的金身要能分开() {
+        let boss = enemy_face("帷幕守卫", 21, true);
+        assert_eq!(boss.text, "帷幕守卫 Lv21 ★");
+        assert_eq!(boss.color, ENEMY_AWAKE_INK);
+        assert_ne!(
+            boss.color, AWAKE_INK,
+            "两边都用白金的话，扫一眼分不清是谁家的金身"
+        );
+    }
+
+    #[test]
+    fn 敌方名字色必须与己方不同() {
+        // 敌我识别的第一眼信号：己方饱和、敌方去色（与模型配色同一条规则）。
+        // 只守"不同且更暗"这一条，具体数值可以调。
+        assert_ne!(ENEMY_INK, INK);
+        let sum = |c: Color| {
+            let s = c.to_srgba();
+            s.red + s.green + s.blue
+        };
+        assert!(sum(ENEMY_INK) < sum(INK), "敌方名字不能比己方还亮");
+    }
+
+    #[test]
+    fn 预览缺失时敌方牌不消失() {
+        let roster = Roster::empty(6);
+        let preview = EnemyPreview::default();
+        let face = face_of(PlateKey::enemy(101), &roster, &preview);
+        assert_eq!(
+            face.text, "敌兵 #101",
+            "没有名字也要留一块牌——牌凭空消失会被读成\"这尊已经死了\""
+        );
+        assert_eq!(face.color, ENEMY_INK);
+    }
 }

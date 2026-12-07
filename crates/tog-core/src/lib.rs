@@ -39,9 +39,11 @@ pub mod gear;
 pub mod level;
 pub mod pilot;
 pub mod power;
+pub mod role;
 pub mod rules;
 pub mod run;
 pub mod shop;
+pub mod synergy;
 
 pub use arts::Art;
 pub use combat::{
@@ -55,6 +57,8 @@ pub use level::{
 };
 pub use pilot::{Draft, LevelUp, MAX_LEVEL, PilotError, PilotProgress};
 pub use power::PowerModel;
+pub use role::{BattleRole, Func, Reach};
 pub use rules::Rules;
 pub use run::{Outcome, RoomKind, Run, RunError, Step, WaveSpec, resonance_mult};
 pub use shop::{CardKind, Picked, PityCfg, PityStreak, Request, ShopTable, Source};
+pub use synergy::{SynergyEvent, SynergyRules, Tag, TagRule, TagSlot, TagStat, TagTarget, TagWhen};

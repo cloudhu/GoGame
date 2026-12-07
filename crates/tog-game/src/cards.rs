@@ -44,7 +44,7 @@ use crate::pilot::Pilot;
 use crate::run::Session;
 use crate::state::AppState;
 use tog_config::Config;
-use tog_config::combat::{DamageKindCfg, ProtoKeyCfg};
+use tog_config::combat::ProtoKeyCfg;
 use tog_config::shop::EffectKind;
 use tog_core::shop::{CardKind, PityCfg, PityStreak, Request, ShopTable, Source};
 
@@ -897,6 +897,16 @@ fn init_cards(mut commands: Commands, data: Res<GameData>, pilot: Res<crate::pil
                     god.proto
                 )
             });
+            // 卡面这一行给出**三条定位**（距离·伤害·功能），
+            // 而不是"战士 · 物理"：后者只说了伤害腿，
+            // 玩家读不到"它必须贴脸才能打"，也就没有布阵依据。
+            let role_line = tog_core::BattleRole::of(
+                proto.range,
+                god.damage
+                    .map_or_else(|| proto.damage.to_kind(), |d| d.to_kind()),
+                god.func.to_func(),
+            )
+            .label();
             pool.push(Card {
                 name: god.name.clone(),
                 pantheon_id: pantheon.id.clone(),
@@ -904,7 +914,7 @@ fn init_cards(mut commands: Commands, data: Res<GameData>, pilot: Res<crate::pil
                 pantheon_full: pantheon.full_name.clone(),
                 role: role_name(&god.role),
                 proto: god.proto,
-                proto_label: format!("{} · {}", god.proto.name(), damage_name(proto.damage)),
+                proto_label: role_line,
                 tag: tag.clone(),
                 note: god.note.clone(),
                 resonance: resonance.clone(),
@@ -1032,14 +1042,6 @@ fn role_name(role: &str) -> String {
         other => other,
     }
     .to_string()
-}
-
-/// 伤害类型 → 中文。
-fn damage_name(kind: DamageKindCfg) -> &'static str {
-    match kind {
-        DamageKindCfg::Physical => "物理",
-        DamageKindCfg::Magical => "法术",
-    }
 }
 
 /// 内容源：把卡池按阶位分桶，交给规则层去抽。

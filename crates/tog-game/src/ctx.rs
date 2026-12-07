@@ -46,6 +46,7 @@ use crate::forge::Forge;
 use crate::gear::GearPool;
 use crate::inspect::Inspector;
 use crate::pilot::Pilot;
+use crate::route::Route;
 use crate::run::Session;
 use crate::state::{AppState, BattleLog, BattleSession, TurnPhase};
 
@@ -108,6 +109,12 @@ pub struct Table<'w> {
     /// 牌池。只读，但它是"重开时要按它重建起手"的一部分，
     /// 归在这里比让每个调用方自己多带一个参数更省事。
     pub pool: Res<'w, CardPool>,
+    /// 地图路线：走过哪几位、下一位是哪一站。
+    ///
+    /// 与 `session` 同一个理由进这张清单：重开一局要把它退回第一站，
+    /// 而"清空清单"漏掉它的话，第二局会从上一局停下的那一站接着走——
+    /// 症状是第一站就被跳过去，而地图上还标着"已过"。
+    pub route: ResMut<'w, Route>,
 }
 
 /// 布阵执行器：把一张手牌落到格子上要用的全部东西。
@@ -177,4 +184,8 @@ pub struct HudWorld<'w> {
     pub battle: Option<Res<'w, BattleSession>>,
     /// 单局进度：计划装配之后才存在。
     pub run: Option<Res<'w, Session>>,
+    /// 敌方阵容情报：整备期就生成，开战时与战斗单位同源。
+    pub enemy_preview: Res<'w, crate::enemy_preview::EnemyPreview>,
+    /// 地图路线：顶栏那行进度与"血量/神火"要显示"走到第几站"。
+    pub route: Res<'w, Route>,
 }

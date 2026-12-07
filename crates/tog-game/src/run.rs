@@ -17,7 +17,7 @@
 use bevy::prelude::*;
 use tog_config::Config;
 use tog_config::run::RunPlan;
-use tog_core::run::{Outcome, WaveSpec};
+use tog_core::run::WaveSpec;
 use tog_core::{Run, rules::Rules};
 
 use crate::board::Roster;
@@ -30,6 +30,12 @@ pub struct Session {
     pub run: Run,
     /// 装配好的波次序列。保留它是因为重开一局要重新建 `Run`，
     /// 而重建只该复用同一份序列——重新装配会让"重开"变成"换一局"。
+    ///
+    /// # 2026-12-07 之后它不再是"实况"
+    ///
+    /// 地图上线后一局的形状由玩家选出来（[`crate::route`]），`plan` 退化成
+    /// **默认路线**的整局序列：重启一局不重新装配，量具拿它做基线。
+    /// 任何"这一局走到哪、装了几波"的问题都读 `run`，不读它。
     pub plan: RunPlan,
     /// 商店阶位每阶给的个人等级（`shop.ron` 的 `pools.rank_levels`）。
     pub rank_levels: u16,
@@ -67,36 +73,6 @@ impl Session {
     #[must_use]
     pub fn wave(&self) -> Option<&WaveSpec> {
         self.run.current()
-    }
-
-    /// 一句话描述当前进度：`幕一 · 房 1/5 · 第 2/3 波`。
-    ///
-    /// 幕由房号反推（1–5 / 6–10 / 11–15），不额外存一份 act：
-    /// 房号是唯一真相，再存一个 act 就有了第二个会漂移的来源。
-    #[must_use]
-    pub fn progress_label(&self) -> String {
-        let Some(w) = self.wave() else {
-            return match self.run.outcome() {
-                Outcome::Cleared => "已通关".to_string(),
-                Outcome::Defeated => format!(
-                    "止步 房 {} · 第 {} 波",
-                    self.last_room(),
-                    self.run.cleared_waves()
-                ),
-                Outcome::Playing => "—".to_string(),
-            };
-        };
-        let act = act_name(w.room);
-        let slot = (w.room.saturating_sub(1)) % 5 + 1;
-        format!("{act} · 房 {slot}/5 · 第 {}/{} 波", w.index, w.total)
-    }
-
-    /// 已结束的局里，最后打到哪一房。
-    fn last_room(&self) -> u8 {
-        self.plan
-            .waves
-            .get(self.run.cleared_waves().saturating_sub(1))
-            .map_or(1, |w| w.room)
     }
 
     /// 整备阶段能看到的"下一波敌情"。
@@ -355,6 +331,86 @@ pub fn team_pv(roster: &Roster, rules: &Rules, config: &Config) -> f32 {
     god_pv(roster, rules, config).iter().sum()
 }
 
+/// 一尊神带进战斗的词条。
+///
+/// # 两条来源
+///
+/// 1. **本命词条**：所属五行的本命（`FactionsFile::native_tag`）。
+///    这是"你是哪一行的人"，与卡面上「词条 X」那一行同源。
+/// 2. **相生词条**：Lv100 解锁第二槽（`Grades::tag_slots`），
+///    取**你所生那一行**的本命词条（金→水、水→木…，见 `generates`）。
+///
+/// 第二条是 2026-12-07 新增的：`dual_resonance` 表原本只有卡面显示、
+/// 没有战斗结算（`factions.ron` 里那五条"未接线"的说明）。把"相生"
+/// 落成"多一条词条"，它第一次有了可玩的手感——而且是**乘法**：
+/// 两行的链能接在一起，单行阵容接不上。
+///
+/// # 为什么在这里折，而不是存在 `God` 上
+///
+/// 词条槽数取决于等级（Lv100 解锁第二槽），而等级是**派生量**
+/// （`rgod.rs` 的口径：全队等级随香火变）。把结果存进 `God` 就得在
+/// 每次等级变化后重算一遍，而漏算一处的症状是"升到 100 级了但没有第二词条"，
+/// 不会报错。现算只花几次查表。
+#[must_use]
+pub fn god_def<'a>(config: &'a Config, name: &str) -> Option<&'a tog_config::factions::GodCfg> {
+    config
+        .factions
+        .pantheons
+        .iter()
+        .flat_map(|p| p.gods.iter())
+        .find(|g| g.name == name)
+}
+
+/// 一尊神带进战斗的词条。
+///
+/// 见上面的长注释。`GodEntry` 只带"上阵那一刻的镜像"（名字/原型/等级/阵位），
+/// 定位与词条这类**配置身份**按名字回查一次——名字在 108 名册里唯一，
+/// 而给 `GodEntry` 加字段会逼着十几处测试夹具一起改，
+/// 那些夹具与本机制毫无关系。
+#[must_use]
+pub fn god_tags(
+    god: &crate::board::GodEntry,
+    rules: &Rules,
+    config: &Config,
+) -> Vec<tog_core::TagSlot> {
+    let mut out = Vec::new();
+    let factions = &config.factions;
+    // `GodEntry` 带的是 `PantheonView`（id/名/色/中立），而 `native_tag`
+    // 要的是配置里的 `PantheonCfg`。按 id 回查一次：id 是稳定标识，
+    // 名字在改名册时可能变。
+    let Some(pantheon) = factions.pantheons.iter().find(|p| p.id == god.pantheon.id) else {
+        return out;
+    };
+    let Some(primary) = factions.native_tag(pantheon) else {
+        return out;
+    };
+    push_tag(&mut out, &primary.id, rules, config);
+    if rules.grades.tag_slots(god.level) >= 2
+        && let Some(next) = factions.generates(&god.pantheon.id)
+        && let Some(partner) = factions.pantheons.iter().find(|p| p.id == next)
+        && let Some(second) = factions.native_tag(partner)
+        && second.id != primary.id
+    {
+        push_tag(&mut out, &second.id, rules, config);
+    }
+    out
+}
+
+/// 把一条词条折成槽位。查不到（id 拼错、规则缺失）时**静默丢弃**：
+/// 配置校验已经在加载期拦过一遍，这里再 panic 只会把"少一条词条"
+/// 升级成"开战时闪退"，而归因信息只剩一行 backtrace。
+fn push_tag(out: &mut Vec<tog_core::TagSlot>, id: &str, rules: &Rules, config: &Config) {
+    let Some(cfg) = config.factions.tag(id) else {
+        return;
+    };
+    let Some(tag) = tog_config::factions::tag_of(id) else {
+        return;
+    };
+    if let Some(slot) = rules.synergy.slot(tag, cfg.max_stack) {
+        out.push(slot);
+    }
+}
+
 /// 五行羁绊的档位表，折成规则层要的 `(人数, 加成)`。
 ///
 /// 每次都现折而不是缓存：5 个元组的折算是纳秒级，而"缓存一份、配置改了忘更新"
@@ -404,15 +460,6 @@ pub fn resonance_label(roster: &Roster, config: &Config) -> String {
     format!("羁绊 {}", hits.join(" "))
 }
 
-/// 房号 → 幕名。
-fn act_name(room: u8) -> &'static str {
-    match room.saturating_sub(1) / 5 {
-        0 => "幕一",
-        1 => "幕二",
-        _ => "幕三",
-    }
-}
-
 /// 单局插件。
 pub struct RunPlugin;
 
@@ -423,36 +470,41 @@ impl Plugin for RunPlugin {
     }
 }
 
-/// 启动：装配**三幕 27 波**并建局。
+/// 启动：建一张地图、只装配第一站、建局。
 ///
-/// # 2026-12-03：从「只装幕一」改成 `full_run()`
+/// # 2026-12-03：从「只装幕一」改成 `full_run()`，2026-12-07 再改成「只装第一站」
 ///
-/// 这里原来调 `run_plan(1)`，理由写在 `docs/18 §6.7`：
-/// "`enemies.ron` 的完整 15 房曲线在幕间是一次跳变，而玩家侧唯一的成长是
-/// 香火买等级——按现有数值复算，全队拿满一局香火也追不上第 10 房的需求。
-/// 幕一（100 → 301）恰好是唯一能配平的一段"。
+/// 第一次改的理由记在 `docs/18 §6.7`：`enemies.ron` 的完整 15 房曲线在幕间
+/// 是一次跳变，而幕一（100 → 301）恰好是当时唯一能配平的一段。
+/// 那个判断依赖"玩家侧只有香火一条成长线"，装备线接通后它不再成立，
+/// 于是把三幕都装了进来。
 ///
-/// 那个判断当时是对的，因为当时玩家侧**确实**只有香火一条成长线。
-/// 但它依赖的前提在装备线接通后变了：量具（与实机同规则）现在能打到
-/// 房 13 第 2 波，幕二 BOSS（828 PV）烧一次神火即过。
+/// 第二次改的理由不同：三幕装了，但**一局的形状在开跑那一刻就定死了**——
+/// `full_run()` 把 27 波一次装完，玩家从来没有面对过一张图。
+/// 现在 [`crate::route::blank_run`] 只建一个空气的局，
+/// [`crate::route::resolve_first`] 装第一站，其余十一站由玩家在图上选。
 ///
-/// 也就是说"追不上"不再是数值事实，而是"当时缺一条成长线"的症状。
-/// 继续只装幕一，玩家会在打完房 5 BOSS 时看到"通关"，而地图还有 10 房——
-/// **不是难度挡住了玩家，是代码没把后面的房装进来**。这两者在玩家眼里
-/// 都是"游戏结束了"，但只有前者是设计。
+/// # 为什么 `plan` 还留着
 ///
-/// 现在装三幕。止步点由实测决定，不由这个函数决定。
+/// 它是**默认路线**的整局序列，两处还要用：重启一局时不能重新装配
+/// （那会让"重开可能换一局"），以及量具拿它做基线。
+/// 但产线的进度、波次、通关判定一律读 `run`——`plan` 不再被当成实况。
 fn init_session(
     mut commands: Commands,
     data: Res<GameData>,
     pilot: Res<crate::pilot::Pilot>,
     mut roster: ResMut<Roster>,
+    mut route: ResMut<crate::route::Route>,
 ) {
     let plan = data
         .config
         .full_run()
         .unwrap_or_else(|e| panic!("波次装配失败（检查 rooms.ron / enemies.ron）：{e}"));
-    let mut run = build_run(&plan, &data.rules);
+    // 地图从第一幕第一位次起。**先定路线再建局**：`blank_run` 要读
+    // `config.rooms.life.max`，而"第一条路装哪一段"由路线决定——
+    // 反过来的话，建出来的局会是一张没有波次的空图。
+    *route = crate::route::Route::start(&data.config);
+    let mut run = crate::route::blank_run(&plan, &data.config, &data.rules);
     // 棋手对神火上限的修正（穿越者 +1）在建局之后落进去。
     //
     // 为什么不改 `plan.flame_cap`：`plan` 是**这一局的地图**，它回答"这局有多难"；
@@ -464,6 +516,9 @@ fn init_session(
     if f1 != f0 {
         println!("棋手·{}：神火上限 {f0} → {f1}", pilot.name(&data.config));
     }
+    // 第一站装进来。三幕首位都是固定战斗房，所以开局**没有选择**可做——
+    // 玩家第一步是布阵，不是选路。装完指针就停在第二位，那也是地图第一次出现的地方。
+    let first = crate::route::resolve_first(&data.config, &mut run, &mut route);
     let pools = &data.config.shop.pools;
     let session = Session {
         run,
@@ -483,11 +538,13 @@ fn init_session(
     // 是最难被怀疑到的一类偏差：后面每一场都对得上。
     apply_levels(&mut roster, &session, &data.rules);
     println!(
-        "▶ 一局开始：{} 波（{} 房）· 起手香火 {} · 全队 +{} 级",
+        "▶ 一局开始：第 1 站 {} 波 · 三幕共 {} 波（{} 房）· 起手香火 {} · 全队 +{} 级· 棋手血 {}",
+        first,
         session.plan.len(),
         session.plan.rooms().len(),
         session.plan.start_faith,
-        session.run.level()
+        session.run.level(),
+        session.run.life()
     );
     // 香火是自动进度（非钱包），原理不说玩家就只会盯着数字发呆：
     // 打赢波次会给香火、什一税每波 extras、香火牌一次性 +800、满火添薪折香火；
@@ -500,10 +557,12 @@ fn init_session(
     commands.insert_resource(session);
 }
 
-/// 用同一份序列建一个新的 [`Run`]。
+/// 用**默认路线**的整局序列建一个新的 [`Run`]。只给夹具用。
 ///
-/// 神火**从 `plan` 里取**，不在这里另加参数：一局的起点规则
-/// （起手香火、起手神火）都写在装配产物上，建局函数只负责照抄。
+/// 产线不再走这里：一局的形状由玩家在地图上选出来（[`crate::route::blank_run`]），
+/// 整局一次装完等于"路线在开跑那一刻就定死了"——而那正是地图要修的那件事。
+/// 夹具还需要它：拿它当基线，才能钉住"逐位装配与整局装配一致"。
+#[cfg(test)]
 pub fn build_run(plan: &RunPlan, rules: &Rules) -> Run {
     Run::new(plan.waves.clone(), rules.xp, &rules.level, plan.start_faith)
         .unwrap_or_else(|e| panic!("建局失败：{e}"))

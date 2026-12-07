@@ -716,6 +716,10 @@ fn 每个原型的输出腿为正且没有装饰属性() {
         match p.damage {
             DamageKindCfg::Physical => assert_eq!(p.mag, 0.0, "物理原型的 mag 该是 0"),
             DamageKindCfg::Magical => assert_eq!(p.atk, 0.0, "法术原型的 atk 该是 0"),
+            // 真伤不进原型：它是逐人的身份（`factions.ron` 的 damage 覆盖）。
+            // 走到这里说明有人往 combat.ron 里加了一个真伤原型——
+            // 那会让整行二十多尊一起变真伤，而配置校验本该在加载期拦住。
+            DamageKindCfg::True => panic!("原型 {} 不应是真伤", p.key.name()),
         }
         assert!(
             p.max_hp > 0.0 && p.atk_speed > 0.0,

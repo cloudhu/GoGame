@@ -91,6 +91,15 @@ pub struct Step {
     pub level_before: u16,
     /// 结算后的全队等级。
     pub level_after: u16,
+    /// 结算后剩下的棋手血量。
+    ///
+    /// 血量的**扣减**不在这里做：挨多少伤是战斗结果（敌方剩多少血）的函数，
+    /// 而 `Run` 看不见 `Battle`。调用方先 [`Run::hurt`] 再 `settle`，
+    /// 这里只把结果读出来给界面。分成两步会多一个"忘了扣"的机会，
+    /// 所以结算单上那行伤害由 [`Step::damage`] 记着——两边对得上才发得出去。
+    pub life_left: u32,
+    /// 这一波扣掉了多少血（赢了恒为 0）。
+    pub damage: u32,
     /// 如果这一波打完了整房，返回那间的房号。
     ///
     /// **只在换房的那一刻为 `Some`**：表现层拿它决定"要不要弹一次房通关"，
@@ -178,11 +187,13 @@ pub enum EmberSpend {
 
 impl Step {
     /// 没推进时的空结果。用于"已经结束了还来结算"的幂等路径。
-    fn idle(level: u16, outcome: Outcome, flame_left: u8) -> Self {
+    fn idle(level: u16, outcome: Outcome, flame_left: u8, life_left: u32) -> Self {
         Self {
             faith_gained: 0,
             level_before: level,
             level_after: level,
+            life_left,
+            damage: 0,
             room_cleared: None,
             outcome,
             flame_left,
@@ -274,6 +285,42 @@ pub struct Run {
     /// 同一套阵容打同一个敌人只会得到同一个结果。`docs/09 §R4` 量过这件事，
     /// 结论是"敌人 −15%"才让神火真的成为容错资源。
     retry_stacks: u8,
+    /// 棋手血量（单局的命）。
+    ///
+    /// # 它与神火的分工
+    ///
+    /// 神火回答"重打这一波时敌人弱多少"，血量回答"这一局还能挨几下"。
+    /// 两者都归零才叫结束的旧口径（`life_max == 0`）仍然保留：
+    /// 那时神火归零即止步，与血量落地之前一字不差——量具与旧夹具靠这一条
+    /// 保持基线可比。开了血量的局（`life_max > 0`）里**只有血量能结束本局**，
+    /// 神火归零只是"再没有折扣重打了"，玩家可以硬着头皮再挨一次。
+    ///
+    /// 这不是两套规则，是同一句话的两种边界条件：**生命耗尽即止**。
+    /// 没开血量的局里，"生命"就是那几点神火。
+    life: u32,
+    /// 血量上限。0 = 这一局没开棋手血量（旧口径）。
+    life_max: u32,
+    /// 上一次 [`Run::hurt`] 扣了多少，等结算单读走。
+    ///
+    /// # 为什么需要一个"待读"字段
+    ///
+    /// 伤害不是血量的函数（`life_max - life` 是**累计**伤，不是这一下）。
+    /// 结算单要报的是"这一波受创 32"，而那一波受创多少只有调用方知道。
+    /// 让 `hurt` 顺手记下、`settle` 取走，比让表现层自己算第二遍可靠：
+    /// 表现层算的那一遍迟早会和实际扣减差一两点（钳到 0 那一支）。
+    pending_damage: u32,
+    /// 波次序列是否**还会继续延长**。
+    ///
+    /// # 为什么需要这个标记
+    ///
+    /// 地图选择落地之后，一局的波次不再在开跑时一次装完：玩家在分叉口选了
+    /// 哪条路，下一段的波次才被追加进来（[`Run::append`]）。
+    /// 于是"游标走到了序列末尾"不再等于"通关"——它只表示**这一段打完了**。
+    /// 没有这个标记，每打完一房都会被判成通关，而画面上会立刻弹结算。
+    ///
+    /// 默认 `false`：`full_run()` 装配出来的整局序列、以及所有旧夹具，
+    /// 走到底就是真的到底。
+    open: bool,
 }
 
 /// 每次重打让敌人少几个百分点（"神火庇佑"）。
@@ -302,13 +349,29 @@ impl Run {
         if waves.is_empty() {
             return Err(RunError::EmptyPlan);
         }
+        let mut me = Self::blank(xp, curve, start_faith)?;
+        me.waves = waves;
+        Ok(me)
+    }
+
+    /// 开一条**空路线**：一波都没有，等地图逐位追加（[`Run::append`]）。
+    ///
+    /// 地图落地之前，"一局"总是从一条完整的波次序列开始，于是"没有波次"
+    /// 只能是配置错误（[`RunError::EmptyPlan`]）。地图之后这成了一个
+    /// **合法开局**：玩家还没选第一站。两者分开成两个构造器，
+    /// 是为了让"空序列"在旧路径上仍然是错误——否则装配失败会静默变成
+    /// "一局零波、第一帧就通关"。
+    ///
+    /// # Errors
+    /// 等级区间非法时返回 [`RunError::InvalidLevelRange`]。
+    pub fn blank(xp: XpCurve, curve: &LevelCurve, start_faith: u64) -> Result<Self, RunError> {
         let range = curve.range();
         if range.min == 0 || range.max < range.min {
             return Err(RunError::InvalidLevelRange);
         }
         let level = bonus_for(&xp, start_faith, range.min, range.max);
         Ok(Self {
-            waves,
+            waves: Vec::new(),
             cursor: 0,
             outcome: Outcome::Playing,
             faith: start_faith,
@@ -322,6 +385,10 @@ impl Run {
             ignited: 0,
             faith_bonus_per_wave: 0,
             retry_stacks: 0,
+            life: 0,
+            life_max: 0,
+            pending_damage: 0,
+            open: false,
         })
     }
 
@@ -536,6 +603,102 @@ impl Run {
         self.retry_stacks
     }
 
+    /// 给这一局配上棋手血量（单局的命），满血起手。
+    ///
+    /// `max == 0` 是**哨兵**，不是"血量为零"：它表示"这一局没开血量"，
+    /// 与 [`Run::with_flame`] 的 0 同一条约定——旧夹具与量具不必改一个字，
+    /// 行为也与血量落地之前完全一致。
+    #[must_use]
+    pub fn with_life(mut self, max: u32) -> Self {
+        self.life_max = max;
+        self.life = max;
+        self
+    }
+
+    /// 剩余棋手血量。
+    #[must_use]
+    pub fn life(&self) -> u32 {
+        self.life
+    }
+
+    /// 血量上限。0 = 这一局没开血量。
+    #[must_use]
+    pub fn life_max(&self) -> u32 {
+        self.life_max
+    }
+
+    /// 挨一下：扣血并返回**实际**扣掉的量。
+    ///
+    /// # 为什么只扣血、不判结局
+    ///
+    /// 结局只有一个所有者：[`Run::settle`]。让 `hurt` 也写 `outcome` 的话，
+    /// "血尽"这件事会有两个写入点，而它们之间隔着一帧——界面可能先看到
+    /// `Defeated` 再看到 `retried`，或者反过来。
+    ///
+    /// 没开血量的局里它是恒等（返回 0）：否则一次误调用就能把一局
+    /// 打成"0/0 血"的怪状态。
+    pub fn hurt(&mut self, damage: u32) -> u32 {
+        if self.life_max == 0 || damage == 0 {
+            return 0;
+        }
+        let lost = damage.min(self.life);
+        self.life -= lost;
+        self.pending_damage = self.pending_damage.saturating_add(lost);
+        lost
+    }
+
+    /// 这一局是否**还会延长**波次序列（地图还没走完）。
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// 声明"序列还会延长"：游标走到末尾时不再判通关。
+    ///
+    /// 与 [`Run::append`] 一起构成地图路线那一侧的全部接口。分开写而不是
+    /// 由 `append` 顺手置位：先声明、后追加的顺序才能让"打完最后一波但还没
+    /// 选下一站"的那一帧不被误判成通关。
+    #[must_use]
+    pub fn with_open(mut self) -> Self {
+        self.open = true;
+        self
+    }
+
+    /// 把下一段波次接到序列尾部。返回追加了几波。
+    ///
+    /// # 为什么只许往后接
+    ///
+    /// 已打过的波次是**历史**：`cleared_waves()` 是它的计数，战报与等级都建在
+    /// 它上面。允许改写历史（`insert` / `truncate`）就等于允许"已得的香火
+    /// 与已打的波次对不上"，而那种不一致不会报错。地图只决定**未来**。
+    ///
+    /// 局已结束时追加无效：那是一局结束后还在地图上点了一下，
+    /// 而它不该复活一局。
+    pub fn append(&mut self, waves: Vec<WaveSpec>) -> usize {
+        if self.outcome != Outcome::Playing {
+            return 0;
+        }
+        let n = waves.len();
+        self.waves.extend(waves);
+        n
+    }
+
+    /// 由表现层封盘：路线走完了，这一局到此为止。
+    ///
+    /// # 为什么需要这个人手写的出口
+    ///
+    /// 可延长的局（[`Run::with_open`]）里，`settle` 永远不会自己判通关——
+    /// 它没法知道"后面还有没有路"。判定权归地图：地图知道三幕十五位次
+    /// 走完了没有。把这件事留在这里，是为了让"通关"仍然只有一条写路径。
+    ///
+    /// 已经结束的局改不了结局（`settle` 之后的幂等同一口径）。
+    pub fn close(&mut self, outcome: Outcome) {
+        if self.outcome != Outcome::Playing {
+            return;
+        }
+        self.outcome = outcome;
+    }
+
     /// 当前这一波**实际**的敌人战力（已按"神火庇佑"打折）。
     ///
     /// 表现层与战斗装配都该用这个数，而不是 `WaveSpec::enemy_pv`：
@@ -634,41 +797,43 @@ impl Run {
 
     /// 结算一波。
     ///
-    /// 输了**不一定结束**：还有神火就烧掉一点，退回本房第一波重打，
-    /// 等级、香火、装备都不动（`rooms.ron` 的 `retry_keeps_*`）。
-    /// 神火归零才是真正的止步——这一句是 `docs/01` 失败代价唯一的实现点。
+    /// # 输了会怎样
     ///
-    /// 为什么退回**本房第一波**而不是本波：一间房是一条难度曲线，
-    /// 重打最后一波等于"跳过了前三波"；而且重打时玩家多半已经补了牌，
-    /// 从房首重来才看得出"我这几分钟的准备有没有用"。
+    /// 分两层，两层都只在"还在打"的局里成立：
+    ///
+    /// 1. **命**（开了棋手血量时）：血量为 0 即止步。这不是在这里扣的——
+    ///    挨多少伤取决于敌方剩多少血，调用方先 [`Run::hurt`] 再结算。
+    /// 2. **容错**（神火）：有火就烧 1 点，退回本房第一波重打，敌人按
+    ///    [`Run::enemy_pv`] 的庇佑打折。**没火也能重打，只是没有折扣**——
+    ///    这时候玩家是拿血去换"再试一次"，而死不死由第 1 层回答。
+    ///
+    /// 没开血量的局（`life_max == 0`）走旧口径：神火归零即止步。
+    /// 两种口径是同一句话的两个边界——"生命耗尽即止"，只是没开血量时
+    /// 生命就是那几点神火。量具与历史夹具全靠这一支保持基线可比。
+    ///
+    /// # 为什么退回**本房第一波**而不是本波
+    ///
+    /// 一间房是一条难度曲线，重打最后一波等于"跳过了前三波"；而且重打时
+    /// 玩家多半已经补了牌，从房首重来才看得出"我这几分钟的准备有没有用"。
     ///
     /// 已结束的局再结算返回空结果，不会把结局改回去。
     pub fn settle(&mut self, won: bool) -> Step {
         let before = self.level;
+        // 待读伤害先取出来：赢了那一场不该把上一场的伤贴到结算单上。
+        let damage = core::mem::take(&mut self.pending_damage);
         if self.outcome != Outcome::Playing {
-            return Step::idle(before, self.outcome, self.flame);
+            return Step::idle(before, self.outcome, self.flame, self.life);
         }
         let Some(wave) = self.waves.get(self.cursor).copied() else {
-            self.outcome = Outcome::Cleared;
-            return Step::idle(before, self.outcome, self.flame);
+            // 序列见底。可延长的局（地图还没走完）里这里什么都不该发生：
+            // 结局由 `close` 写，不由"走到末尾"写。
+            if !self.open {
+                self.outcome = Outcome::Cleared;
+            }
+            return Step::idle(before, self.outcome, self.flame, self.life);
         };
         if !won {
-            if self.flame > 0 {
-                self.flame -= 1;
-                self.retry_stacks = self.retry_stacks.saturating_add(1);
-                self.cursor = self.room_start(self.cursor);
-                return Step {
-                    faith_gained: 0,
-                    level_before: before,
-                    level_after: before,
-                    room_cleared: None,
-                    outcome: Outcome::Playing,
-                    flame_left: self.flame,
-                    retried: true,
-                };
-            }
-            self.outcome = Outcome::Defeated;
-            return Step::idle(before, self.outcome, 0);
+            return self.settle_loss(before, damage);
         }
 
         // 赢了就恢复原难度：庇佑是"这一波打不过"的补偿，
@@ -682,6 +847,9 @@ impl Run {
         self.cursor += 1;
 
         let room_cleared = match self.waves.get(self.cursor) {
+            // 可延长的局：这一段打完了，但地图后面还有位次。
+            // 不判通关——那要等地走到最后一位（`Run::close`）。
+            None if self.open => Some(wave.room),
             // 最后一波：整局通关。
             None => {
                 self.outcome = Outcome::Cleared;
@@ -697,10 +865,67 @@ impl Run {
             faith_gained: gained,
             level_before: before,
             level_after: self.level,
+            life_left: self.life,
+            damage: 0,
             room_cleared,
             outcome: self.outcome,
             flame_left: self.flame,
             retried: false,
+        }
+    }
+
+    /// 失败分支：判命 → 烧火 → 退回房首。
+    ///
+    /// 拆成函数是因为它有**两个出口**（止步 / 重打），而两个出口的回答里
+    /// 各自要带上血量与神火的最新值。写在 `settle` 里会让那个函数变成
+    /// 三层的 `if`，而"哪一层判什么"正是这里唯一值得读清的东西。
+    fn settle_loss(&mut self, before: u16, damage: u32) -> Step {
+        // ① 命：开了血量的局，血尽即止。
+        if self.life_max > 0 && self.life == 0 {
+            self.outcome = Outcome::Defeated;
+            return Step {
+                faith_gained: 0,
+                level_before: before,
+                level_after: before,
+                life_left: 0,
+                damage,
+                room_cleared: None,
+                outcome: self.outcome,
+                flame_left: self.flame,
+                retried: false,
+            };
+        }
+        // ② 旧口径：没开血量的局，神火归零即止步。
+        if self.life_max == 0 && self.flame == 0 {
+            self.outcome = Outcome::Defeated;
+            return Step {
+                faith_gained: 0,
+                level_before: before,
+                level_after: before,
+                life_left: self.life,
+                damage,
+                room_cleared: None,
+                outcome: self.outcome,
+                flame_left: 0,
+                retried: false,
+            };
+        }
+        // ③ 还有命：烧一点火换庇佑（没火就不换，也就没有折扣），退回房首。
+        if self.flame > 0 {
+            self.flame -= 1;
+            self.retry_stacks = self.retry_stacks.saturating_add(1);
+        }
+        self.cursor = self.room_start(self.cursor);
+        Step {
+            faith_gained: 0,
+            level_before: before,
+            level_after: before,
+            life_left: self.life,
+            damage,
+            room_cleared: None,
+            outcome: Outcome::Playing,
+            flame_left: self.flame,
+            retried: true,
         }
     }
 
@@ -1020,6 +1245,132 @@ mod tests {
         assert_eq!(run.level(), level, "重打不改等级");
     }
 
+    /// 没开血量的局，`hurt` 是恒等：一次误调用不能把局打成 0/0 血。
+    ///
+    /// 这条守的是哨兵语义（`life_max == 0` = 没开血量）。若 `hurt` 照扣，
+    /// 量具里那些不关心血量的旧夹具会突然多出一条 `0/0` 的读数，
+    /// 而 `settle` 会按"血尽"判负——整条基线一夜之间全红。
+    #[test]
+    fn 没开血量的局挨打不扣血() {
+        let mut run = demo().with_flame(3);
+        assert_eq!(run.hurt(50), 0, "没开血量时挨打不该有损失");
+        assert_eq!(run.life(), 0);
+        assert_eq!(run.life_max(), 0);
+        let lost = run.settle(false);
+        assert!(lost.retried, "旧口径：有火就重打");
+        assert_eq!(lost.damage, 0, "血量没开，结算单上不该出现伤害");
+    }
+
+    /// 棋手血量是开血量之后**唯一**的止步判据。
+    ///
+    /// # 这条钉的是"两个时钟"那个坑
+    ///
+    /// 神火与血量都归零才结束的写法，会让玩家在"还有 60 血、火光了"时
+    /// 被一句"止步"赶出局——而界面上那管血还剩一大半。
+    /// 反过来（火没光、血光了还继续）会让死亡永远不落地。
+    /// 所以这里两边各打一次：血尽即止，火尽不止。
+    #[test]
+    fn 血尽是唯一止步判据() {
+        let mut run = demo().with_flame(1).with_life(100);
+        assert_eq!(run.life(), 100);
+
+        // 第一下：还有火，重打，血掉到 60。
+        run.hurt(40);
+        let a = run.settle(false);
+        assert!(a.retried);
+        assert_eq!((a.life_left, a.damage), (60, 40));
+        assert_eq!(run.flame(), 0, "神火照旧烧掉 1 点");
+
+        // 第二下：没火了，但还有 60 血 —— **仍然能重打**，只是不再打折。
+        run.hurt(40);
+        let b = run.settle(false);
+        assert!(b.retried, "神火归零不该结束一局：命还在");
+        assert_eq!(b.life_left, 20);
+        assert_eq!(run.retry_stacks(), 1, "没火就不再叠庇佑");
+        assert_eq!(
+            run.enemy_pv(),
+            Some(85),
+            "折扣停在最后一次烧火时的档位，不会自己往下掉"
+        );
+
+        // 第三下：血尽 —— 这时才止步，哪怕滴血不剩。
+        run.hurt(40);
+        let c = run.settle(false);
+        assert!(!c.retried);
+        assert_eq!(c.outcome, Outcome::Defeated);
+        assert_eq!(
+            c.damage, 20,
+            "这一下只扣掉了剩下的 20：钳到 0 的那一支，结算单必须报实数"
+        );
+        assert_eq!(c.life_left, 0);
+    }
+
+    /// 伤害不能打出负数：血量 20 时挨 40 只该扣 20。
+    ///
+    /// `u32` 上回绕会让一管 20 点的血变成四十多亿，
+    /// 而结算单上写着"受创 40"，两边一对就发现永远打不死。
+    #[test]
+    fn 挨打不会把血扣成负数() {
+        let mut run = demo().with_life(100);
+        run.hurt(80);
+        assert_eq!(run.hurt(80), 20, "实际只扣掉剩下的 20");
+        assert_eq!(run.life(), 0);
+    }
+
+    /// 可延长的局：一段打完不判通关，封盘才判。
+    ///
+    /// # 这条守的是地图接线最容易出的一处错
+    ///
+    /// 地图每一次选路只追加**一段**波次。没有 `open` 标记时，
+    /// `settle` 在游标走到末尾的那一刻会判 `Cleared`——于是每打完一房
+    /// 都会弹一次"通关"，而画面看起来像"这游戏只有一房"。
+    #[test]
+    fn 可延长的局一段打完不判通关() {
+        let mut run = Run::new(
+            vec![wave(1, 1, 2, 500), wave(1, 2, 2, 600)],
+            xp(),
+            &curve(),
+            0,
+        )
+        .expect("序列非空")
+        .with_open();
+        assert!(run.is_open());
+
+        let a = run.settle(true);
+        assert_eq!(a.outcome, Outcome::Playing, "同房还有下一波");
+        assert_eq!(a.room_cleared, None);
+
+        // 这一段见底：房清空，但这一局没结束。
+        let b = run.settle(true);
+        assert_eq!(b.room_cleared, Some(1));
+        assert_eq!(b.outcome, Outcome::Playing, "地图后面还有位次，不许判通关");
+        assert!(run.current().is_none(), "游标已经走到这一段末尾");
+
+        // 追加下一站：接着打，且游标从 0 开始数已清波数。
+        assert_eq!(run.cleared_waves(), 2);
+        run.append(vec![wave(2, 1, 1, 700)]);
+        assert_eq!(run.current().map(|w| w.room), Some(2), "追加的波次接得上");
+        let c = run.settle(true);
+        assert_eq!(c.outcome, Outcome::Playing, "开着的局永远不自己判通关");
+        assert_eq!(run.faith(), 500 + 600 + 700, "香火一路累加");
+
+        // 封盘才是通关。
+        run.close(Outcome::Cleared);
+        assert_eq!(run.outcome(), Outcome::Cleared);
+        assert!(run.current().is_none(), "结束的局没有当前波");
+    }
+
+    /// 结束的局不许再追加、也不许改结局。
+    #[test]
+    fn 结束的局不能被追加复活() {
+        let mut run = demo(); // 没开神火：第一下就止步
+        assert_eq!(run.settle(false).outcome, Outcome::Defeated);
+        assert_eq!(run.append(vec![wave(9, 1, 1, 900)]), 0, "死掉的局接不上路");
+        run.close(Outcome::Cleared);
+        assert_eq!(run.outcome(), Outcome::Defeated, "结局只有一条写路径");
+    }
+
+    /// 神火耗尽才止步（旧口径：没开棋手血量时）。
     #[test]
     fn 神火耗尽才止步() {
         let mut run = demo().with_flame(2);

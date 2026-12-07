@@ -803,6 +803,9 @@ pub fn price(
     let offense = match kind {
         DamageKind::Physical => GearStat::Atk,
         DamageKind::Magical => GearStat::Mag,
+        // 真实伤害的基数取 max(atk, mag)，切出量落到攻击上：
+        // 真伤原型的 `mag` 通常为 0（它是物理系的一种），落到法强等于没切。
+        DamageKind::True => GearStat::Atk,
     };
     match (when, burst) {
         (Trigger::EveryNthHit(n), Burst::HitMult(m)) if n > 0 && m > 0.0 => {

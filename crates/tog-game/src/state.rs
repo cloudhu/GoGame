@@ -16,11 +16,10 @@
 use bevy::prelude::*;
 use std::collections::VecDeque;
 use tog_config::party::{PartyFile, UnitSnap};
-use tog_core::PowerModel;
 use tog_core::combat::{Battle, BattleEvent, BattleResult, BoardPos, Side, Unit};
 use tog_core::run::{Outcome, WaveSpec};
 
-use crate::board::{BoardShape, GOD_BASE_SCALE, GodEntry, GodRoot, March, Roster};
+use crate::board::{BoardShape, GodEntry, GodRoot, March, Roster};
 use crate::ctx::{Sources, Table};
 use crate::data::GameData;
 use crate::gear::GearPool;
@@ -54,6 +53,15 @@ pub enum AppState {
     Battle,
     /// 结算：展示战果，等待确认。
     Reward,
+    /// 地图：这一房打完了，选下一条路。
+    ///
+    /// # 为什么它必须是一个独立状态而不是"结算页上的一个按钮"
+    ///
+    /// 地图要决定的是**下一段波次装什么**（[`crate::route`]），而它同时要
+    /// 关掉整备期的全部系统：在图上按 `F` 不该开始铸件，棋盘上的格子也不该
+    /// 还能布阵——那会把"我还在选路"变成"我已经在整备了"。
+    /// 状态机是唯一能让这件事在系统层面成立的东西，与加主菜单同一条理由。
+    Map,
     /// 一局结束：通关或止步。按 `R` 重开。
     ///
     /// 单独一个状态而不是"在 Reward 上挂个标记"：结束态与结算态的可用操作
@@ -180,7 +188,17 @@ impl BattleSession {
     #[must_use]
     pub fn player_bars(&self, slot: usize) -> Option<(f32, f32)> {
         let id = *self.player_ids.get(slot)?;
-        let unit = self.battle.units.iter().find(|u| u.id == id)?;
+        self.bars_of(id)
+    }
+
+    /// 任意单位的（血量比, 行动条比），不分敌我。
+    ///
+    /// 敌方 HUD 必须走这一条，而不是在 `unit_plate` 里自己再除一次——
+    /// 两处各写一遍除法，会出现"我方血条按自身上限归一见底、敌方按别的口径"
+    /// 这种只在残血时才看得出的偏差，而那时玩家已经在下判断了。
+    #[must_use]
+    pub fn bars_of(&self, unit_id: u32) -> Option<(f32, f32)> {
+        let unit = self.battle.units.iter().find(|u| u.id == unit_id)?;
         let hp = (unit.hp / unit.stats.max_hp.max(1e-6)).clamp(0.0, 1.0);
         // 行动条上限是 100（`tog-core::combat` 的出手阈值），不是 1.0。
         Some((hp, (unit.atb / 100.0).clamp(0.0, 1.0)))
@@ -211,6 +229,7 @@ impl Plugin for FlowPlugin {
             .add_sub_state::<TurnPhase>()
             .init_resource::<BattleLog>()
             .init_resource::<AutoFlow>()
+            .init_resource::<crate::enemy_preview::EnemyPreview>()
             // 派生状态一律先于输入结算。这一行是全局唯一的顺序声明，
             // 各插件只负责把自己的系统放进正确的集合里。
             .configure_sets(
@@ -222,7 +241,20 @@ impl Plugin for FlowPlugin {
             // 而 `SimSet` 只配在 `Update` 上。
             .add_systems(
                 OnEnter(AppState::Battle),
-                (crate::gear::fill_gear, begin_battle).chain(),
+                (
+                    crate::enemy_preview::prepare_enemy_preview,
+                    crate::gear::fill_gear,
+                    begin_battle,
+                )
+                    .chain(),
+            )
+            .add_systems(
+                OnEnter(AppState::Ready),
+                (
+                    crate::enemy_preview::prepare_enemy_preview,
+                    spawn_ready_enemies,
+                )
+                    .chain(),
             )
             .add_systems(OnEnter(TurnPhase::Resolved), settle_battle)
             .add_systems(OnExit(AppState::Battle), cleanup_battle)
@@ -251,12 +283,34 @@ fn autostart_battle(mut next: ResMut<NextState<AppState>>) {
     }
 }
 
+/// 结算页之后去哪：**本房还有波就继续整备**，本房打完才上地图。
+///
+/// # 为什么这条判据必须只有一个所有者
+///
+/// 三个入口（空格、`TOG_AUTOFLOW`、以后的按钮）都要回答同一个问题。
+/// 各写一遍的后果不是报错，是"自动路径一房一波、手动路径一房三波"——
+/// 两支代码各自都说得通，而玩家一旦交替使用就会看到地图进度跳着走。
+///
+/// # 判据为什么是 `current()` 而不是"路线走没走完"
+///
+/// 多波房里地图的游标**先**走完：玩家在图上选了战斗房，地图随即推进到
+/// 下一位，而那一段有 3 波。此时"路线没走完"仍然成立，但玩家该做的是
+/// 接着打同一房的第 2 波，而不是再选一次路——后者的症状是每一步都要
+/// 在图上多点一次，而屏幕上的波次才对到第 1 波。
+fn after_reward(session: Option<&Session>) -> AppState {
+    match session {
+        Some(s) if s.run.current().is_some() => AppState::Ready,
+        _ => AppState::Map,
+    }
+}
+
 /// 整备/结算阶段的按键：空格推进一个阶段。
 fn flow_hotkeys(
     keys: Res<ButtonInput<KeyCode>>,
     state: Res<State<AppState>>,
     roster: Res<Roster>,
     pilot: Res<crate::pilot::Pilot>,
+    session: Option<Res<Session>>,
     mut toast: ResMut<crate::cards::Toast>,
     mut next: ResMut<NextState<AppState>>,
 ) {
@@ -281,7 +335,11 @@ fn flow_hotkeys(
             }
             next.set(AppState::Battle);
         }
-        AppState::Reward => next.set(AppState::Ready),
+        AppState::Reward => next.set(after_reward(session.as_deref())),
+        // 地图上的按键归 `route` 模块：`1/2/3` 选路，`空格` 只在
+        // "路线已经走完但还没收尾"时用得上（正常路径不会到这里，
+        // 见 `route::walk` 的最后一个位次）。
+        AppState::Map => {}
         // 菜单里的空格归 `menu` 模块，那里有它自己的「新游戏」入口。
         // 这里若也开战，玩家在菜单上按一下空格就会掉进第 1 房——
         // 而那一房他还没决定要不要开。这正是加主菜单要修的那件事。
@@ -364,12 +422,19 @@ pub(crate) fn start_first_room(
     roots: &Query<'_, '_, Entity, With<GodRoot>>,
     next: &mut NextState<AppState>,
 ) {
-    let mut run = crate::run::build_run(&table.session.plan, &data.rules);
-    // 重开一局必须重算神火上限：`build_run` 只照抄 `plan`，而棋手的修正
+    let mut run = crate::route::blank_run(&table.session.plan, &data.config, &data.rules);
+    // 重开一局必须重算神火上限：`blank_run` 只照抄 `plan`，而棋手的修正
     // 是建局之后落的。少了这一行，第二局起上限会退回 5，而第一局是 6——
     // "只在第二局出现"的漏项，本项目已经栽过一次（重开没重置棋手）。
     table.pilot.apply_flame_max(&mut run, &data.config);
     table.session.run = run;
+    // 地图也退回第一站，并且**当场**把第一站装进来。
+    //
+    // 三件事必须同一处做完，否则会留下"路线在第一位、局里没有波次"的一帧：
+    // 那一帧里整备页没有当前波次（开战按钮点了没反应），而地图上已经
+    // 标着"第 1 站"。`init_session` 走的是同一串调用，两处一致是构造上成立的。
+    *table.route = crate::route::Route::start(&data.config);
+    crate::route::resolve_first(&data.config, &mut table.session.run, &mut table.route);
     // 背水每局一次：重置的是"这一局用过没有"，不是"这一局还剩几次"。
     // 漏掉这一行，第二局起就再也拿不到那次补满——而症状只在"第二局打输"时出现。
     table.session.rallied = false;
@@ -420,26 +485,36 @@ pub(crate) fn start_first_room(
     next.set(AppState::Ready);
 }
 
-/// `TOG_AUTOFLOW`：结算页停留 2.5 秒后自动回整备。
+/// `TOG_AUTOFLOW`：结算页停留 2.5 秒后自动走到地图，地图再自己选一条路。
 ///
 /// 与 `TOG_AUTOBATTLE`（跳过整备直接开战）配套，两条一起用就是一个
-/// 无人值守的"整备 → 交战 → 结算 → 下一回合"循环，用来验证体力按回合恢复。
+/// 无人值守的"整备 → 交战 → 结算 → 选路 → 下一回合"循环，用来验证体力按回合恢复。
 ///
 /// `TOG_AUTOPLAY`：整备页也自动开战。只有它能让一局**连着打完**——
 /// 没有它，验证"9 波推进到 BOSS"就得人手按 9 次空格，而这个环境里没有手。
 /// 结束态**不自动重开**：重开会把"打到第几波"刷掉，而那正是要观测的东西。
+///
+/// # 为什么结算后是地图而不是整备
+///
+/// 一局现在是一张图（[`crate::route`]）：结算只回答"这一场换来了什么"，
+/// "下一场打哪"是另一个决定。直接回整备等于替玩家做了这个决定，
+/// 而这套地图的存在意义就是把那个决定交还给他。
 ///
 /// # 为什么要等自动布阵
 /// 整备只等 1 秒，而 `auto_deploy` 每 0.6 秒布一张：不等就会"布到一半开打"，
 /// 少上几尊。这个偏差会直接污染"自动布阵能不能通关"这个验收项——
 /// 而那个验收项本来就是用来判断曲线松紧的。判据读 `auto_deploy_step` 一份，
 /// 不在这里另写一套"还能不能布"的规则。
+// 8 个形参：前四个是"能不能布完阵"的判据（布到一半开战是这条路径的老毛病），
+// 后三个各是"往哪转"的一个来源。收进 `SystemParam` 只是把同样 8 行挪到别处。
+#[allow(clippy::too_many_arguments)]
 fn auto_advance(
     time: Res<Time>,
     state: Res<State<AppState>>,
     roster: Res<Roster>,
     hand: Res<crate::cards::Hand>,
     shape: Res<BoardShape>,
+    session: Option<Res<Session>>,
     mut timer: ResMut<AutoFlow>,
     mut next: ResMut<NextState<AppState>>,
 ) {
@@ -469,7 +544,9 @@ fn auto_advance(
     }
     if timer.0.tick(time.delta()).just_finished() {
         next.set(match state.get() {
-            AppState::Reward => AppState::Ready,
+            // 与空格走同一条判据（`after_reward`）：自动路径一房一波、
+            // 手动一房三波，是那种"两支代码各自都对"却没人能解释的偏差。
+            AppState::Reward => after_reward(session.as_deref()),
             _ => AppState::Battle,
         });
     }
@@ -585,6 +662,7 @@ pub(crate) fn preview_stats(
 /// 这里曾经是"按战力挑一间 `need` 最接近的房"。那套打法有个致命后果：
 /// 玩家变强，敌人跟着变强，于是永远势均力敌、永远不会输——
 /// **"再打一场"和"刚才那场"是同一件事，也就没有"局"这个东西。**
+#[allow(clippy::too_many_arguments)]
 fn begin_battle(
     mut commands: Commands,
     src: Sources,
@@ -593,6 +671,8 @@ fn begin_battle(
     mut next: ResMut<NextState<AppState>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    enemy: Res<crate::enemy_preview::EnemyPreview>,
+    enemies: Query<(Entity, &crate::enemy_preview::EnemyMarker)>,
 ) {
     // 拆开只读包：下面的读取路径因此一行不用改。
     // 这**不是第二份状态**——`Res` 是 Copy 的借用句柄，拆出来的每一项
@@ -645,9 +725,8 @@ fn begin_battle(
         return;
     };
 
-    // 敌人走基准向量：PV 100 = 无原型的那一组属性。敌人没有"原型"这个概念，
-    // 它是按房间数值生成的，给它套原型等于凭空给它性格。
-    let model = PowerModel::from_rules(rules);
+    // 敌方不再在这里另算：整备期生成的 `EnemyPreview` 是唯一真源，
+    // 玩家在面板上读到的和战斗里挨打的是同一组数字。
     let mut units = Vec::with_capacity(6 + 3);
     let mut player_ids = Vec::with_capacity(roster.gods.len());
     let last_local_row = shape.rows_per_side().saturating_sub(1);
@@ -676,11 +755,20 @@ fn begin_battle(
         // 那些 `attacker.stats.atk_speed` 的读取一行都不用改，分流点保持只有一处。
         let standing = gear.white_for_god(god.id);
         // 五道乘区一次性算完，顺序见 `layered_stats` 的注释。
+        // 伤害腿：原型给默认值，逐人的 `damage` 覆盖优先。
+        // 真伤是"拳脚与内伤"四个人的身份（武松/李逵/燕青/焦挺），
+        // 不写在原型上——写上去会让整行二十多尊一起变真伤。
+        // 定位与伤害覆盖是配置身份，按名字回查一次（`run::god_def`）。
+        // 不把它们塞进 `GodEntry`：那会让十几处与本机制无关的测试夹具一起改。
+        let def = crate::run::god_def(&data.config, &god.name);
+        let kind = def
+            .and_then(|g| g.damage)
+            .map_or_else(|| proto.kind(), |d| d.to_kind());
         let stats = layered_stats(
             proto.stats(pv),
             &StatLayers {
                 art: god.art,
-                kind: proto.kind(),
+                kind,
                 carve_ratio: data.config.factions.arts.carve_ratio,
                 standing: &standing,
                 awake: god.awake,
@@ -691,6 +779,13 @@ fn begin_battle(
         );
         let unit_id = unit_id(PLAYER_ID_BASE, i);
         player_ids.push(unit_id);
+        // 射程来自原型：战士/坦克/刺客贴脸，游侠/法师隔排。
+        // 这是"坦克顶前排、远程缩后排"能成立的前提——没有它，站位只是画面上的摆放。
+        let range = data
+            .config
+            .combat
+            .prototype(god.proto)
+            .map_or(0, |p| p.range);
         units.push(
             Unit::new(
                 unit_id,
@@ -702,11 +797,17 @@ fn begin_battle(
                 // 症状是"画面上站这儿、战斗里打那儿"，最难查的一类错。
                 BoardPos::new(god.row.min(last_local_row), god.col.min(last_col)),
             )
-            .with_damage_kind(proto.kind())
+            .with_damage_kind(kind)
+            // 功能定位：只改选靶偏好（主将收割、法师打最密列），不改数值。
+            // `Some(..)` 而不是 `None`：这是配置给的战术身份，不是可选装饰。
+            .with_func(def.map(|g| g.func.to_func()))
+            // 词条：本命 + Lv100 的相生第二槽（见 `run::god_tags`）。
+            .with_tags(crate::run::god_tags(god, rules, &data.config))
             // 五行取自这尊神所属的那一行。**查不到就是 `None`**，不是"随便给一行"：
             // 相克是一个新乘区，默认必须是 1.0，否则一份没配五行的旧数据
             // 会凭空多出一个 ×1.15 或 ×0.90 而没人知道它是哪来的。
             .with_element(data.config.factions.element_of(&god.pantheon.id))
+            .with_range(range)
             // 触发器交给单位自己推进：触发判定读的是"这个单位第几次出手"，
             // 天生属于单位，放在 `Battle` 里就得维护一张迟早会不同步的旁表。
             //
@@ -721,78 +822,36 @@ fn begin_battle(
         );
     }
 
-    // 敌方：三只，等级由自身 PV 反查，保证"神威碾压"按等级判定而不是另造字段。
-    // 用 `run.enemy_pv()` 而不是 `wave.enemy_pv`：重打时敌人有折扣（"神火庇佑"），
-    // 而 `WaveSpec` 里那个是**设计强度**。取错了，重打会按原强度打，
-    // 神火就白烧了——同一个数在三个地方（面板/装配/量具）必须同源。
-    let enemy_pv = session.run.enemy_pv().unwrap_or(wave.enemy_pv) as f32;
-    let per = enemy_pv / ENEMY_SEATS.len() as f32;
-    // 整波共用一个五行：五行挂在**房**上（`enemies.ron`），不是挂在每只敌兵上。
-    // 理由与 `EnemiesFile::room_element` 的注释同源——`enemies.ron` 里没有"这只敌兵"，
-    // 它是按 `composition` 摊出来的一坨数值；编造个体性格比按房打标签更容易骗自己。
-    let enemy_element = data.config.enemies.room_element(wave.room);
-    let body = meshes.add(Cylinder::new(0.36, 1.3));
-    let head = meshes.add(Sphere::new(0.28));
-    // 敌方配色：低饱和的灰紫 + 暗红自发光。
-    // 第一版用了亮酒红，结果和火行（0.82, 0.30, 0.24）在俯视下一眼分不出敌我——
-    // 敌我识别的第一信号是**饱和度**，不是色相：己方全是饱和色，敌方一律去色。
-    let body_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.17, 0.15, 0.18),
-        // 自发光只做"暗红余烬"，不要真的发红：第一版给了 0.42，
-        // 在 Bloom 下比火行的饱和红还亮，敌我识别彻底反了。
-        emissive: LinearRgba::rgb(0.07, 0.008, 0.015),
-        perceptual_roughness: 0.85,
-        ..default()
-    });
-    let head_mat = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.30, 0.28, 0.30),
-        perceptual_roughness: 0.90,
-        ..default()
-    });
+    // 敌方：直接搬整备期生成的预览。属性、等级、阵位、id 全来自同一份
+    // `EnemyUnit`——这一段不再有任何公式，有公式就会和玩家读到的面板漂移。
+    let enemy_pv = enemy.total_pv;
+    for unit in &enemy.units {
+        units.push(unit.to_battle_unit());
+    }
 
-    for (j, (row, col)) in ENEMY_SEATS.iter().copied().enumerate() {
-        let level = rules
-            .level
-            .level_for_mult(per / rules.base_stats.atk.max(1.0));
-        units.push(
-            Unit::new(
-                unit_id(ENEMY_ID_BASE, j),
-                Side::Enemy,
-                level,
-                model.stats(per),
-                BoardPos::new(row.min(last_local_row), col.min(last_col)),
-            )
-            .with_element(enemy_element),
+    // 敌方模型：整备期已经站在敌方半场（没有 March），开战时下达行军令；
+    // `TOG_AUTOBATTLE` 跳过整备时没有模型，则现生成一批带 March 的。
+    // 两条路径共用同一个生成函数，起点就不会出现两套坐标。
+    if enemies.is_empty() {
+        crate::enemy_preview::spawn_enemy_views(
+            &mut commands,
+            &mut meshes,
+            &mut materials,
+            &enemy,
+            &shape,
+            true,
         );
-
-        // 敌方阵列。为什么必须在画面上：顶栏写着"敌 722"而棋盘上一片空旷，
-        // 玩家没有办法确认战斗真的发生了——数值可信度是 UI 的责任，不是日志的。
-        //
-        // 生成即行军：敌人不是"本来就在那儿"，是**打过来的**。
-        // 从自家阵地走到河岸，和己方的推进同时发生，两边在河上会师。
-        let base = shape.seat(Side::Enemy, row, col);
-        let target = shape.march_target(Side::Enemy, row, col);
-        commands
-            .spawn((
-                EnemyView,
-                Transform::from_translation(base).with_scale(Vec3::splat(GOD_BASE_SCALE)),
-                Visibility::default(),
-                March(target),
-            ))
-            .with_children(|root| {
-                // 不给敌方挂 `GodPart`：那是"质变发光"的锚点，
-                // 敌人没有等级视觉，挂上去只会让 `apply_level_visuals` 每帧多遍历两个实体。
-                root.spawn((
-                    Mesh3d(body.clone()),
-                    MeshMaterial3d(body_mat.clone()),
-                    Transform::from_xyz(0.0, 0.65, 0.0),
-                ));
-                root.spawn((
-                    Mesh3d(head.clone()),
-                    MeshMaterial3d(head_mat.clone()),
-                    Transform::from_xyz(0.0, 1.58, 0.0),
-                ));
-            });
+    } else {
+        for (entity, marker) in &enemies {
+            if let Some(unit) = enemy.find(marker.0) {
+                // 开战不额外推一格：位置来自规则层纵深（`front_seat`），
+                // 规则层会在够不着时自己推进并把 `Advance` 写进战报。
+                commands.entity(entity).insert(March(shape.front_seat(
+                    tog_core::combat::Unit::front_of(Side::Enemy, unit.row),
+                    unit.col,
+                )));
+            }
+        }
     }
 
     log.push(format!(
@@ -829,7 +888,25 @@ fn begin_battle(
         enemy_pv
     );
 
-    let battle = Battle::new(units, rules.battle);
+    // 开战连携必须走 `open_battle`：直接 `Battle::new` 会让"实机有连携、
+    // 量具没有"成为默认状态，而那意味着所有基线都在量一个不存在的游戏。
+    let battle = tog_core::synergy::open_battle(units, rules.battle, &rules.synergy);
+    // 把连携链写进战报首行。玩家看到的不是"属性 +3%"这种无量纲数字，
+    // 而是"哪几条词条串起来了"——这是他下一局要复盘的东西。
+    let mut chain: Vec<&str> = Vec::new();
+    let mut hops = 0usize;
+    for e in &battle.log {
+        if let tog_core::BattleEvent::Synergy { tag, depth, .. } = e {
+            hops += 1;
+            if *depth == 0 && !chain.contains(&tag.name()) {
+                chain.push(tag.name());
+            }
+        }
+    }
+    if hops > 0 {
+        log.push(format!("> 共鸣 {} · 共 {hops} 跳", chain.join("→")));
+        println!("共鸣：{}（{hops} 跳）", chain.join("→"));
+    }
     // 对账导出（`TOG_EXPORT_PARTY`）：**装配完成之后、开战之前**。
     //
     // 时点是这件事的全部：单位已经拿到最终属性与触发器，但血量还是满的、
@@ -923,14 +1000,14 @@ fn export_party(
 /// 双方前沿同时停在河岸，两排人马的 x 完全重合——48° 俯视下敌人被己方
 /// 整排遮住，画面上只看得到一个灰点。错开一列之后两军是"咬合"的，
 /// 谁在哪一格一眼能数清。侧翼两列同时也是对称的（8 列的中轴在 3.5）。
-const ENEMY_SEATS: [(u8, u8); 3] = [(0, 2), (0, 5), (1, 3)];
+pub(crate) const ENEMY_SEATS: [(u8, u8); 3] = [(0, 2), (0, 5), (1, 3)];
 
 /// 己方单位编号的基址。敌方从 [`ENEMY_ID_BASE`] 起，两段不重叠。
 ///
 /// 中间留出的空档（7–99）不是随手取的：将来加召唤物、图腾一类的东西会插在这里，
 /// 而不是在 1..=6 里挑一个空号——后者只要有人调了上阵人数就会撞。
 const PLAYER_ID_BASE: u32 = 1;
-const ENEMY_ID_BASE: u32 = 100;
+pub(crate) const ENEMY_ID_BASE: u32 = 100;
 
 /// 给第 `i` 个单位编号。
 ///
@@ -973,11 +1050,24 @@ fn advance_battle(
     }
 }
 
-/// 战斗出结果：写战报、推进单局、转入结算或结束。
+/// 战斗出结果：扣血、写战报、推进单局、写结算单、转入结算/地图/结局。
+///
+/// # 三个出口，判据各不相同
+///
+/// | 出口 | 判据 | 屏 |
+/// |---|---|---|
+/// | `Ready`（重打） | `Step::retried` | 无（直接回整备） |
+/// | `Reward` | 赢了且地图后面还有位次 | 战果结算 |
+/// | `RunOver` | 血尽 / 路线走完 | 结局结算 |
+///
+/// **重打不进结算屏**：那一波什么都没换来，让玩家在空账单上按一次空格
+/// 等于多收一次过路费。但重打**要写结算单**——血量与神火是"我还能输几次"
+/// 的唯一观测面。
 fn settle_battle(
     battle: Res<BattleSession>,
     data: Res<GameData>,
     mut table: Table,
+    mut settlement: ResMut<crate::settle::Settlement>,
     mut next: ResMut<NextState<AppState>>,
 ) {
     let Some(result) = battle.battle.result else {
@@ -986,6 +1076,14 @@ fn settle_battle(
     let won = battle.battle.player_won();
     let hp = battle.battle.hp_ratio(Side::Player) * 100.0;
     let secs = battle.battle.elapsed;
+    // 烧火之前先记一笔：`settle_loss` 只在有火时才烧，
+    // 于是"神火 -1"这句话到底成不成立，只能拿结算前后的差去问。
+    let flame_before = table.session.run.flame();
+    // 这一场的结算单，边算边往里塞。攒在本地而不是直接写资源：
+    // 出口有三条（重打 / 战果 / 结局），三条的标题与提示语各不相同，
+    // 而明细是同一份——先攒、后按出口补齐另外三样，才不会写出
+    // "重打的标题配着战果的明细"那种中间态。
+    let mut rows: Vec<String> = Vec::new();
 
     table.log.fights += 1;
     if won {
@@ -1033,11 +1131,62 @@ fn settle_battle(
         table.log.push(format!("> 装备触发 {procs} 次"));
     }
 
+    // 走位次数。射程上线后"这一场冲了几步"是一个真实发生的机制，
+    // 不留数字的话它只会表现为"输出好像低了一点"——而那个症状
+    // 与"这一波敌人更肉"完全无法区分。
+    let steps = battle
+        .battle
+        .log
+        .iter()
+        .filter(|e| matches!(e, tog_core::combat::BattleEvent::Advance { .. }))
+        .count();
+    if steps > 0 {
+        table.log.push(format!("> 走位 {steps} 次"));
+    }
+
     // 金身也要留一笔。觉醒是这一局最重的正反馈，而它的表现只有一块金冠和
     // 一条四秒就消失的提示——不留进战报，玩家事后只能记得"好像闪过一下"。
     let awake = table.roster.book.awake_count();
     if awake > 0 {
         table.log.push(format!("> 金身 {awake} 尊"));
+    }
+    if procs > 0 || awake > 0 || steps > 0 {
+        // 这两样写在结算单的同一行：它们都是"这一场我的装备/觉醒有没有在工作"，
+        // 分两行会让单子长到玩家不再读第三行。
+        let mut parts: Vec<String> = Vec::new();
+        if procs > 0 {
+            parts.push(format!("装备触发 {procs} 次"));
+        }
+        if awake > 0 {
+            parts.push(format!("金身 {awake} 尊"));
+        }
+        if steps > 0 {
+            parts.push(format!("走位 {steps} 步"));
+        }
+        rows.push(format!("发威　{}", parts.join(" · ")));
+    }
+
+    // ── 挨打先记账 ──
+    //
+    // 顺序不能反：`settle` 的第一件事就是看 `Run::life`——血尽是止步的唯一判据。
+    // 先 settle 再扣血的话，"把血打光的那一场"会先被判成"还能打"，
+    // 于是玩家会拿到一次回整备的机会，而血条已经是 0。
+    //
+    // 伤害量取决于**敌方剩多少血**：被压着打（敌人几乎满血）最重，
+    // 险败（敌人也只剩一口气）最轻。两个数写在 `rooms.ron` 的 `life` 段。
+    if !won {
+        let foe_hp = battle.battle.hp_ratio(Side::Enemy);
+        let dmg = data.config.rooms.life.damage_for(foe_hp);
+        let applied = table.session.run.hurt(dmg);
+        if applied > 0 {
+            let line = format!(
+                "受创　-{applied} · 棋手血 {}/{}",
+                table.session.run.life(),
+                table.session.run.life_max()
+            );
+            table.log.push(format!("> {line}"));
+            rows.push(line);
+        }
     }
 
     // ── 推进单局 ──
@@ -1065,9 +1214,16 @@ fn settle_battle(
             ));
         }
         table.log.push(line);
+        // 结算单只报玩家能对账的两个数：香火进账、全队涨了几级。
+        // 档位倍率是配平信息，留给战报那一行——它在这张单子上没有决策价值。
+        rows.push(format!(
+            "收获　香火 +{} · 全队 +{} 级",
+            step.faith_gained, step.level_after
+        ));
     }
     if let Some(room) = step.room_cleared {
         table.log.push(format!("> 房 {room} 清空"));
+        rows.push(format!("房 {room} 清空"));
         // 装备产出挂在**整房清空**上，与香火的整房奖励同一个时机。
         // 波次给会让"三波房"给三次、而"一波 BOSS"只给一次——
         // 那让"打长房"变成刷装备的最优解，与 `rooms.ron` 的房型设计无关。
@@ -1083,6 +1239,9 @@ fn settle_battle(
             .unwrap_or_default();
         let drops = crate::forge::grant_room_drops(room, &kind, &data, &mut table.forge);
         for line in drops {
+            // 掉落的行自带 "> "（战报的缩进记号）。结算单是一块面板，
+            // 把那个记号带上去会让每一行都像是引用——去掉的是记号，不是内容。
+            rows.push(line.trim_start_matches("> ").to_string());
             table.log.push(line);
         }
     }
@@ -1091,7 +1250,7 @@ fn settle_battle(
     // `TOG_AUTO_EQUIP` 的对照实验）里没有眼睛，只有 stdout——
     // "穿了装备的那场血线更高"这个结论必须能被 diff 出来。
     println!(
-        "战斗结果：{} 第 {} 波 · {how} · 血线 {hp:.0}% · 装备触发 {procs} 次 · 香火 {} · 全队 +{} 级",
+        "战斗结果：{} 第 {} 波 · {how} · 血线 {hp:.0}% · 装备触发 {procs} 次 · 走位 {steps} 步 · 香火 {} · 全队 +{} 级",
         if won { "[胜]" } else { "[败]" },
         // 读开战时存下的波号，不读 `cleared_waves()`：后者是"已清波数"，
         // 输的那一场会比实际小 1（结算不推进游标）。见 `BattleSession::wave_no`。
@@ -1100,17 +1259,31 @@ fn settle_battle(
         table.session.run.level()
     );
 
-    // ── 输了但还有神火：烧一点，退回本房第一波重打 ──
+    // ── 输了：扣血、烧火（有火才有折扣）、退回本房第一波重打 ──
     //
     // 这一支**不能**走 Reward：结算页的全部内容都是"这一波换来了什么"，
     // 而输掉的这一波什么都换不来（香火 0、等级不动）。让玩家在读空战报的
     // 结算页上按一次空格，等于多收一次过路费。
+    //
+    // 但**仍然要写一张结算单**：血扣了多少、还剩多少，是玩家唯一能在屏幕上
+    // 确认"我还能输几次"的地方。写在结算单上而不是只在战报里滚过去，
+    // 是因为它决定下一步该谨慎还是该拼。
     if step.retried {
         let room = battle.room;
         let left = step.flame_left;
-        table.log.push(format!(
-            "[败] 房 {room} · 神火 -1（剩 {left}）· 退回本房第 1 波"
-        ));
+        // 有没有真的烧掉一点火：血是命、火是折扣，两笔代价必须分开报，
+        // 否则"这局已经没火了"会被写成"神火 -1"——而屏幕上那一排圈明明全空。
+        let burned = flame_before > step.flame_left;
+        table.log.push(if burned {
+            format!("[败] 房 {room} · 神火 -1（剩 {left}）· 退回本房第 1 波")
+        } else {
+            format!("[败] 房 {room} · 无神火可烧（无折扣）· 退回本房第 1 波")
+        });
+        rows.push(if burned {
+            format!("代价　神火 -1（剩 {left}）· 退回房 {room} 第 1 波")
+        } else {
+            format!("代价　神火已尽（无折扣）· 退回房 {room} 第 1 波")
+        });
 
         // 首次失败补满体力，每局一次。
         //
@@ -1134,22 +1307,29 @@ fn settle_battle(
             !had_rally,
         );
 
+        // 三句提示合成一句：`burned` 决定"神火 -1"还是"无火可烧"，
+        // 背水与体力补给各自挂尾巴。分开三分支写会把这条区别埋进三个地方。
+        let cost = if burned {
+            format!("神火 -1（剩 {left}）")
+        } else {
+            "神火已尽（无折扣）".to_string()
+        };
         if r.refilled {
-            table.toast.warn(format!(
-                "背水：体力补满（本局仅此一次）· 神火 -1（剩 {left}）"
-            ));
+            table
+                .toast
+                .warn(format!("背水：体力补满（本局仅此一次）· {cost}"));
         } else if r.gained > 0 {
             table.toast.warn(format!(
-                "神火 -1（剩 {left}）· 体力 +{} · 退回房 {room} 第 1 波",
+                "{cost} · 体力 +{} · 退回房 {room} 第 1 波",
                 r.gained
             ));
         } else {
             table
                 .toast
-                .warn(format!("神火 -1（剩 {left}）· 退回房 {room} 第 1 波重打"));
+                .warn(format!("{cost} · 退回房 {room} 第 1 波重打"));
         }
         println!(
-            "重打{}：房 {room} 第 1 波 · 神火剩 {left} · 体力 {} / {} · 香火 {} · 全队 +{} 级",
+            "重打{}：房 {room} 第 1 波 · 神火剩 {left} · 棋手血 {}/{} · 体力 {} / {} · 香火 {} · 全队 +{} 级",
             // 背水那一次必须标出来：自动跑时体力本来就常满，
             // "12 / 12"在两次重打里长得一模一样，而"那一次是补满，之后只 +3"
             // 正是这条规则的核心。不标，验证就只能靠读代码。
@@ -1158,19 +1338,54 @@ fn settle_battle(
             } else {
                 ""
             },
+            table.session.run.life(),
+            table.session.run.life_max(),
             table.stamina.current,
             table.stamina.max,
             table.session.run.faith(),
             table.session.run.level()
         );
+        settlement.write(
+            format!("第 {} 波 · {how}", battle.wave_no),
+            crate::settle::Tone::Loss,
+            rows,
+            format!("空格 → 回整备（房 {room} 第 1 波重打）"),
+        );
         next.set(AppState::Ready);
         return;
     }
 
-    match step.outcome {
-        Outcome::Playing => next.set(AppState::Reward),
+    // ── 最后一站的最后一波：这一局通关 ──
+    //
+    // 判据在 `Route::finish` 里（地图没有下一位 **且** 局没有当前波），
+    // 那两件事必须同时成立：多波房里地图的游标总是先走完，只看它会在
+    // 第 1 波打完那一刻就封盘。
+    //
+    // 也不读 `step.outcome`：`Run` 是可延长的局（`with_open`），它**不会**
+    // 因为序列见底就判通关——那是 `Route` 唯一的所有权。
+    table.route.finish(&mut table.session.run);
+    let outcome = table.session.run.outcome();
+
+    match outcome {
+        Outcome::Playing => {
+            // 赢了才走到这里（输的分支上面已经 return）。
+            // 给一张结算单，再决定"继续打本房"还是"上地图"——
+            // 那个决定在 `after_reward` 里，只写一次，两个入口共用。
+            let more_waves = table.session.run.current().is_some();
+            settlement.write(
+                format!("第 {} 波 · {how}", battle.wave_no),
+                crate::settle::Tone::Win,
+                rows,
+                if more_waves {
+                    format!("空格 → 房 {} 的下一波", battle.room)
+                } else {
+                    "空格 → 看地图，选下一条路".to_string()
+                },
+            );
+            next.set(AppState::Reward);
+        }
         Outcome::Cleared | Outcome::Defeated => {
-            table.log.push(match step.outcome {
+            table.log.push(match outcome {
                 // 文案不能写"幕一全清"：装配改成三幕之后，这一行会在
                 // 打完房 15 BOSS 时出现，而它当时的意思已经不是幕一了。
                 // 写死幕数的地方每加一幕都要改一次，这次干脆不写。
@@ -1181,11 +1396,24 @@ fn settle_battle(
                 ),
             });
             println!(
-                "一局结束：{}",
-                match step.outcome {
+                "一局结束：{}（棋手血 {}/{} · 神火 {}）",
+                match outcome {
                     Outcome::Cleared => "通关",
                     _ => "止步",
-                }
+                },
+                table.session.run.life(),
+                table.session.run.life_max(),
+                table.session.run.flame()
+            );
+            // 结局屏不读结算单（它回答的是**整局**，见 `settle` 模块文档），
+            // 但这里仍然写一张：RunOver 之后按 R 重开，这张单子会被
+            // `OnExit(Reward)` 之外的另一条路清掉——留着它不会有任何一行
+            // 被画出来，但"资源里躺着一张写着上一局的单子"本身就是个隐患。
+            settlement.write(
+                format!("第 {} 波 · {how}", battle.wave_no),
+                crate::settle::Tone::End,
+                rows,
+                "按 R 重开一局",
             );
             next.set(AppState::RunOver);
         }
@@ -1205,15 +1433,42 @@ fn heaviest_hit(events: &[BattleEvent]) -> (u32, f32) {
     best
 }
 
-/// 敌方模型标记。战斗结束就清掉，避免上一场的敌人留在棋盘上。
-#[derive(Component)]
-struct EnemyView;
+/// 整备期把敌人摆在敌方半场，供玩家悬浮/单击查看。
+///
+/// 战斗期只给这些实体下达行军令，不重建模型——身份由 `EnemyMarker` 固定。
+/// 换房或重打时先清干净，否则上一场的敌人会和新一批叠在一起。
+fn spawn_ready_enemies(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    enemy: Res<crate::enemy_preview::EnemyPreview>,
+    shape: Res<BoardShape>,
+    existing: Query<Entity, With<crate::enemy_preview::EnemyView>>,
+) {
+    for entity in &existing {
+        commands.entity(entity).despawn();
+    }
+    if enemy.units.is_empty() {
+        return;
+    }
+    crate::enemy_preview::spawn_enemy_views(
+        &mut commands,
+        &mut meshes,
+        &mut materials,
+        &enemy,
+        &shape,
+        false,
+    );
+}
 
 /// 离开战斗时把会话与敌方阵列一起清掉。
 ///
 /// 只删资源不删实体会留下"幽灵敌人"：下一场开始时它们还杵在那儿，
 /// 玩家会以为敌人数量在累加。实体和状态必须同生同灭。
-fn cleanup_battle(mut commands: Commands, enemies: Query<Entity, With<EnemyView>>) {
+fn cleanup_battle(
+    mut commands: Commands,
+    enemies: Query<Entity, With<crate::enemy_preview::EnemyView>>,
+) {
     for entity in &enemies {
         commands.entity(entity).despawn();
     }
@@ -1339,5 +1594,74 @@ mod tests {
         let back = layered_stats(base(100.0), &plain(false));
         assert!((front.atk - 120.0).abs() < 1e-3, "前排应 +20%");
         assert!((back.atk - 100.0).abs() < 1e-3, "后排不该 +20%");
+    }
+
+    /// 敌方 HUD 的血条必须与己方走同一条除法。
+    ///
+    /// 这条守的是"两处各写一遍除法"：己方按自身 `max_hp` 归一、敌方若写成
+    /// 绝对值或者别的分母，症状是残血时两边看着死期不同——而那时玩家正在下判断。
+    #[test]
+    fn 敌方血条与行动条也走同一条除法() {
+        let data = crate::data::GameData::load().expect("测试要能读到 config 目录");
+        let mut enemy = Unit::new(100, Side::Enemy, 5, base(100.0), BoardPos::new(0, 2));
+        // 40% 血、行动条 55/100。
+        enemy.hp = enemy.stats.max_hp * 0.40;
+        enemy.atb = 55.0;
+
+        let session = BattleSession {
+            battle: Battle::new(vec![enemy], data.rules.battle),
+            acc: 0.0,
+            room: 1,
+            wave_no: 1,
+            enemy_pv: 0.0,
+            player_pv: 0.0,
+            player_ids: Vec::new(),
+        };
+
+        let (hp, atb) = session.bars_of(100).expect("敌方 id 必须查得到");
+        assert!((hp - 0.40).abs() < 1e-3, "血量比按自身上限归一，实得 {hp}");
+        assert!((atb - 0.55).abs() < 1e-3, "行动条上限是 100，实得 {atb}");
+        assert!(
+            session.bars_of(1).is_none(),
+            "敌方牌不能顺手查到玩家单位身上"
+        );
+    }
+
+    /// 结算之后去哪：**本房还有波就整备，本房打完才上地图**。
+    ///
+    /// 这条钉的是多波房里那个不显然的分叉。判据写成"路线走没走完"看起来
+    /// 更自然，但它在地图上永远先把游标推完——于是玩家打完第 1 波就被送回
+    /// 图上再选一次路，而这一步在画面上完全说得通（"我在选下一站"），
+    /// 只是那一站的第 2、3 波被悄悄排到了后面。
+    #[test]
+    fn 结算之后按当前波决定去哪() {
+        let data = crate::data::GameData::load().expect("测试要能读到 config 目录");
+        let plan = data.config.run_plan(1).expect("幕一应能装配");
+        let pools = &data.config.shop.pools;
+        let mut session = Session {
+            run: crate::run::build_run(&plan, &data.rules),
+            plan,
+            rank_levels: pools.rank_levels,
+            merge_levels: pools.same_name_levels,
+            merge_max: pools.same_name_max_stacks,
+            awake_mult: pools.awake_pv_mult,
+            pact_need: pools.pact_need,
+            rallied: false,
+        };
+
+        // ① 刚建成：还有当前波 → 回整备接着打。
+        assert!(session.run.current().is_some(), "幕一建局后必有当前波");
+        assert_eq!(after_reward(Some(&session)), AppState::Ready);
+
+        // ② 打光这一段的全部波次：没有当前波 → 上地图。
+        let n = session.run.total_waves();
+        for _ in 0..n {
+            session.run.settle(true);
+        }
+        assert!(session.run.current().is_none(), "波次打光了");
+        assert_eq!(after_reward(Some(&session)), AppState::Map);
+
+        // ③ 没有局（菜单/启动瞬间）也不许留在结算页。
+        assert_eq!(after_reward(None), AppState::Map);
     }
 }

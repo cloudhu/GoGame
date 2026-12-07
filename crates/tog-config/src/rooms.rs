@@ -17,6 +17,8 @@ pub struct RoomsFile {
     pub prep: PrepCfg,
     /// 神火规则。
     pub flame: FlameCfg,
+    /// 棋手血量规则。
+    pub life: LifeCfg,
     /// 图腾格规则。
     pub totem: TotemCfg,
     /// 九宫阵位。
@@ -392,6 +394,53 @@ pub enum EmberAction {
 pub enum RunEndCfg {
     /// 结束本局。
     RunEnd,
+}
+
+/// 棋手血量：单局真正的"命"。
+///
+/// # 它和神火分别回答什么
+///
+/// 神火是**重打预算**：烧 1 点，退回本房第一波、敌人按庇佑打折。
+/// 血量是**命**：每输一波扣一截，扣到 0 这一局就彻底结束。
+/// 在此之前只有神火一个时钟，于是"还能挨几下"和"还能重打几次"是同一件事——
+/// 玩家读完一次失败就同时失去了两种东西，而画面上只少了一个圈。
+///
+/// 分开之后：**神火决定"这次能不能翻盘"，血量决定"还能耗多久"**。
+/// 没火也能重打（只是没有折扣），那条路会一路掉血——那是玩家自己选的
+/// 死亡螺旋，不是系统替他判的死刑。
+///
+/// # 伤害为什么与敌方剩多少血有关
+///
+/// 固定扣血会让"惨败"和"差一口气"变成同一件事。按敌方残余血量比折算之后，
+/// 打掉敌人八成血再倒下只扣一点点，"被满编碾压"才是重创——
+/// 于是"输了这一波"不再是一个二元事件，玩家能读出自己离赢有多远。
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct LifeCfg {
+    /// 起手血量，同时也是上限。
+    pub max: u32,
+    /// 输一波至少扣多少（敌方全灭在我方之前的极端情形也不该白输）。
+    pub loss_base: u32,
+    /// 敌方**残余血量比**每 100% 再扣多少。
+    ///
+    /// 单次伤害 = `loss_base + round(loss_per_foe_hp × 敌方残余血量比)`，
+    /// 落在 `[loss_base, loss_base + loss_per_foe_hp]` 之间。
+    pub loss_per_foe_hp: u32,
+}
+
+impl LifeCfg {
+    /// 这一下输掉要扣多少血。`foe_hp_ratio` 是敌方剩余血量比（0..=1）。
+    ///
+    /// 不夹 `foe_hp_ratio` 的上界：它是 `Battle::hp_ratio` 的输出，
+    /// 而那已经 clamp 过了。这里再夹一次会让"两处都夹、夹的方向不同"
+    /// 变成一条永远测不到的分支。
+    #[must_use]
+    pub fn damage_for(&self, foe_hp_ratio: f32) -> u32 {
+        let extra = (self.loss_per_foe_hp as f32 * foe_hp_ratio.max(0.0)).round();
+        // `as u32` 在负数上是未定义行为式的饱和（Rust 定义为 0），
+        // 但显式写出来更好读：这里只接受非负。
+        let extra = if extra > 0.0 { extra as u32 } else { 0 };
+        self.loss_base.saturating_add(extra)
+    }
 }
 
 /// 图腾格规则。

@@ -1,0 +1,191 @@
+// config/enemy_cards.ron
+// 敌将牌 · v1（2026-12-07）
+// 对应文档：docs/23-定位·连携·敌将牌.md §4
+//
+// ══ 这张表解决什么 ══════════════════════════════════════════
+// 在敌将牌之前，一波敌人的身份是"按房间 PV 摊出来的 3~4 份同名个体"，
+// 玩家只能读到"敌 347 · 土"。他不知道对面站的是弓手（远程、会减速）
+// 还是骑兵（近战、开战给全队加成），也就无从判断"我该上近战还是远程"。
+//
+// 现在每张牌给出五件事：名字、五行、原型（→ 射程与伤害腿）、
+// 功能定位（→ 选靶）、词条（→ 连携）。与英雄牌共用同一套词汇，
+// 所以"敌方弓手"和我方游侠受同一套射程/走位规则约束——
+// 不会出现"敌人远程不用走位"这种只有一方生效的机制。
+//
+// ══ 数值仍然走 PV 摊分 ══════════════════════════════════════
+// 每张牌只定**形状**，不定强度：个体战力 = 本波总 PV / 单位数，
+// 再由原型换算成属性（"同 PV 不同形状"，与英雄侧同一个 `PowerModel`）。
+// 换牌只换形状，不换强度——这是"按剧情改编成"不破坏已标定曲线的唯一做法。
+//
+// 所以本文件**没有任何绝对数值**。要改难度去 enemies.ron 改曲线，
+// 在这里改一个数字没有消费者，只会让人以为它生效了。
+//
+// ══ 座位与循环 ══════════════════════════════════════════════
+// `rooms` 按座位顺序列牌；单位数多于牌数时循环取（精英房 1 主 2 卫，
+// 常常只有两三张牌）。BOSS 房的第一位必须是 `kind: Boss`。
+//
+// ══ 五行：写死 or 随房 ═══════════════════════════════════════
+// 具名将写死五行（他属于某条故事线）；通用编制（杂兵/步兵/骑兵/弓箭手）
+// 写 `element` 会绑定到一行，于是同一支步兵不能出现在别的系房里。
+// 它们不写 element，随本房五行——"谁雇的兵，就是谁的五行"。
+//
+// 校验（`Config::check_enemy_cards`）会拦住：
+// 引用不存在的牌 / 五行与本房不一致 / BOSS 房第一位不是首领 /
+// 非预备役的牌没有任何房使用。
+
+(
+    schema_version: 1,
+
+    // ══ 敌将牌 ════════════════════════════════════════════
+    //
+    // kind：Troop 杂兵 / Elite 精锐 / Boss 首领
+    // func：Carry 主将 / Guard 坦克 / Mage 法师 / Support 辅助 / Summoner 召唤
+    // tags：引用 factions.ron 的 11 个词条 id（空数组 = 白板，不给连携）
+    cards: [
+        // ── 通用编制（五行随房）────────────────────────────
+        (id: "za_bing", name: "杂兵", kind: Troop, proto: Warrior, func: Carry,
+         art: Cleave, rank: 1, element: None, tags: [], reserve: false,
+         note: "县衙差役与乡勇。一杆朴刀，一件号衣——训练为零，人多而已"),
+        (id: "bu_bing", name: "步兵", kind: Troop, proto: Warrior, func: Guard,
+         art: Bulwark, rank: 1, element: None, tags: [], reserve: false,
+         note: "持盾顶在前面的步卒。他不打人，他挡住你打别人的路"),
+        (id: "qi_bing", name: "骑兵", kind: Troop, proto: Assassin, func: Carry,
+         art: Swift, rank: 2, element: None, tags: ["epiphany"], reserve: false,
+         note: "轻骑冲阵。第一合最凶，冲不动就散——所以它才要点亮「显圣」"),
+        (id: "gong_jian_shou", name: "弓箭手", kind: Troop, proto: Ranger, func: Carry,
+         art: Swift, rank: 1, element: None, tags: ["frostbite"], reserve: false,
+         note: "站在后排的弓手。箭伤不重，但中箭的人手脚会慢下来"),
+        (id: "gong_shou", name: "江湖弓手", kind: Troop, proto: Ranger, func: Carry,
+         art: Cleave, rank: 1, element: None, tags: ["frostbite"], reserve: false,
+         note: "绿林里混饭吃的射手。准头一般，胜在站得远"),
+        (id: "dian_shi_wei", name: "殿侍卫", kind: Troop, proto: Tank, func: Guard,
+         art: Bulwark, rank: 2, element: None, tags: ["rite"], reserve: false,
+         note: "官军的重甲卫士。甲厚、刀钝，任务是把门口堵住"),
+        (id: "jiao_tou", name: "禁军教头", kind: Elite, proto: Warrior, func: Carry,
+         art: Charge, rank: 3, element: None, tags: ["rite"], reserve: false,
+         note: "教头出手有章法：先立住阵脚，再一击定胜负"),
+
+        // ── 木 · 郓城县与梁山泊 ────────────────────────────
+        (id: "xian_ya_gong_shou", name: "县衙弓手", kind: Troop, proto: Ranger, func: Carry,
+         art: Swift, rank: 1, element: Some(Wood), tags: ["frostbite"], reserve: false,
+         note: "郓城县衙的弓手。守的是县衙的墙，射的是墙外的人"),
+        (id: "du_tou", name: "都头巡骑", kind: Elite, proto: Warrior, func: Carry,
+         art: Charge, rank: 2, element: Some(Wood), tags: ["epiphany"], reserve: false,
+         note: "都头带巡骑。缉捕的差事，比打仗更像是追人"),
+        (id: "wang_lun", name: "王伦", kind: Elite, proto: Mage, func: Mage,
+         art: Swift, rank: 3, element: Some(Wood), tags: ["divine_war"], reserve: false,
+         note: "白衣秀士占梁山。自己不敢下山，只敢让手下先上"),
+        (id: "du_qian", name: "杜迁", kind: Troop, proto: Warrior, func: Guard,
+         art: Bulwark, rank: 1, element: Some(Wood), tags: [], reserve: false,
+         note: "摸着天杜迁。梁山上最早的一批人，本领平常，资历很老"),
+        (id: "song_wan", name: "宋万", kind: Troop, proto: Tank, func: Guard,
+         art: LastStand, rank: 1, element: Some(Wood), tags: [], reserve: false,
+         note: "云里金刚宋万。块头大，站在那儿就是一道墙"),
+
+        // ── 火 · 押纲军汉与济州官军 ────────────────────────
+        (id: "ya_gang_jun_han", name: "押纲军汉", kind: Troop, proto: Warrior, func: Carry,
+         art: Charge, rank: 1, element: Some(Fire), tags: [], reserve: false,
+         note: "押生辰纲的军汉。丢了担子是死罪，所以他们打得比谁都凶"),
+        (id: "yu_hou", name: "虞候督队", kind: Elite, proto: Warrior, func: Carry,
+         art: Cleave, rank: 3, element: Some(Fire), tags: ["divine_war"], reserve: false,
+         note: "虞候在后面督着。他杀自己人比杀敌人还快"),
+        (id: "ji_zhou_guan_jun", name: "济州官军", kind: Troop, proto: Warrior, func: Guard,
+         art: Bulwark, rank: 2, element: Some(Fire), tags: [], reserve: false,
+         note: "济州调来的官军。甲是新的，心是散的"),
+        (id: "guan_jun_gong_shou", name: "官军弓手", kind: Troop, proto: Ranger, func: Carry,
+         art: Cleave, rank: 2, element: Some(Fire), tags: ["frostbite"], reserve: false,
+         note: "官军的弓手队。齐射的时候，天上会黑一下"),
+        (id: "guan_jun_du_jian", name: "官军都监", kind: Elite, proto: Mage, func: Mage,
+         art: Charge, rank: 3, element: Some(Fire), tags: ["divine_war"], reserve: false,
+         note: "都监掌一军号令。他不用亲自杀你，他让整军一起杀你"),
+        (id: "huang_wen_bing", name: "黄文炳", kind: Boss, proto: Mage, func: Mage,
+         art: Charge, rank: 4, element: Some(Fire), tags: ["divine_war"], reserve: false,
+         note: "无为军在闲通判。一支笔、一张嘴，能要一条命"),
+        (id: "wu_wei_jia_nu", name: "无为军家奴", kind: Troop, proto: Assassin, func: Carry,
+         art: Swift, rank: 1, element: Some(Fire), tags: [], reserve: false,
+         note: "黄文炳的家奴。主人一句话，他们就敢下手"),
+
+        // ── 水 · 老都管、何涛与水军 ────────────────────────
+        (id: "lao_du_guan", name: "老都管", kind: Elite, proto: Support, func: Support,
+         art: LastStand, rank: 3, element: Some(Water), tags: ["offering"], reserve: false,
+         note: "梁中书府里的老都管。不打人，只骂人——骂得军汉不敢退"),
+        (id: "he_tao", name: "何涛", kind: Boss, proto: Warrior, func: Carry,
+         art: Charge, rank: 5, element: Some(Water), tags: ["divine_war"], reserve: false,
+         note: "济州团练使。围剿梁山的主事人，败了就要拿命去填"),
+        (id: "zhang_shun_shui_jun", name: "张顺水军", kind: Troop, proto: Assassin, func: Carry,
+         art: Swift, rank: 2, element: Some(Water), tags: ["frostbite"], reserve: false,
+         note: "水军从水里上来。岸上的人打水里的，先输一半"),
+        (id: "jiang_zhou_shui_jun", name: "江州水军", kind: Troop, proto: Warrior, func: Guard,
+         art: Bulwark, rank: 2, element: Some(Water), tags: [], reserve: false,
+         note: "江州的水军。船板上的步法，比刀法更要紧"),
+        (id: "shui_jun_du_tou", name: "水军都头", kind: Elite, proto: Tank, func: Guard,
+         art: LastStand, rank: 3, element: Some(Water), tags: ["preparation"], reserve: false,
+         note: "水军都头。他站的那块船板，就是整条船的阵眼"),
+        (id: "shui_zhai_tou_mu", name: "水寨头目", kind: Elite, proto: Tank, func: Guard,
+         art: Bulwark, rank: 3, element: None, tags: ["rite"], reserve: false,
+         note: "梁山泊水寨的头目。守寨的人，先学会挨打"),
+
+        // ── 土 · 杨志、李立、揭阳与蔡九 ────────────────────
+        (id: "yang_zhi", name: "杨志", kind: Boss, proto: Warrior, func: Carry,
+         art: LastStand, rank: 5, element: Some(Earth), tags: ["divine_war"], reserve: false,
+         note: "青面兽。这担子若丢了，他这条命也没了——所以他不退"),
+        (id: "li_li_zhuang_ke", name: "李立庄客", kind: Troop, proto: Assassin, func: Carry,
+         art: Swift, rank: 1, element: Some(Earth), tags: ["frostbite"], reserve: false,
+         note: "揭阳岭黑店的庄客。麻药下在酒里，刀藏在柜台下"),
+        (id: "mu_hong_jia_ding", name: "穆弘家丁", kind: Troop, proto: Warrior, func: Guard,
+         art: Bulwark, rank: 2, element: Some(Earth), tags: [], reserve: false,
+         note: "揭阳镇穆家的家丁。镇上一霸，家丁比衙役还横"),
+        (id: "jie_yang_san_ba", name: "揭阳三霸", kind: Elite, proto: Warrior, func: Carry,
+         art: Cleave, rank: 3, element: Some(Earth), tags: ["rite"], reserve: false,
+         note: "揭阳镇的三霸。三个人三个姓，打起来却像一个"),
+        (id: "cai_jiu", name: "蔡九", kind: Boss, proto: Support, func: Support,
+         art: LastStand, rank: 5, element: Some(Earth), tags: ["rite"], reserve: false,
+         note: "江州知府蔡九。午时三刻一到，他只要说一个字"),
+
+        // ── 金 · 水寨、朝廷线与预备役 ──────────────────────
+        (id: "wang_lun_bu_zhong", name: "王伦部众", kind: Troop, proto: Warrior, func: Guard,
+         art: Bulwark, rank: 1, element: Some(Metal), tags: [], reserve: false,
+         note: "王伦的部众。守寨多年，守成了习惯，忘了为什么守"),
+        (id: "gao_ya_nei", name: "高衙内", kind: Elite, proto: Mage, func: Mage,
+         art: Swift, rank: 3, element: Some(Metal), tags: ["divine_war"], reserve: false,
+         note: "高俅的螟蛉之子。他自己不会打仗，但他身后的人会"),
+        (id: "gao_tai_wei", name: "高太尉", kind: Boss, proto: Mage, func: Mage,
+         art: Charge, rank: 5, element: Some(Metal), tags: ["divine_war", "rite"], reserve: true,
+         note: "殿帅府太尉高俅。十节度使听他调遣——本章未至，先备其牌"),
+    ],
+
+    // ══ 逐房编成 ═══════════════════════════════════════════
+    //
+    // 房号与 `enemies.ron` 一一对应：PV、五行、类型都在那份文件里，
+    // 这里只回答"谁站在那里"。非战斗房（4/9/14）不列——
+    // 它们不生成敌情预览，列了也只是永远不会被读到的数据。
+    //
+    // 座位顺序有意义：第一位是"主怪"（精英房的主将、BOSS 房的首领），
+    // 其余按前排到后排填。四个座位以上的房会循环取牌。
+    rooms: [
+        // 幕一 · 郓城县（木）
+        (room: 1, cards: ["xian_ya_gong_shou", "du_tou", "bu_bing"]),
+        // 幕一 · 黄泥冈（火）：押纲军汉
+        (room: 2, cards: ["ya_gang_jun_han", "qi_bing", "gong_shou"]),
+        // 幕一 · 冈上（水，精英）：老都管压阵
+        (room: 3, cards: ["lao_du_guan", "shui_jun_du_tou", "jiang_zhou_shui_jun"]),
+        // 幕一 · 杨志（土，BOSS）
+        (room: 5, cards: ["yang_zhi", "bu_bing", "qi_bing", "gong_shou"]),
+        // 幕二 · 石碣村（火）
+        (room: 6, cards: ["ya_gang_jun_han", "yu_hou", "ji_zhou_guan_jun", "za_bing"]),
+        // 幕二 · 梁山泊水寨（金）
+        (room: 7, cards: ["wang_lun_bu_zhong", "dian_shi_wei", "gao_ya_nei"]),
+        // 幕二 · 聚义厅火并（木，精英）
+        (room: 8, cards: ["wang_lun", "du_qian", "song_wan"]),
+        // 幕二 · 何涛围剿（水，BOSS）
+        (room: 10, cards: ["he_tao", "shui_zhai_tou_mu", "zhang_shun_shui_jun", "gong_jian_shou"]),
+        // 幕三 · 揭阳岭黑店（土）
+        (room: 11, cards: ["li_li_zhuang_ke", "mu_hong_jia_ding", "bu_bing"]),
+        // 幕三 · 浔阳江（金）
+        (room: 12, cards: ["wang_lun_bu_zhong", "jiao_tou", "dian_shi_wei", "qi_bing"]),
+        // 幕三 · 无为军（火，精英）：黄文炳
+        (room: 13, cards: ["huang_wen_bing", "wu_wei_jia_nu", "guan_jun_gong_shou", "guan_jun_du_jian"]),
+        // 幕三 · 江州法场（土，BOSS）：蔡九监斩
+        (room: 15, cards: ["cai_jiu", "jie_yang_san_ba", "mu_hong_jia_ding", "za_bing"]),
+    ],
+)

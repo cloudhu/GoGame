@@ -30,6 +30,7 @@
 pub mod combat;
 pub mod economy;
 pub mod enemies;
+pub mod enemy_cards;
 pub mod equipment;
 pub mod factions;
 pub mod grades;
@@ -58,6 +59,8 @@ pub struct Config {
     pub combat: combat::CombatFile,
     /// 敌人曲线。
     pub enemies: enemies::EnemiesFile,
+    /// 敌将牌与逐房编成。
+    pub enemy_cards: enemy_cards::EnemyCardsFile,
     /// 房间与推进图。
     pub rooms: rooms::RoomsFile,
     /// 经济。
@@ -117,6 +120,7 @@ impl Config {
             grades: read_ron(dir, "grades.ron")?,
             combat: read_ron(dir, "combat.ron")?,
             enemies: read_ron(dir, "enemies.ron")?,
+            enemy_cards: read_ron(dir, "enemy_cards.ron")?,
             rooms: read_ron(dir, "rooms.ron")?,
             economy: read_ron(dir, "economy.ron")?,
             equipment: read_ron(dir, "equipment.ron")?,
@@ -185,6 +189,8 @@ impl Config {
                 damage_mult: self.grades.crushing.damage_mult,
             },
             capture_log: self.combat.capture_log,
+            advance_cost: self.combat.advance.cost,
+            true_mult: self.combat.true_damage.mult,
         };
 
         let rules = Rules {
@@ -193,6 +199,11 @@ impl Config {
             xp,
             battle,
             base_stats: self.combat.base_stats.to_stats(),
+            synergy: self.factions.synergy_rules().ok_or_else(|| {
+                ConfigError::Validation(
+                    "factions.ron 的 axis_resolve_order 与 tags 键集不一致".to_string(),
+                )
+            })?,
         };
         rules.validate()?;
         Ok(rules)
@@ -211,6 +222,7 @@ impl Config {
         self.check_rooms()?;
         self.check_prototypes()?;
         self.check_factions()?;
+        self.check_enemy_cards()?;
         self.check_economy()?;
         self.check_meta()?;
         self.check_pilot()?;
@@ -665,6 +677,39 @@ impl Config {
             ));
         }
 
+        // 射程：0 是"不设限"的哨兵，配置里**不许**用它。
+        // 允许写 0 就等于允许某一行悄悄退回"永远够得着"，
+        // 而那一行在战斗里只会表现为"比别人多打了几下"——没人会去查配置。
+        for p in protos {
+            if p.range == 0 {
+                return Err(ConfigError::Validation(format!(
+                    "原型 {} 的 range 不能为 0（0 是「不设限」哨兵，只留给未接入射程的旧夹具）",
+                    p.key.name()
+                )));
+            }
+            if p.range > 6 {
+                return Err(ConfigError::Validation(format!(
+                    "原型 {} 的 range = {} 超出战场纵深：棋盘单边最多 6 格，\
+                     写更大的数只会让这一行永远原地不动却看不出来",
+                    p.key.name(),
+                    p.range
+                )));
+            }
+        }
+        // 至少要有一个近战（range 1）和一个远程（range ≥ 2）：
+        // 全是近战等于没有射程系统，全是远程等于没有走位——
+        // 两种都能让这一整套机制静默失效。
+        if !protos.iter().any(|p| p.range == 1) {
+            return Err(ConfigError::Validation(
+                "没有任何原型是近战（range 1）：所有人都隔排开打，走位机制不会发生".to_string(),
+            ));
+        }
+        if !protos.iter().any(|p| p.range >= 2) {
+            return Err(ConfigError::Validation(
+                "没有任何原型是远程（range ≥ 2）：射程永远够得着，走位机制不会发生".to_string(),
+            ));
+        }
+
         // 有效战力：EHP 取两条腿的几何平均，DPS 取输出腿。
         // 公式本身在 `tog_core::power::combat_power` 里，这里只做比较——
         // 与 `docs/17 §3` 的配平公式逐项相同，两处若不一致，配平表就是谎言。
@@ -683,9 +728,17 @@ impl Config {
                     p.damage
                 )));
             }
+            // 原型不许是真伤：真伤是**个人身份**（拳脚/内伤，见 `factions.ron`
+            // 的 `damage` 覆盖），把它写在原型上会让整行二十多尊一起变真伤。
+            if p.damage == DamageKindCfg::True {
+                return Err(ConfigError::Validation(format!(
+                    "原型 {name} 写着真实伤害：真伤是逐人的身份，不是原型的形状——                     原型只有物理/法术两条腿"
+                )));
+            }
             let (idle, idle_name) = match p.damage {
                 DamageKindCfg::Physical => (p.mag, "mag"),
                 DamageKindCfg::Magical => (p.atk, "atk"),
+                DamageKindCfg::True => (0.0, "atk"),
             };
             if idle != 0.0 {
                 return Err(ConfigError::Validation(format!(
@@ -1007,15 +1060,18 @@ impl Config {
             let kind = proto.damage.to_kind();
 
             // ③ 反向腿：白值和代价都不许碰它
-            let (idle_stat, idle_name) = match proto.damage {
-                DamageKindCfg::Physical => (GearStatCfg::Mag, "mag"),
-                DamageKindCfg::Magical => (GearStatCfg::Atk, "atk"),
+            // 真伤两条腿都读（取 max），没有"反向腿"，故为 `None`。
+            let idle: Option<(GearStatCfg, &str)> = match proto.damage {
+                DamageKindCfg::Physical => Some((GearStatCfg::Mag, "mag")),
+                DamageKindCfg::Magical => Some((GearStatCfg::Atk, "atk")),
+                DamageKindCfg::True => None,
             };
-            if let Some(m) = g
-                .standing
-                .iter()
-                .chain(g.drawback.iter())
-                .find(|m| m.stat == idle_stat)
+            if let Some((idle_stat, _)) = idle
+                && let Some(m) = g
+                    .standing
+                    .iter()
+                    .chain(g.drawback.iter())
+                    .find(|m| m.stat == idle_stat)
             {
                 return Err(ConfigError::Validation(format!(
                     "{} 装在{}身上却给了{} {:+.0}%：{} 只读{}，这一项一分伤害都不会多打",
@@ -1027,10 +1083,10 @@ impl Config {
                     match proto.damage {
                         DamageKindCfg::Physical => "atk",
                         DamageKindCfg::Magical => "mag",
+                        DamageKindCfg::True => "atk/mag",
                     }
                 )));
             }
-            let _ = idle_name;
 
             // ④ 条件必须可定价，否则整件装备不可验
             let Some(pool) = g.standing_pool(kind) else {
@@ -1305,6 +1361,29 @@ impl Config {
                 "神火上限 {} 超过 9：HUD 按点数画圈（●○），超过 9 个就读不清了。\
                  真要更长的容错，改成按数值显示，别悄悄把上限调高",
                 flame.cap()
+            )));
+        }
+
+        // ⑦ 棋手血量：它是这一局真正的命，配错了就是"一局活不过两败"
+        let life = &self.rooms.life;
+        if life.max == 0 {
+            return Err(ConfigError::Validation(
+                "life.max = 0：血量是单局的命，为 0 等于开局即死".into(),
+            ));
+        }
+        if life.loss_base == 0 {
+            return Err(ConfigError::Validation(
+                "life.loss_base = 0：输一波不掉血，血量就成了一个永远满着的装饰".into(),
+            ));
+        }
+        // 满伤一击不能直接把人打死：那会让"最大伤害"退化成"秒杀"，
+        // 而"差一口气"这条最有价值的失败体验就永远读不出来了。
+        let worst = life.loss_base.saturating_add(life.loss_per_foe_hp);
+        if worst * 2 > life.max {
+            return Err(ConfigError::Validation(format!(
+                "最重一击 {worst} 是血量上限 {} 的一半以上：把把都是两下死，\
+                 血量就退化成'再来两次'，而不是一条能读出'输得多惨'的曲线",
+                life.max
             )));
         }
 
@@ -1709,6 +1788,241 @@ impl Config {
                     "五行羁绊 {} 人档的加成是 {:.3}，应在 (0, 0.25] 内——\
                      超过 25% 就不是「凑一凑」，而是「不凑就别玩」",
                     t.count, t.pct
+                )));
+            }
+        }
+        // ══ 战斗定位（2026-12-07）═══════════════════════════
+        //
+        // 三条，每条对应一种"配了但不起作用"的形态：
+        //   ① 功能定位缺失：卡面写"主将"，打起来按坦克选靶；
+        //   ② 五个功能里有没人用的：那条定位只是配置里的词，不是设计里的角色；
+        //   ③ 真伤占比失控：全员真伤等于取消"物理/法术/真实"三分。
+        let mut funcs: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for pantheon in pantheons {
+            for god in &pantheon.gods {
+                *funcs.entry(format!("{:?}", god.func)).or_insert(0) += 1;
+            }
+        }
+        for func in crate::factions::FuncCfg::ALL {
+            let key = format!("{func:?}");
+            let n = funcs.get(&key).copied().unwrap_or(0);
+            if n == 0 {
+                return Err(ConfigError::Validation(format!(
+                    "功能定位「{key}」没有任何英雄使用——它在设计里是一个角色，                     不是配置里一个可选的词"
+                )));
+            }
+        }
+        // 主将/坦克/法师/辅助是骨架，每种至少 5 尊；召唤是特色位，至少 1 尊即可。
+        for (key, floor) in [("Carry", 5usize), ("Guard", 5), ("Mage", 5), ("Support", 5)] {
+            let n = funcs.get(key).copied().unwrap_or(0);
+            if n < floor {
+                return Err(ConfigError::Validation(format!(
+                    "功能定位「{key}」只有 {n} 尊，应 ≥{floor}——                     少于这个数，该位置在多数阵容里都凑不出可换的人"
+                )));
+            }
+        }
+        // 真伤是有代价的第三腿（`true_damage.mult` < 1）。超过 8 尊（108 的 7%）
+        // 就不再是"拳脚高手的性格"，而是"一整套更优的伤害类型"。
+        let true_gods = pantheons
+            .iter()
+            .flat_map(|p| p.gods.iter())
+            .filter(|g| g.damage == Some(crate::combat::DamageKindCfg::True))
+            .count();
+        if true_gods > 8 {
+            return Err(ConfigError::Validation(format!(
+                "有 {true_gods} 尊带真实伤害，应 ≤8——真伤无视减免，                 超过这个数就变成「更优的伤害类型」而不是少数人的性格"
+            )));
+        }
+
+        // ══ 词条的战斗面（连携）════════════════════════════
+        //
+        // 顺序表必须与词条键集**完全一致**：多一个 id 是错字，少一个 id
+        // 等于那条词条永远不被结算——而两种情况都不会在战斗里报错。
+        let order = &self.factions.axis_resolve_order;
+        if order.len() != self.factions.tags.len() {
+            return Err(ConfigError::Validation(format!(
+                "axis_resolve_order 有 {} 项，词条有 {} 条——顺序表漏一条，\
+                 那条词条就永远不会被点亮",
+                order.len(),
+                self.factions.tags.len()
+            )));
+        }
+        let mut order_seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for id in order {
+            if !order_seen.insert(id.as_str()) {
+                return Err(ConfigError::Validation(format!(
+                    "axis_resolve_order 里「{id}」出现了两次"
+                )));
+            }
+            if !tag_ids.contains(&id.as_str()) {
+                return Err(ConfigError::Validation(format!(
+                    "axis_resolve_order 引用了不存在的词条「{id}」"
+                )));
+            }
+        }
+        for tag in &self.factions.tags {
+            let b = &tag.battle;
+            if !b.pct.is_finite() || b.pct <= 0.0 || b.pct > 50.0 {
+                return Err(ConfigError::Validation(format!(
+                    "词条「{}」的战斗加成 {:.1}% 越界：应在 (0, 50]——\
+                     单条词条一次就加一半以上，链一接起来就没法查是谁加的",
+                    tag.name, b.pct
+                )));
+            }
+            if b.chain > 3 {
+                return Err(ConfigError::Validation(format!(
+                    "词条「{}」一次传播 {} 跳，应 ≤3——三跳已经能点满半支队伍",
+                    tag.name, b.chain
+                )));
+            }
+        }
+        if !self
+            .factions
+            .tags
+            .iter()
+            .any(|t| t.battle.when == crate::factions::TagWhenCfg::BattleStart)
+        {
+            return Err(ConfigError::Validation(
+                "没有任何词条在开战时机结算：连携链没有起点".to_string(),
+            ));
+        }
+        // 相生对必须覆盖五行成环（5 对）：第二词条槽与双子共鸣都读它。
+        let pairs = &self.factions.dual_resonance;
+        if pairs.len() != 5 {
+            return Err(ConfigError::Validation(format!(
+                "相生对应有 5 对（金水木火土成环），实际 {}",
+                pairs.len()
+            )));
+        }
+        self.factions.synergy_rules().ok_or_else(|| {
+            ConfigError::Validation("词条无法折成规则层连携表（见 axis_resolve_order）".to_string())
+        })?;
+        self.factions
+            .synergy_rules()
+            .ok_or_else(|| ConfigError::Validation("连携表缺失".to_string()))?
+            .validate()
+            .map_err(|e| ConfigError::Validation(e.to_string()))?;
+
+        Ok(())
+    }
+
+    /// 敌将牌自检（`docs/23 §4`）。
+    ///
+    /// 七条，按"配错了会怎样"排序：
+    /// 1. 牌 id 重复 → 存档与面板反查会串人；
+    /// 2. 引用不存在的牌 → 该房少一个人，而排位仍然按座位循环；
+    /// 3. 五行与 `enemies.ron` 不一致 → 面板说土、打起来半队火，相克失效；
+    /// 4. BOSS 房的第一位不是首领 → 玩家打"BOSS 房"却看不到 BOSS；
+    /// 5. 词条引用不存在 → 连携链上出现一个永远点不亮的节点；
+    /// 6. 原型不存在 → 射程与伤害腿无处可查；
+    /// 7. 非预备役的牌没有任何房使用 → 配置里攒下一批永远不会出现的敌人。
+    fn check_enemy_cards(&self) -> Result<(), ConfigError> {
+        use crate::enemy_cards::EnemyKindCfg;
+        let file = &self.enemy_cards;
+        let mut ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for card in &file.cards {
+            if !ids.insert(card.id.as_str()) {
+                return Err(ConfigError::Validation(format!(
+                    "敌将牌 id「{}」重复",
+                    card.id
+                )));
+            }
+            if card.name.trim().is_empty() || card.note.trim().is_empty() {
+                return Err(ConfigError::Validation(format!(
+                    "敌将牌「{}」缺名字或设定说明——面板上会留两行空白",
+                    card.id
+                )));
+            }
+            if !(1..=5).contains(&card.rank) {
+                return Err(ConfigError::Validation(format!(
+                    "敌将牌「{}」的阶位是 {}，应在 1..=5",
+                    card.name, card.rank
+                )));
+            }
+            if self.combat.prototype(card.proto).is_none() {
+                return Err(ConfigError::Validation(format!(
+                    "敌将牌「{}」引用了不存在的原型 {:?}",
+                    card.name, card.proto
+                )));
+            }
+            for tag in &card.tags {
+                if self.factions.tag(tag).is_none() {
+                    return Err(ConfigError::Validation(format!(
+                        "敌将牌「{}」引用了不存在的词条「{tag}」",
+                        card.name
+                    )));
+                }
+            }
+        }
+
+        // 逐房：每个**有战斗波的房**都必须有编成。
+        //
+        // 非战斗房（`type: "none"`，商店/事件）不生成敌情预览，
+        // 要求它们也配一套牌只会让配置里多三行永远不会被读到的数据。
+        for room in &self.enemies.rooms {
+            if room.kind != "none" && file.roster(room.room).is_none() {
+                return Err(ConfigError::Validation(format!(
+                    "房 {}（{}）没有敌将牌编成——整备期会读到一个空的敌情面板",
+                    room.room, room.kind
+                )));
+            }
+        }
+        let mut used: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for room in &file.rooms {
+            if !(1..=15).contains(&room.room) {
+                return Err(ConfigError::Validation(format!(
+                    "敌将牌房号 {} 越界，应在 1..=15",
+                    room.room
+                )));
+            }
+            if room.cards.is_empty() {
+                return Err(ConfigError::Validation(format!(
+                    "房 {} 的敌将牌编成为空",
+                    room.room
+                )));
+            }
+            let want = self.enemies.room_element(room.room);
+            for id in &room.cards {
+                let card = file.card(id).ok_or_else(|| {
+                    ConfigError::Validation(format!(
+                        "房 {} 引用了不存在的敌将牌「{id}」",
+                        room.room
+                    ))
+                })?;
+                used.insert(card.id.as_str());
+                if let (Some(card_el), Some(room_el)) = (card.element, want)
+                    && card_el.to_element() != room_el
+                {
+                    return Err(ConfigError::Validation(format!(
+                        "敌将牌「{}」是 {:?}，而房 {} 在 enemies.ron 里是 {:?}——面板上的五行与本房不一致，相克判断会失效",
+                        card.name,
+                        card_el.to_element(),
+                        room.room,
+                        room_el
+                    )));
+                }
+            }
+            // BOSS 房：第一位必须是首领。
+            let is_boss_room = self
+                .enemies
+                .rooms
+                .iter()
+                .any(|r| r.room == room.room && r.kind == "boss");
+            if is_boss_room {
+                let first = file.card(&room.cards[0]).expect("上面已校验存在");
+                if first.kind != EnemyKindCfg::Boss {
+                    return Err(ConfigError::Validation(format!(
+                        "房 {} 是 BOSS 房，但第一位「{}」是 {:?}——                         玩家会打一整波都看不到首领",
+                        room.room, first.name, first.kind
+                    )));
+                }
+            }
+        }
+        for card in &file.cards {
+            if !card.reserve && !used.contains(card.id.as_str()) {
+                return Err(ConfigError::Validation(format!(
+                    "敌将牌「{}」不在任何房里，也不是预备役——                     它永远打不出来；要么排进编成，要么标 `reserve: true`",
+                    card.name
                 )));
             }
         }

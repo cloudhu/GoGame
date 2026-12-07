@@ -392,6 +392,8 @@ mod tests {
                 disadvantage: 0.90,
             },
             capture_log: false,
+            advance_cost: 50.0,
+            true_mult: 0.62,
         }
     }
 

@@ -178,6 +178,9 @@ impl Plugin for InputSimPlugin {
             "sell" => {
                 app.add_systems(PostStartup, prime_sell);
             }
+            "battle" => {
+                app.add_systems(PostStartup, prime_battle);
+            }
             _ => {}
         }
     }
@@ -268,6 +271,32 @@ fn prime_sell(mut hand: ResMut<Hand>, pool: Res<CardPool>) {
         return;
     };
     hand.slots[0] = Some(HandCard::Hero(card));
+}
+
+/// 预置：两张同名 + 一张别的英雄牌，供开战脚本用。
+///
+/// `battle` 脚本要验的是「布阵 → 合成一次 → 点开战 → 真进战斗」。
+/// 起手 `start_deck: []` 之后它第一步就点在装备牌上，三次出牌全部落空，
+/// 于是结论永远 FAIL——看起来像"开战按钮坏了"，实际是夹具不成立。
+///
+/// 只补夹具，不改规则：牌从卡池取，打出去走的仍是 `play_card` 那条路。
+fn prime_battle(mut hand: ResMut<Hand>, pool: Res<CardPool>) {
+    let cards = pool.cards();
+    let Some(pair) = cards.first().cloned() else {
+        println!("[sim] 卡池为空，开战预置跳过");
+        return;
+    };
+    // 第三张要**不同名**：同名会继续合成，验不到"第二尊单独上阵"。
+    let Some(other) = cards.iter().find(|c| c.name != pair.name).cloned() else {
+        println!("[sim] 卡池只有一个名字，开战预置只补了同名一对");
+        hand.slots[0] = Some(HandCard::Hero(pair.clone()));
+        hand.slots[1] = Some(HandCard::Hero(pair));
+        return;
+    };
+    println!("[sim] 开战预置：{}×2 + {}", pair.name, other.name);
+    hand.slots[0] = Some(HandCard::Hero(pair.clone()));
+    hand.slots[1] = Some(HandCard::Hero(pair));
+    hand.slots[2] = Some(HandCard::Hero(other));
 }
 
 /// 预置：场上站满，手里拿一张**场上没有**的牌。

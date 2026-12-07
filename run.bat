@@ -156,11 +156,14 @@ echo   [6]  deploy_start.png  fresh run: 3 gods, 2 cards
 echo   [7]  start_fresh.png   real start: empty board, 3 cards
 echo   [8]  start_battle.png  after clicking the Battle button
 echo   [9]  start_retry.png   lost a wave, retrying (flame 2/3)
+echo   [a]  settle_reward.png post-battle bill (win)
+echo   [b]  settle_map.png   map: pick the next station
+echo   [c]  battle_tint.png  hit glow tinted by attacker
 echo   [0]  Back
 echo  ------------------------------------------------------------
 echo.
 set "SEL="
-set /p "SEL=Select [0-9]: "
+set /p "SEL=Select [0-9a-c]: "
 
 if "%SEL%"=="0" goto MENU
 if "%SEL%"=="1" goto CAP_READY
@@ -172,6 +175,9 @@ if "%SEL%"=="6" goto CAP_DEPLOY
 if "%SEL%"=="7" goto CAP_START
 if "%SEL%"=="8" goto CAP_START_BATTLE
 if "%SEL%"=="9" goto CAP_START_RETRY
+if /i "%SEL%"=="a" goto CAP_REWARD
+if /i "%SEL%"=="b" goto CAP_MAP
+if /i "%SEL%"=="c" goto CAP_TINT
 echo  Invalid selection.
 timeout /t 2 >nul
 goto CAPTURE_MENU
@@ -256,6 +262,46 @@ set "TOG_AUTOPLAY=1"
 set "TOG_AUTOFLOW=1"
 set "TOG_CAPTURE=screenshots/start_retry.png"
 set "TOG_CAPTURE_DELAY=85"
+goto DO_CAPTURE
+
+rem The post-battle bill. No TOG_AUTOFLOW: the reward screen is a terminal
+rem state on that path, so any delay past the first fight lands on it.
+:CAP_REWARD
+call :CLEAR_ENV
+call :NEED_CARGO
+set "TOG_AUTO_DEPLOY=1"
+set "TOG_AUTOPLAY=1"
+set "TOG_AUTO_EQUIP=3"
+set "TOG_AUTO_TALENT=1"
+set "TOG_CAPTURE=screenshots/settle_reward.png"
+set "TOG_CAPTURE_DELAY=20"
+goto DO_CAPTURE
+
+rem The map. AUTOFLOW is on, and MAP_DWELL widens the 0.8s window to 20s so
+rem the delay only has to land after the third wave of station 1.
+:CAP_MAP
+call :CLEAR_ENV
+call :NEED_CARGO
+set "TOG_AUTO_DEPLOY=1"
+set "TOG_AUTOPLAY=1"
+set "TOG_AUTOFLOW=1"
+set "TOG_AUTO_EQUIP=3"
+set "TOG_AUTO_TALENT=1"
+set "TOG_MAP_DWELL=20"
+set "TOG_CAPTURE=screenshots/settle_map.png"
+set "TOG_CAPTURE_DELAY=40"
+goto DO_CAPTURE
+
+rem Attacker-tinted hit glow. No VFX_HOLD: the sphere lives 0.15-0.24s and
+rem the point of the shot is the REAL size, so we time it into the fight.
+:CAP_TINT
+call :CLEAR_ENV
+call :NEED_CARGO
+set "TOG_AUTO_DEPLOY=1"
+set "TOG_AUTOPLAY=1"
+set "TOG_AUTO_EQUIP=3"
+set "TOG_CAPTURE=screenshots/battle_tint.png"
+set "TOG_CAPTURE_DELAY=6.9"
 goto DO_CAPTURE
 
 :DO_CAPTURE

@@ -29,6 +29,38 @@ pub struct CombatFile {
     pub capture_log: bool,
     /// 暴击策略。
     pub crit: CritCfg,
+    /// 走位（够不着目标时前进）的代价。
+    pub advance: AdvanceCfg,
+    /// 真实伤害的基数折扣。
+    pub true_damage: TrueDamageCfg,
+}
+
+/// 真实伤害参数。
+///
+/// 单独成段而不是塞进 `base_stats`：它不改变任何一尊神的属性，
+/// 只回答"无视减免要付多少代价"。与 `mitigation` / `elements` 同类。
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct TrueDamageCfg {
+    /// 真实伤害相对攻击基数的倍率（`(0, 1)`）。
+    ///
+    /// 取 0.62 的理由：减免封顶 75% 时，物理只能打出 25%，
+    /// 而真伤打 62%——对重甲是 2.5 倍收益；对纸甲（减免 14%）则是 0.72 倍，
+    /// 明显吃亏。两端都成立，"真伤克坦克、被脆皮克制"才是一条真对策。
+    pub mult: f32,
+}
+
+/// 走位参数。
+///
+/// 单独成段而不是塞进 `base_stats`：它不回血、不加攻，它回答的是
+/// "一次走位背多少债"。与 `mitigation` / `elements` 同类——是**节奏参数**。
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct AdvanceCfg {
+    /// 前进一步扣多少行动条（0..=100）。
+    ///
+    /// 取 100 等于"走一步 = 少打一轮"，近战从后排到贴脸白丢两轮，
+    /// 整条近战职业会因此不可用；取 50 是"走一步 = 半轮"，
+    /// 惩罚真实但不至于让前排变负担。
+    pub cost: f32,
 }
 
 impl CombatFile {
@@ -207,6 +239,8 @@ pub enum DamageKindCfg {
     Physical,
     /// 法术：`mag` 打 `res`。
     Magical,
+    /// 真实：无视减免，按 `true_damage.mult` 打折。
+    True,
 }
 
 impl DamageKindCfg {
@@ -216,6 +250,7 @@ impl DamageKindCfg {
         match self {
             Self::Physical => DamageKind::Physical,
             Self::Magical => DamageKind::Magical,
+            Self::True => DamageKind::True,
         }
     }
 }
@@ -250,6 +285,17 @@ pub struct PrototypeCfg {
     pub pen: f32,
     /// 这个原型的伤害走哪条腿。
     pub damage: DamageKindCfg,
+    /// 攻击距离，以战场纵深的格为单位。
+    ///
+    /// # 为什么在原型上，而不是在每尊神上
+    ///
+    /// "够不着就先走过去"是**职业的形状**，不是个人的性格：战士贴脸、
+    /// 游侠隔排射。108 尊逐人写射程会立刻分叉成 108 个"我为什么这么远"，
+    /// 而它们全都只是六个数字的派生。
+    ///
+    /// 单位是纵深格：我方前排(0) 与敌方前排(1) 相距 1，敌方后排(3) 相距 3。
+    /// 所以 1 = 只能打相邻，2～3 = 能越过一排，4+ = 全場。
+    pub range: u8,
 }
 
 impl PrototypeCfg {

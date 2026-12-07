@@ -14,6 +14,8 @@
 //! 战力 +2% 能让胜率从 18.6% 跳到 47.5%。这种模型下配平无法插值。
 //! 本引擎改为真实推进血量，胜负由"谁先被打空"决定，并保留超时按剩余血量比例判定。
 
+use crate::synergy::{TagStat, TagWhen};
+
 /// 阵营。目前只需区分敌我。
 ///
 /// `serde` 派生只在开 `serde` feature 时出现，服务于对账导出（见 `Cargo.toml`）。
@@ -33,6 +35,18 @@ impl Side {
         match self {
             Side::Player => Side::Enemy,
             Side::Enemy => Side::Player,
+        }
+    }
+
+    /// 朝对面推进一格的方向（`front` 轴的增量）。
+    ///
+    /// 放这里而不是 `Unit` 上：方向是阵营的性质，不是单位的性质——
+    /// 一个"往哪边走"的方法挂在单位上，读起来像每尊神可能有自己的方向。
+    #[must_use]
+    pub fn forward(self) -> i16 {
+        match self {
+            Self::Player => 1,
+            Self::Enemy => -1,
         }
     }
 }
@@ -75,24 +89,52 @@ pub enum DamageKind {
     Physical,
     /// 法术：`mag` 打 `res`。
     Magical,
+    /// 真实：不吃任何减免，代价是**基数打折**。
+    ///
+    /// # 为什么需要第三种（2026-12-07）
+    ///
+    /// 定位三轴里"伤害定位"只有物理/法术两条腿时，"真实伤害"这个
+    /// 卡牌语言里的固定角色无处安放。玩家的直觉是"真伤能穿盾"，
+    /// 而两条腿的引擎里没有"穿盾"这个概念——只能把真伤做成"再来一次物理"，
+    /// 那它就只是数值更高，不是另一种伤害。
+    ///
+    /// 实现上真伤取 `max(atk, mag)` 当基数、按 [`BattleRules::true_mult`] 打折，
+    /// **防御取 0**（减免归零）。对高防目标收益显著、对纸甲目标反而略亏，
+    /// 于是"真伤克坦克"是一条真实的对策，而不是一句卡面文案。
+    True,
 }
 
 impl DamageKind {
     /// 攻击方用哪一项当输出基数。
+    ///
+    /// 真实伤害取两条腿里**高的那条**：真伤是"这个单位本身的杀伤力"，
+    /// 不该因为它的属性恰好摊在另一条腿上就变成废物。
     #[must_use]
     pub fn offense(self, stats: &Stats) -> f32 {
         match self {
             Self::Physical => stats.atk,
             Self::Magical => stats.mag,
+            Self::True => stats.atk.max(stats.mag),
         }
     }
 
-    /// 防御方用哪一项当减免基数。
+    /// 防御方用哪一项当减免基数。真实伤害恒为 0。
     #[must_use]
     pub fn resistance(self, stats: &Stats) -> f32 {
         match self {
             Self::Physical => stats.def,
             Self::Magical => stats.res,
+            Self::True => 0.0,
+        }
+    }
+
+    /// 中文名。卡面与战报都用它，界面上不该出现英文。
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Physical => "物理",
+            Self::Magical => "法术",
+            Self::True => "真实",
         }
     }
 }
@@ -269,6 +311,23 @@ pub struct BattleRules {
     /// 实机开着（玩家要看"为什么输了"）；模拟器关掉——几十万场战斗，
     /// 每次分配一个 `Vec<BattleEvent>` 是纯浪费，且没人读。
     pub capture_log: bool,
+    /// 朝目标推进一步的行动条代价（0..=100）。
+    ///
+    /// # 为什么不是 100
+    ///
+    /// 100 等于"移动一次就是一整轮"，近战从后排走到贴脸要两轮，
+    /// 一局里等于白送对方两轮输出——那会让"近战"整体不可用，而不是"近战更强"。
+    /// 50 表示"前进比出手便宜一半"：惩罚存在（DPS 确实降了），
+    /// 但不至于让前排英雄变成负担。
+    pub advance_cost: f32,
+    /// 真实伤害的基数折扣（`(0, 1)`）。
+    ///
+    /// # 为什么必须有折扣
+    ///
+    /// 真实伤害无视减免。对减免 50% 的目标，1:1 的真伤等于两倍物理；
+    /// 若不打折，"谁带真伤"就变成唯一正确的答案。折扣把它的强度拉回到
+    /// "对高防更强、对低防更弱"的区间——这正是"真伤克坦克"该有的样子。
+    pub true_mult: f32,
 }
 
 /// 参数校验错误。配置写错要在加载期炸，不能等到战斗中算出 NaN。
@@ -286,6 +345,10 @@ pub enum RulesError {
     InvalidDefGrowth,
     /// 相克倍率必须为正；克制方 > 1、被克方 < 1。
     InvalidElements,
+    /// 前进代价必须在 `(0, 100]` 内。
+    InvalidAdvanceCost,
+    /// 真实伤害折扣必须在 `(0, 1)` 内。
+    InvalidTrueMult,
 }
 
 impl core::fmt::Display for RulesError {
@@ -306,6 +369,16 @@ impl core::fmt::Display for RulesError {
                 f,
                 "相克参数非法：要求 advantage > 1 且 0 < disadvantage < 1\
                  （写反了会得到「克制对方反而伤害更低」）"
+            ),
+            Self::InvalidAdvanceCost => write!(
+                f,
+                "前进代价非法：要求 0 < cost ≤ 100（> 100 会让一次前进扣成负数\
+                 行动条，等于把「走一步」变成「少打两轮」）"
+            ),
+            Self::InvalidTrueMult => write!(
+                f,
+                "真实伤害折扣非法：要求 0 < mult < 1（≥ 1 等于「真伤全面优于物理」，\
+                 所有卡都会想带真伤）"
             ),
         }
     }
@@ -348,6 +421,12 @@ impl BattleRules {
             || !(e.disadvantage > 0.0 && e.disadvantage < 1.0)
         {
             return Err(RulesError::InvalidElements);
+        }
+        if !self.advance_cost.is_finite() || self.advance_cost <= 0.0 || self.advance_cost > 100.0 {
+            return Err(RulesError::InvalidAdvanceCost);
+        }
+        if !self.true_mult.is_finite() || !(self.true_mult > 0.0 && self.true_mult < 1.0) {
+            return Err(RulesError::InvalidTrueMult);
         }
         Ok(())
     }
@@ -406,6 +485,42 @@ pub struct Unit {
     pub stats: Stats,
     /// 阵位。
     pub pos: BoardPos,
+    /// 战场纵深：**攻击距离用的那根轴**。
+    ///
+    /// # 为什么不是 `pos.row`
+    ///
+    /// `row` 是"离自己河岸第几排"，两方各有一套，同一个 `row` 在两侧
+    /// 表示两片不同的地。拿它直接相减会得到"双方前排距离 0"这种反物理结果，
+    /// 于是近战永远"已经贴脸"。`front` 把两侧拼成一根连续的轴：
+    ///
+    /// ```text
+    ///   敌方后排 3 | 敌方中排 2 | 敌方前排 1 | 河 0 | 我方前排 0 …（负数往后退）
+    /// ```
+    ///
+    /// 由 `row` 与阵营推出（见 [`Self::front_of`]），开局与座位一致；
+    /// 之后只由 [`Battle::step`] 在"够不着"时朝对方推一格。**这是唯一写路径**，
+    /// 表现层读它、不自己模拟位移（否则会有第二套真相）。
+    pub front: i16,
+    /// 攻击距离，以 `front` 的格为单位。**`0` = 不设限**。
+    ///
+    /// 哨兵语义与本项目其他新机制一致：没调 [`Unit::with_range`] 的单位
+    /// 行为与射程上线之前逐字相同（永远"够得着"，一步不动），
+    /// 所以旧夹具、旧量具基线不需要重新算。
+    pub range: u8,
+    /// 功能定位（[`crate::role::Func`]）。**`None` = 不参与定位机制**。
+    ///
+    /// 哨兵语义与 `range` 一致：没调 [`Unit::with_func`] 的单位选靶行为
+    /// 与定位上线之前逐位相同，所以旧夹具与历史基线不需要重算。
+    ///
+    /// 有功能定位时，它只改**选靶偏好**（见 [`Battle::pick_target_in_reach`]），
+    /// 不改任何数值——"主将优先收割、法师优先打最密的一列"是战术语言，
+    /// 不该偷偷带一条伤害乘区。
+    pub func: Option<crate::role::Func>,
+    /// 词条列表。空表示没有词条（旧夹具、普通杂兵）。
+    ///
+    /// 词条的**战斗面**（开战增益、命中减速、阵亡传递等）在
+    /// [`crate::synergy`] 里结算；这里只负责携带。
+    pub tags: Vec<crate::synergy::TagSlot>,
     /// 当前血量。
     pub hp: f32,
     /// 行动条 0..100。
@@ -447,6 +562,10 @@ impl Unit {
             level,
             stats,
             pos,
+            front: Self::front_of(side, pos.row),
+            range: 0,
+            func: None,
+            tags: Vec::new(),
             hp,
             atb: 0.0,
             crit: CritCounter::from_rate(stats.crit_rate),
@@ -513,6 +632,102 @@ impl Unit {
         self
     }
 
+    /// 相对行号 → 战场纵深。两侧拼成一根连续的轴，河线夹在中间。
+    ///
+    /// 我方 `row 0` 是 0（贴着河），敌人 `row 0` 是 1——**相邻，但不重叠**。
+    /// 这半格的错位就是"双方前排能互相打到"的物理依据；若两侧都映射到 0，
+    /// 前排之间距离为 0，射程 1 的近战会顺手打到敌方这个格子里，
+    /// 于是"贴脸"和"穿过对方"变成同一件事。
+    #[must_use]
+    pub fn front_of(side: Side, row: u8) -> i16 {
+        match side {
+            Side::Player => -i16::from(row),
+            Side::Enemy => i16::from(row) + 1,
+        }
+    }
+
+    /// 指定攻击距离。链式调用，理由与 [`Unit::with_damage_kind`] 相同。
+    ///
+    /// `0` 表示不设限（旧口径）。传 0 与不调用它是等价的，写出来只是
+    /// 为了让"这一尊不参与射程机制"在调用点可见。
+    #[must_use]
+    pub fn with_range(mut self, range: u8) -> Self {
+        self.range = range;
+        self
+    }
+
+    /// 指定功能定位。链式调用，理由与 [`Unit::with_damage_kind`] 相同。
+    #[must_use]
+    pub fn with_func(mut self, func: Option<crate::role::Func>) -> Self {
+        self.func = func;
+        self
+    }
+
+    /// 挂上词条。链式调用，理由与 [`Unit::with_damage_kind`] 相同。
+    #[must_use]
+    pub fn with_tags(mut self, tags: Vec<crate::synergy::TagSlot>) -> Self {
+        self.tags = tags;
+        self
+    }
+
+    /// 三条轴的组合视图（卡面、属性面板用）。
+    ///
+    /// 没有功能定位时回落到 [`crate::role::Func::Carry`] 仅仅是**展示**需要：
+    /// 战斗里 `func == None` 仍走旧选靶，不因为这一行而改变行为。
+    #[must_use]
+    pub fn battle_role(&self) -> crate::role::BattleRole {
+        crate::role::BattleRole::of(
+            self.range,
+            self.dmg_kind,
+            self.func.unwrap_or(crate::role::Func::Carry),
+        )
+    }
+
+    /// 与另一单位的纵深距离。**只算纵深，不算列**。
+    ///
+    /// 列是左右，行军是直线前压；把列距也算进"够不着"会让侧翼单位
+    /// 永远差那零点几格，然后朝一个打不到的方向一直走。
+    #[must_use]
+    pub fn distance_to(&self, other: &Unit) -> i16 {
+        (self.front - other.front).abs()
+    }
+
+    /// 目标是否在攻击距离之内。`range == 0` 恒为真（旧口径）。
+    #[must_use]
+    pub fn in_range(&self, other: &Unit) -> bool {
+        self.range == 0 || self.distance_to(other) <= i16::from(self.range)
+    }
+
+    /// 朝目标推进一格。返回推进后的纵深。
+    ///
+    /// 参数是目标的纵深而不是 `&Unit`：调用点同时要可变借自己、不可变借目标，
+    /// 传引用就得先 `split_at_mut`，而那会让"谁在动"淹没在借用体操里。
+    ///
+    /// 最多推进到与目标**相邻**为止：再往前就是穿过对方，而"站在同一个格子里"
+    /// 在这个模型里没有定义，硬写会得到 dist = 0 这种既不算贴脸也不算离开的状态。
+    fn advance_toward(&mut self, target_front: i16) -> i16 {
+        let dir = self.side.forward();
+        // 已经贴脸，或已经站在目标身后：不动。
+        //
+        // 后半句不该在产线里出现（走位上限就是"相邻"），但它挡住的是
+        // 一类**瞬移**：若某天夹具把目标放在自己身后，`min/max` 会把
+        // front 一把拉到目标的另一侧，看起来像"一闪身穿过去了"，
+        // 而没有任何断言会红。
+        let delta = self.front - target_front;
+        if delta.abs() <= 1 || delta * dir > 0 {
+            return self.front;
+        }
+        let want = self.front + dir;
+        // 推到相邻就停：`|want − target|` 至少留 1。
+        let limit = target_front - dir;
+        self.front = if dir > 0 {
+            want.min(limit)
+        } else {
+            want.max(limit)
+        };
+        self.front
+    }
+
     /// 是否触发「神威碾压」：自身已达解锁等级，且目标等级低于自身规定比例。
     #[must_use]
     pub fn crushes(&self, target: &Unit, crushing: &Crushing) -> bool {
@@ -573,6 +788,48 @@ pub enum BattleEvent {
         unit: u32,
         /// 所属阵营。
         side: Side,
+    },
+    /// 一次前进（够不着目标时朝它推一格）。
+    ///
+    /// # 为什么要进战报
+    ///
+    /// 位置推进是规则层的事（`docs/02 §7`），表现层不许自己模拟——否则
+    /// "画面上往前挪了"和"规则上还在后排"会各说各话。让它进战报，
+    /// 表现层就只有一个来源：规则层说谁走到哪了，画面照着播。
+    Advance {
+        /// 逻辑帧号。
+        tick: u32,
+        /// 前进的单位 id。
+        unit: u32,
+        /// 所属阵营。
+        side: Side,
+        /// 前进前的纵深。
+        from: i16,
+        /// 前进后的纵深。
+        to: i16,
+    },
+    /// 一次词条连携（开战链或被战斗钩子点亮）。
+    ///
+    /// # 为什么进战报
+    ///
+    /// 连携是"这一波为什么赢"里最容易说不清的一环：属性面板上看不到加成，
+    /// 玩家只看到伤害忽然高了一截。把它写进战报，失败/胜利才有归因入口
+    /// （`docs/08 P2`）。
+    Synergy {
+        /// 逻辑帧号。开战链为 0。
+        tick: u32,
+        /// 谁的词条被点着。
+        unit: u32,
+        /// 加成落在谁身上。
+        target: u32,
+        /// 所属阵营。
+        side: Side,
+        /// 哪条词条。
+        tag: crate::synergy::Tag,
+        /// 链深（0 = 开战那一刻亮的）。
+        depth: u8,
+        /// 加成的百分比。
+        pct: f32,
     },
     /// 超时结算。
     Timeout {
@@ -719,6 +976,132 @@ impl Battle {
         best.map(|(_, i)| i)
     }
 
+    /// 功能定位给出的选靶偏好。只返回**够得着**的目标；够不着返回 `None`，
+    /// 由上层回落到"旧偏好 / 最近"两档。
+    ///
+    /// 唯一的哨兵是 `func == None`（没设功能定位 → 完全走旧口径）。
+    /// 射程 `0` 表示"不设限"，此时"射程内"等于"全部敌人"，无需单独分支——
+    /// 见函数体里那段注释（曾经的 `range == 0 → 跳过` 让整条轴静默失效）。
+    ///
+    /// # 三条规则，与卡面文案一一对应
+    ///
+    /// - 主将（[`Func::Carry`]）：**残血优先**。收割是这个位置的职责，
+    ///   也解释了"为什么主将站后排也要把射程做到 3"——它要能补到最残的那个。
+    /// - 法师（[`Func::Mage`]）：**最密的一列**。没有真正的范围伤害时，
+    ///   "挑人最多的那列打"是法师唯一能读出来的战术差异。
+    /// - 坦克/辅助/召唤：不设偏好，沿用"同列最前"的旧口径。
+    ///   坦克的职责是站住，不是挑人；辅助的输出本来就不是重点；
+    ///   召唤的差异在词条链上（见 `tog_core::synergy`），不在选靶上。
+    ///
+    /// 并列时按 (距离, 行, id) 排序，与旧口径同一套，保证确定性。
+    fn func_preferred(&self, attacker: &Unit) -> Option<usize> {
+        let func = attacker.func?;
+        // 这里**不能**再加"射程 0 就跳过"的哨兵。
+        //
+        // 2026-12-07 踩过一次：原先写的是 `if attacker.range == 0 { return None }`，
+        // 本意是保护旧夹具逐位不变。结果是**功能定位被射程静默关掉**——
+        // 量具的玩家单位不设射程（`range == 0` 语义是"不设限"），
+        // 于是「主将优先收割残血」在量具里从未生效，量出来的是一个
+        // 没有功能定位的游戏。一给量具补上射程，同一份配置从 Lv28 跳到 Lv70。
+        //
+        // 真正需要保护的哨兵是 `func`：没设功能定位（`None`）才退回旧口径。
+        // 射程 0 的含义是"够得着任何人"，那么"射程内最残血"就等于"最残血"，
+        // 语义自洽，不需要另一条分支。
+        let enemy = attacker.side.opposite();
+        let in_reach = |u: &Unit| u.side == enemy && u.alive && attacker.in_range(u);
+        match func {
+            crate::role::Func::Carry => self
+                .units
+                .iter()
+                .enumerate()
+                .filter(|(_, u)| in_reach(u))
+                .min_by(|(_, a), (_, b)| {
+                    let ra = a.hp / a.stats.max_hp.max(1.0);
+                    let rb = b.hp / b.stats.max_hp.max(1.0);
+                    ra.total_cmp(&rb)
+                        .then(attacker.distance_to(a).cmp(&attacker.distance_to(b)))
+                        .then(a.pos.row.cmp(&b.pos.row))
+                        .then(a.id.cmp(&b.id))
+                })
+                .map(|(i, _)| i),
+            crate::role::Func::Mage => {
+                // 每列在射程内的敌人数；列距近者优先，再取该列最前排。
+                // 只遍历真正有人的列（列号来自阵位，不是棋盘常量）。
+                let mut best: Option<(usize, u8, u8)> = None;
+                let cols: Vec<u8> = self
+                    .units
+                    .iter()
+                    .filter(|u| in_reach(u))
+                    .map(|u| u.pos.col)
+                    .collect();
+                for col in cols {
+                    let count = self
+                        .units
+                        .iter()
+                        .filter(|u| in_reach(u) && u.pos.col == col)
+                        .count();
+                    let gap = col.abs_diff(attacker.pos.col);
+                    let better = match best {
+                        None => true,
+                        Some((bc, bg, _)) => count > bc || (count == bc && gap < bg),
+                    };
+                    if better {
+                        best = Some((count, gap, col));
+                    }
+                }
+                let (_, _, col) = best?;
+                self.units
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, u)| in_reach(u) && u.pos.col == col)
+                    .min_by_key(|(_, u)| (u.pos.row, u.id))
+                    .map(|(i, _)| i)
+            }
+            crate::role::Func::Guard | crate::role::Func::Support | crate::role::Func::Summoner => {
+                None
+            }
+        }
+    }
+
+    /// 在射程内挑目标。射程 0（不设限）直接走旧偏好，逐位不变。
+    ///
+    /// 三档，按优先级：
+    /// 1. **功能定位的偏好**（够得着才算）——主将打最残、法师打最密。
+    ///    没有功能定位（旧夹具）时跳过这一档，行为逐位不变。
+    /// 2. **旧偏好**（同列最前排）若够得着 → 用它。玩家的阵型意图（前排挡、后排射）
+    ///    不该被"最近"打乱。
+    /// 3. 够不着 → 在够得着的敌人里挑纵深最近的一个。不然会出现
+    ///    "旁边站着一个能打的不打，非要去够远处那个"。
+    /// 4. 全都够不着 → 挑**全局最近**的当追击目标。这一档决定"往哪个方向走"，
+    ///    选错方向会让近战朝一个永远到不了的目标空走一整局。
+    ///
+    /// 完全确定：并列时按 (纵深, 行, id)，与 `pick_target` 同一套排序口径。
+    fn pick_target_in_reach(&self, attacker: &Unit) -> Option<usize> {
+        if let Some(preferred) = self.func_preferred(attacker) {
+            return Some(preferred);
+        }
+        let preferred = self.pick_target(attacker)?;
+        if attacker.range == 0 || attacker.in_range(&self.units[preferred]) {
+            return Some(preferred);
+        }
+        let mut reach: Option<(i16, u8, u32, usize)> = None;
+        let mut near: Option<(i16, u8, u32, usize)> = None;
+        let enemy = attacker.side.opposite();
+        for (i, u) in self.units.iter().enumerate() {
+            if u.side != enemy || !u.alive {
+                continue;
+            }
+            let key = (attacker.distance_to(u), u.pos.row, u.id, i);
+            if near.is_none_or(|best| key < best) {
+                near = Some(key);
+            }
+            if attacker.in_range(u) && reach.is_none_or(|best| key < best) {
+                reach = Some(key);
+            }
+        }
+        reach.or(near).map(|(_, _, _, i)| i)
+    }
+
     /// 推进一个逻辑帧。返回是否已分出胜负。
     pub fn step(&mut self, dt: f32) -> bool {
         if self.result.is_some() {
@@ -755,11 +1138,52 @@ impl Battle {
             if !self.units[idx].alive {
                 continue;
             }
-            self.units[idx].atb -= 100.0;
 
-            let Some(target_idx) = self.pick_target(&self.units[idx]) else {
+            let Some(target_idx) = self.pick_target_in_reach(&self.units[idx]) else {
                 continue;
             };
+
+            // ── 够不着：这次出手改成走位 ──
+            //
+            // 走位比出手便宜（`rules.advance_cost` < 100），所以这一段**不能**
+            // 先扣 100 再把差额补回去：那样在 `atb` 恰好 100 的帧上会先归零，
+            // 然后靠"补回 50"形成一个只在边界帧出现的半拍错位。
+            // 顺序反过来写——先判、再扣——就没有这个边界。
+            if !self.units[idx].in_range(&self.units[target_idx]) {
+                let from = self.units[idx].front;
+                let aim = self.units[target_idx].front;
+                let to = self.units[idx].advance_toward(aim);
+                self.units[idx].atb -= self.rules.advance_cost;
+                if self.rules.capture_log && to != from {
+                    self.log.push(BattleEvent::Advance {
+                        tick: self.tick,
+                        unit: self.units[idx].id,
+                        side: self.units[idx].side,
+                        from,
+                        to,
+                    });
+                }
+                continue;
+            }
+
+            self.units[idx].atb -= 100.0;
+
+            // 行动词条（丹成 / 丰饶）：每次出手自己涨一点。
+            // 放在伤害计算之前：这一下手就该吃到这次加成，而不是"下一次才算"。
+            if let Some(rule) = crate::synergy::take_hook(&mut self.units[idx], TagWhen::OnAction) {
+                crate::synergy::apply_stat(&mut self.units[idx], rule.stat, rule.pct);
+                if self.rules.capture_log && rule.stat != TagStat::Heal {
+                    self.log.push(BattleEvent::Synergy {
+                        tick: self.tick,
+                        unit: self.units[idx].id,
+                        target: self.units[idx].id,
+                        side: self.units[idx].side,
+                        tag: rule.tag,
+                        depth: 0,
+                        pct: rule.pct,
+                    });
+                }
+            }
 
             // 装备触发（出手前）。放在 pick_target 之后：没有任何可打的目标，
             // 就不该算"出过手"——否则「每 4 击」会在空场里被白白推进。
@@ -788,11 +1212,17 @@ impl Battle {
                 } * gear_mult
                     * counter;
                 // 分流点：攻击方走哪条腿，防御方就取对应那一项。
-                // 物理 → atk/def，法术 → mag/res；两者都只是"取哪两个数"，
-                // 公式本身不变，所以 cap 与穿透对两条腿一视同仁。
+                // 物理 → atk/def，法术 → mag/res，真实 → 高攻 / 0 防再打 `true_mult` 折扣。
+                // 三者都只是"取哪两个数 + 要不要打折"，公式本身不变，
+                // 所以 cap 与穿透对物理/法术两条腿一视同仁（真伤不吃穿透，因为不吃减免）。
                 let kind = attacker.dmg_kind;
+                let true_cut = if kind == DamageKind::True {
+                    self.rules.true_mult
+                } else {
+                    1.0
+                };
                 let dmg = damage(
-                    kind.offense(&attacker.stats),
+                    kind.offense(&attacker.stats) * true_cut,
                     kind.resistance(&target.stats),
                     attacker.stats.pen,
                     crit_mult,
@@ -816,6 +1246,24 @@ impl Battle {
             }
             let hp_left = target.hp;
 
+            // 命中词条（霜蚀）：把减益落到被打的那个身上。
+            // 死者不再吃减益——给一具尸体挂减速只会让战报多一行没人看得懂的字。
+            if !killed
+                && let Some(rule) = crate::synergy::take_hook(&mut self.units[idx], TagWhen::OnHit)
+            {
+                crate::synergy::apply_stat(&mut self.units[target_idx], rule.stat, rule.pct);
+                if self.rules.capture_log {
+                    self.log.push(BattleEvent::Synergy {
+                        tick: self.tick,
+                        unit: self.units[idx].id,
+                        target: self.units[target_idx].id,
+                        side: self.units[idx].side,
+                        tag: rule.tag,
+                        depth: 0,
+                        pct: rule.pct,
+                    });
+                }
+            }
             // ④ 装备触发（受击后 / 血量阈值）。
             // 死者不再响应：`apply_procs` 自己会挡住回血，但阈值判定没必要跑。
             let hurt_procs = self.units[target_idx].gear.note_hurt();
@@ -843,6 +1291,50 @@ impl Battle {
                 // 击杀触发：先结算攻击者，再记战报（战报不该依赖触发结果）
                 let kill_procs = self.units[idx].gear.note_kill();
                 self.units[idx].apply_procs(&kill_procs);
+
+                // 击杀词条（布道）：回血/增益落到击杀者自己身上。
+                if let Some(rule) = crate::synergy::take_hook(&mut self.units[idx], TagWhen::OnKill)
+                {
+                    crate::synergy::apply_stat(&mut self.units[idx], rule.stat, rule.pct);
+                    if self.rules.capture_log {
+                        self.log.push(BattleEvent::Synergy {
+                            tick: self.tick,
+                            unit: self.units[idx].id,
+                            target: self.units[idx].id,
+                            side: self.units[idx].side,
+                            tag: rule.tag,
+                            depth: 0,
+                            pct: rule.pct,
+                        });
+                    }
+                }
+
+                // 阵亡词条（献祭）：死者把最后一笔加成留给友军。
+                // 顺序放在死亡战报之前，因为战报的语义是"这一帧发生了什么"，
+                // 而"献祭加成"与"死亡"发生在同一帧。
+                if let Some(rule) =
+                    crate::synergy::take_hook(&mut self.units[target_idx], TagWhen::Death)
+                {
+                    let side = self.units[target_idx].side;
+                    let mut events = Vec::new();
+                    for i in 0..self.units.len() {
+                        if self.units[i].side == side && self.units[i].alive {
+                            crate::synergy::apply_stat(&mut self.units[i], rule.stat, rule.pct);
+                            events.push(BattleEvent::Synergy {
+                                tick: self.tick,
+                                unit: self.units[target_idx].id,
+                                target: self.units[i].id,
+                                side,
+                                tag: rule.tag,
+                                depth: 0,
+                                pct: rule.pct,
+                            });
+                        }
+                    }
+                    if self.rules.capture_log {
+                        self.log.extend(events);
+                    }
+                }
 
                 let side = self.units[target_idx].side;
                 let id = self.units[target_idx].id;
@@ -951,6 +1443,8 @@ mod tests {
                 disadvantage: 0.90,
             },
             capture_log: true,
+            advance_cost: 50.0,
+            true_mult: 0.62,
         }
     }
 
@@ -1354,5 +1848,294 @@ mod tests {
             "同列首杀 {stack} 帧、三列首杀 {spread} 帧：集火没有把首杀提前近 3 倍，\
              `pick_target` 的按列语义可能已被改动——请重跑 docs/14 的全部基线"
         );
+    }
+
+    // ── 射程与走位（2026-12-07）──────────────────────────
+
+    /// 纵深轴的三条锚点。射程的一切判断都建在这三个数上，
+    /// 它们错一位，整场战斗的"贴脸"就变成"穿过对方"。
+    #[test]
+    fn 双方前排相邻但不重叠() {
+        assert_eq!(Unit::front_of(Side::Player, 0), 0);
+        assert_eq!(Unit::front_of(Side::Player, 2), -2);
+        assert_eq!(Unit::front_of(Side::Enemy, 0), 1);
+        assert_eq!(Unit::front_of(Side::Enemy, 2), 3);
+        let mine = unit(1, Side::Player, 1, BoardPos::new(0, 0));
+        let foe = unit(2, Side::Enemy, 1, BoardPos::new(0, 0));
+        assert_eq!(mine.distance_to(&foe), 1, "双方前排相距一格");
+    }
+
+    /// 射程外：这一次出手改成走位，不产生攻击。
+    #[test]
+    fn 够不着就先走过去再打() {
+        let melee = unit(1, Side::Player, 100, BoardPos::new(2, 0)).with_range(1);
+        let foe = unit(100, Side::Enemy, 100, BoardPos::new(0, 0));
+        let mut b = Battle::new(vec![melee, foe], rules());
+        let me = b.index_of(1).expect("玩家在场");
+        assert_eq!(b.units[me].front, -2, "后排起手");
+
+        let dt = 1.0 / rules().tick_hz;
+        // ① 第一帧：够不着 → 前进一步，扣走位代价，不出手
+        b.units[me].atb = 100.0;
+        b.step(dt);
+        assert_eq!(b.units[me].front, -1, "朝敌人推了一格");
+        // 这一帧先充了 0.8（ATK_SPEED × 1 帧），再扣 50——所以是 50.8 而不是 50。
+        // 断在一个窄区间里而不是等值：等值会把"充能的那一点点"也算成实现细节，
+        // 改攻速或帧率时这条测试会红，而它想钉的是"走位扣半轮"这件事。
+        assert!(
+            (b.units[me].atb - 50.0).abs() < 1.5,
+            "走位扣半轮，实际 {}",
+            b.units[me].atb
+        );
+        assert!(
+            !b.log
+                .iter()
+                .any(|e| matches!(e, BattleEvent::Attack { .. })),
+            "射程外不该打出伤害"
+        );
+        assert!(
+            b.log
+                .iter()
+                .any(|e| matches!(e, BattleEvent::Advance { unit: 1, .. })),
+            "走位要进战报，表现层只有这一个位置来源"
+        );
+
+        // ② 再走一格：与前排敌人相邻，够得着了
+        b.units[me].atb = 100.0;
+        b.step(dt);
+        assert_eq!(b.units[me].front, 0);
+
+        // ③ 贴脸之后才开打
+        b.units[me].atb = 100.0;
+        b.step(dt);
+        assert!(
+            b.log
+                .iter()
+                .any(|e| matches!(e, BattleEvent::Attack { attacker: 1, .. })),
+            "进入射程后必须真的出手"
+        );
+    }
+
+    /// 射程内：一步都不走，与射程上线之前逐字相同。
+    #[test]
+    fn 射程内立刻开打() {
+        let ranger = unit(1, Side::Player, 100, BoardPos::new(2, 0)).with_range(3);
+        let foe = unit(100, Side::Enemy, 100, BoardPos::new(0, 0));
+        let mut b = Battle::new(vec![ranger, foe], rules());
+        let me = b.index_of(1).expect("玩家在场");
+        b.units[me].atb = 100.0;
+        b.step(1.0 / rules().tick_hz);
+        assert_eq!(b.units[me].front, -2, "远程不挪窝");
+        assert!(
+            b.log
+                .iter()
+                .any(|e| matches!(e, BattleEvent::Attack { attacker: 1, .. })),
+            "够得着就该直接打"
+        );
+    }
+
+    /// 哨兵：`range == 0` 的旧夹具永远"够得着"，一步都不走。
+    ///
+    /// 这条是量具与历史基线的护栏：射程是新增机制，没接入它的单位
+    /// 必须与本轮之前逐位相同，否则"读数变了"就无法归因。
+    #[test]
+    fn 没设射程的单位一步不动() {
+        let plain = unit(1, Side::Player, 100, BoardPos::new(2, 0));
+        assert_eq!(plain.range, 0);
+        let foe = unit(100, Side::Enemy, 100, BoardPos::new(0, 0));
+        let mut b = Battle::new(vec![plain, foe], rules());
+        let me = b.index_of(1).expect("玩家在场");
+        b.units[me].atb = 100.0;
+        b.step(1.0 / rules().tick_hz);
+        assert_eq!(b.units[me].front, -2, "没设射程就不该有走位");
+        assert!(
+            b.log
+                .iter()
+                .any(|e| matches!(e, BattleEvent::Attack { attacker: 1, .. })),
+            "range 0 的语义是「不设限」，不是「够不着」"
+        );
+    }
+
+    /// 同列偏好打不到时，改打够得着的那个；而不是傻等着走位。
+    #[test]
+    fn 够得着的优先于同列偏好() {
+        let me = unit(1, Side::Player, 100, BoardPos::new(0, 1)).with_range(2);
+        // 同列（col 1）在后排、远；侧翼（col 0）在前排、近
+        let far = unit(2, Side::Enemy, 100, BoardPos::new(2, 1));
+        let near = unit(3, Side::Enemy, 100, BoardPos::new(0, 0));
+        let b = Battle::new(vec![me, far, near], rules());
+        let ai = b.index_of(1).expect("玩家在场");
+        let ti = b.pick_target_in_reach(&b.units[ai]).expect("应有目标");
+        assert_eq!(
+            b.units[ti].id, 3,
+            "同列那个隔着两排够不着，该先打侧翼能打到的"
+        );
+    }
+
+    /// 全都够不着时，朝**最近**的敌人走，不是朝同列那个走。
+    #[test]
+    fn 全都够不着就追最近的() {
+        let me = unit(1, Side::Player, 100, BoardPos::new(2, 1)).with_range(1);
+        let far = unit(2, Side::Enemy, 100, BoardPos::new(2, 1)); // 同列，纵深更远
+        let near = unit(3, Side::Enemy, 100, BoardPos::new(0, 0)); // 不同列，更近
+        let b = Battle::new(vec![me, far, near], rules());
+        let ai = b.index_of(1).expect("玩家在场");
+        let ti = b.pick_target_in_reach(&b.units[ai]).expect("应有目标");
+        assert_eq!(b.units[ti].id, 3, "追最近的，别追同列最远的");
+    }
+
+    /// 走位最多到贴脸，不会穿到对方背后。
+    #[test]
+    fn 前进最多走到贴脸() {
+        let mut me = unit(1, Side::Player, 100, BoardPos::new(0, 0)).with_range(1);
+        let foe = unit(2, Side::Enemy, 100, BoardPos::new(0, 0));
+        me.front = -1;
+        // 已经越过目标（front 在目标另一侧）：不许再动
+        me.front = 5;
+        assert_eq!(me.advance_toward(foe.front), 5, "越过之后不该瞬移到对面");
+        // 相邻：不动
+        me.front = 0;
+        assert_eq!(me.advance_toward(foe.front), 0, "贴脸就停");
+        // 距离 2：走一格
+        me.front = -1;
+        assert_eq!(me.advance_toward(foe.front), 0);
+    }
+
+    /// 前进代价越界要被加载期挡住。
+    #[test]
+    fn 走位代价必须落在半轮以内() {
+        for bad in [0.0, -1.0, 100.5, f32::NAN] {
+            let mut r = rules();
+            r.advance_cost = bad;
+            assert_eq!(
+                r.validate(),
+                Err(RulesError::InvalidAdvanceCost),
+                "cost = {bad} 应被拒"
+            );
+        }
+        let mut ok = rules();
+        ok.advance_cost = 100.0;
+        assert!(ok.validate().is_ok(), "100 是合法上限（走一步 = 少一轮）");
+    }
+
+    // ── 战斗定位（距离 / 伤害 / 功能，2026-12-07）────────────────
+
+    /// 主将优先收割残血，哪怕那个目标不在自己同一列。
+    ///
+    /// 这一条是"主将"这个功能定位在战斗里的全部含义。若它退回旧口径，
+    /// 卡面写着"主将"而打起来和坦克一样挑人，定位就成了纯装饰。
+    #[test]
+    fn 主将优先收割残血() {
+        let me = unit(1, Side::Player, 100, BoardPos::new(0, 1))
+            .with_range(3)
+            .with_func(Some(crate::role::Func::Carry));
+        let full = unit(2, Side::Enemy, 100, BoardPos::new(0, 1));
+        let mut hurt = unit(3, Side::Enemy, 100, BoardPos::new(1, 0));
+        hurt.hp = hurt.stats.max_hp * 0.2;
+        let b = Battle::new(vec![me, full, hurt], rules());
+        let ai = b.index_of(1).expect("玩家在场");
+        let ti = b.pick_target_in_reach(&b.units[ai]).expect("应有目标");
+        assert_eq!(b.units[ti].id, 3, "同列满血 vs 侧翼残血：主将打残血");
+    }
+
+    /// 法师优先打**最密的一列**。
+    #[test]
+    fn 法师优先打最密的一列() {
+        let me = unit(1, Side::Player, 100, BoardPos::new(0, 1))
+            .with_range(3)
+            .with_func(Some(crate::role::Func::Mage));
+        // 左列三人（col 0，行 0/1/2），右列一人（col 1，行 0）
+        let a = unit(2, Side::Enemy, 100, BoardPos::new(0, 0));
+        let b2 = unit(3, Side::Enemy, 100, BoardPos::new(1, 0));
+        let c = unit(4, Side::Enemy, 100, BoardPos::new(2, 0));
+        let lone = unit(5, Side::Enemy, 100, BoardPos::new(0, 1));
+        let b = Battle::new(vec![me, a, b2, c, lone], rules());
+        let ai = b.index_of(1).expect("玩家在场");
+        let ti = b.pick_target_in_reach(&b.units[ai]).expect("应有目标");
+        assert_eq!(b.units[ti].id, 2, "三人的那一列，取最前排");
+    }
+
+    /// 没有功能定位时，选靶**逐位不变**（旧夹具、历史基线的护栏）。
+    #[test]
+    fn 没有定位就走旧选靶() {
+        let me = unit(1, Side::Player, 100, BoardPos::new(0, 1)).with_range(3);
+        let full = unit(2, Side::Enemy, 100, BoardPos::new(0, 1));
+        let mut hurt = unit(3, Side::Enemy, 100, BoardPos::new(1, 0));
+        hurt.hp = hurt.stats.max_hp * 0.2;
+        let b = Battle::new(vec![me, full, hurt], rules());
+        let ai = b.index_of(1).expect("玩家在场");
+        let ti = b.pick_target_in_reach(&b.units[ai]).expect("应有目标");
+        assert_eq!(b.units[ti].id, 2, "旧口径：同列最前排，不看血量");
+    }
+
+    /// 功能定位**不依赖射程是否被配置**。
+    ///
+    /// 2026-12-07 的 bug：`func_preferred` 里写了"射程 0 就跳过"，
+    /// 于是任何只设定位、不设射程的调用点（量具就是）都会静默丢掉整条轴。
+    /// 症状很隐蔽：卡面写着"主将"，打起来挑人与坦克无异，而没有任何断言会红。
+    /// `range == 0` 的语义是"够得着任何人"，所以它必须与"设了 3"走同一条选靶。
+    #[test]
+    fn 功能定位不依赖射程() {
+        let me = unit(1, Side::Player, 100, BoardPos::new(0, 1))
+            .with_func(Some(crate::role::Func::Carry));
+        assert_eq!(me.range, 0, "本夹具刻意不设射程");
+        let full = unit(2, Side::Enemy, 100, BoardPos::new(0, 1));
+        let mut hurt = unit(3, Side::Enemy, 100, BoardPos::new(1, 0));
+        hurt.hp = hurt.stats.max_hp * 0.2;
+        let b = Battle::new(vec![me, full, hurt], rules());
+        let ai = b.index_of(1).expect("玩家在场");
+        let ti = b.pick_target_in_reach(&b.units[ai]).expect("应有目标");
+        assert_eq!(b.units[ti].id, 3, "射程不设限时，主将照样打残血");
+    }
+
+    /// 真实伤害无视减免，按 `true_mult` 打折。
+    ///
+    /// 对手双防 900（减免已封顶 75%）：物理只打 25，真伤打 62。
+    /// "真伤克坦克"就是这两个数之间的关系，不是一句卡面文案。
+    #[test]
+    fn 真实伤害无视减免但打折() {
+        let heavy = |kind| {
+            let me = unit(1, Side::Player, 100, BoardPos::new(0, 0)).with_damage_kind(kind);
+            let mut foe = unit(2, Side::Enemy, 100, BoardPos::new(0, 1));
+            foe.stats.def = 900.0;
+            foe.stats.res = 900.0;
+            foe.stats.max_hp = 100_000.0;
+            foe.hp = foe.stats.max_hp;
+            let mut b = Battle::new(vec![me, foe], rules());
+            for _ in 0..2000 {
+                if b.step(0.05) {
+                    break;
+                }
+            }
+            b.log
+                .iter()
+                .find_map(|e| match e {
+                    BattleEvent::Attack { damage, .. } => Some(*damage),
+                    _ => None,
+                })
+                .expect("至少打了一下")
+        };
+        let physical = heavy(DamageKind::Physical);
+        let real = heavy(DamageKind::True);
+        assert!(
+            (physical - 25.0).abs() < 1e-3,
+            "物理应被减免到 25，实际 {physical}"
+        );
+        assert!((real - 62.0).abs() < 1e-3, "真伤应为 100×0.62，实际 {real}");
+        assert!(real > physical);
+    }
+
+    /// 真伤折扣越界（≥1 或 ≤0）必须在加载期被挡住。
+    #[test]
+    fn 真伤折扣必须小于一() {
+        for bad in [0.0, -0.5, 1.0, 1.5, f32::NAN] {
+            let mut r = rules();
+            r.true_mult = bad;
+            assert_eq!(
+                r.validate(),
+                Err(RulesError::InvalidTrueMult),
+                "true_mult = {bad} 应被拒"
+            );
+        }
     }
 }

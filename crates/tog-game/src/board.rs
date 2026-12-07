@@ -525,12 +525,13 @@ impl Roster {
                 // `demo_picks` 每行的第一尊就是 `god_by_role("Core")` 挑出来的，
                 // 但这里仍按名字查一次配置：让"谁是核心"只有 `role` 一个真源，
                 // 而不是"第一尊"这种只在这一个循环里成立的约定。
-                let is_core = config
+                let cfg = config
                     .factions
                     .pantheons
                     .iter()
                     .flat_map(|p| p.gods.iter())
-                    .any(|g| g.name == name && g.role == "Core");
+                    .find(|g| g.name == name);
+                let is_core = cfg.is_some_and(|g| g.role == "Core");
                 roster.deploy(GodEntry {
                     id: 0,
                     name,
@@ -765,28 +766,32 @@ impl BoardShape {
         }
     }
 
-    /// 行军目标：向河界推进一步，最多推进到自家河岸。
+    /// **规则层纵深 → 世界坐标**。这是"画面上站在哪"的唯一换算。
     ///
-    /// "只在战斗时过界"的落地方式：整备阶段所有人站在 `seat()`；
-    /// 开战时每人朝对面走一格，走到河岸为止——于是前沿两排会站到河上，
-    /// 后排依次前压，整条阵线整体越过原来的分界线。
-    /// 为什么不做逐次寻路：战斗是确定性的 ATB 结算，真正的位置推进
-    /// 属于规则层（`docs/02 §7`），在表现层自己模拟位移只会造出第二套真相。
-    pub fn march_target(&self, side: Side, row: u8, col: u8) -> Vec3 {
-        let world = self.world_row(side, row);
-        let next = match side {
-            Side::Player => world.saturating_sub(1),
-            Side::Enemy => (world + 1).min(self.rows.saturating_sub(1)),
-        };
-        let mut pos = self.cell_center(next, col.min(self.cols.saturating_sub(1)));
-        // 停在自家河岸，不抢河心：两边都推进到河心会叠在同一个 z 上，
-        // 俯视读起来像穿模，而不是"两军对峙"。
-        let bank = RIVER * 0.35;
-        pos.z = match side {
-            Side::Player => pos.z.max(bank),
-            Side::Enemy => pos.z.min(-bank),
-        };
-        pos
+    /// # 为什么统一成 `per_side − front`（2026-12-07）
+    ///
+    /// `front` 是两根轴拼起来的一根连续轴：我方前排 0、敌方前排 1、敌方后排 3。
+    /// 世界行号恰好也是连续的一根（0 = 远端底线 … rows−1 = 近端底线），
+    /// 而两者的换算对**两方是同一个公式**：
+    ///
+    /// ```text
+    /// 我方 row 2（front −2） → per_side + 2   （更靠后）
+    /// 我方 row 0（front  0） → per_side       （贴河）
+    /// 敌方 row 0（front  1） → per_side − 1   （贴河，另一侧）
+    /// 敌方 row 2（front  3） → per_side − 3   （更远）
+    /// ```
+    ///
+    /// 所以"近战冲过河"不需要任何特判：`front` 涨到 1 以上，世界行号自然
+    /// 落进敌方半场。上一版在表现层模拟"向河推一格"（`march_target`），
+    /// 那条路必然会与规则层各说各话——现在位置只有一个来源。
+    ///
+    /// 参数里没有 `side`：**换算对两方是同一个公式**（见上）。
+    /// 留着它会让读者以为两侧有分支，而那个分支在这里不存在。
+    pub fn front_seat(&self, front: i16, col: u8) -> Vec3 {
+        let per_side = i16::from(self.rows_per_side());
+        let last = i16::from(self.rows.saturating_sub(1));
+        let world = (per_side - front).clamp(0, last);
+        self.cell_center(world as u8, col.min(self.cols.saturating_sub(1)))
     }
 }
 
@@ -939,10 +944,9 @@ impl Plugin for BoardPlugin {
                     march,
                 ),
             )
-            // 开战才过界，收兵即回位。两条都挂在状态切换上，
-            // 而不是"每帧比较当前状态"——后者在切状态那一帧之外也成立，
-            // 会让手动拖动（以后的布阵功能）被系统悄悄拉回去。
-            .add_systems(OnEnter(AppState::Battle), march_out)
+            // 收兵即回位。**没有**配套的"开战过界"：过界现在由规则层推进，
+            // 表现层读 `Advance` 战报。挂在 OnExit 上而不是"每帧比较当前状态"，
+            // 是为了让手动布阵（拖动）不被系统悄悄拉回去。
             .add_systems(OnExit(AppState::Battle), march_home);
     }
 }
@@ -1145,24 +1149,13 @@ fn setup_board(
     );
 }
 
-/// 开战：全员向河界推进。敌方由 `state.rs` 生成时自带行军目标。
-fn march_out(
-    roster: Res<Roster>,
-    shape: Res<BoardShape>,
-    roots: Query<(Entity, &GodRoot)>,
-    mut commands: Commands,
-) {
-    for (entity, root) in &roots {
-        if let Some(god) = roster.find(root.id).and_then(|i| roster.gods.get(i)) {
-            commands.entity(entity).insert(March(shape.march_target(
-                Side::Player,
-                god.row,
-                god.col,
-            )));
-        }
-    }
-}
-
+// 2026-12-07：`march_out`（开战时全场朝河推一格）已删除。
+//
+// 它原本是表现层对"位置推进"的**模拟**，而规则层一直没有位置概念。
+// 射程上线后规则层有了 `Unit::front`，推进由 `Battle::step` 写入战报
+//（`BattleEvent::Advance`），表现层照着播即可。
+// 保留两个来源的后果不是报错，而是"画面上已经冲到河岸、规则上还在后排"——
+// 两者各自都说得通，只有玩家看出来的那一下才露馅。
 /// 收兵：全部退回各自阵位。
 fn march_home(
     roster: Res<Roster>,
@@ -1378,6 +1371,7 @@ fn update_selection_ring(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tog_core::combat::Unit;
 
     /// 起手必须是空棋盘，人口取棋手等级给的那个数。
     ///
@@ -1463,17 +1457,67 @@ mod tests {
         assert!((s.seat(Side::Enemy, 0, 0).z + gap).abs() < 1e-4);
     }
 
-    /// 行军不越河心：两边前沿都停在自家岸一侧，中间留一条空带。
+    /// **规则位置的起点必须是座位本身**。
+    ///
+    /// 这条是"画面与规则只有一套位置"的守门测试：`front` 由 `row` 推出，
+    /// 再换回世界坐标必须正好落回 `seat`。差一点点都不会报错，
+    /// 只会让每个单位在开战瞬间"抖一下"或"站错半格"。
     #[test]
-    fn 行军不越河心() {
+    fn 纵深起点与座位重合() {
         let s = shape();
-        let limit = RIVER * 0.35;
         for row in 0..s.rows_per_side() {
-            let player = s.march_target(Side::Player, row, 3);
-            let enemy = s.march_target(Side::Enemy, row, 3);
-            assert!(player.z >= limit - 1e-4, "红方第 {row} 行推到 {}", player.z);
-            assert!(enemy.z <= -limit + 1e-4, "蓝方第 {row} 行推到 {}", enemy.z);
+            for col in 0..s.cols {
+                let p = s.front_seat(Unit::front_of(Side::Player, row), col);
+                let e = s.front_seat(Unit::front_of(Side::Enemy, row), col);
+                assert!(
+                    p.distance(s.seat(Side::Player, row, col)) < 1e-4,
+                    "红方 row {row} col {col}"
+                );
+                assert!(
+                    e.distance(s.seat(Side::Enemy, row, col)) < 1e-4,
+                    "蓝方 row {row} col {col}"
+                );
+            }
         }
+    }
+
+    /// 推进一格 = 世界坐标正好走一格，方向朝对面。
+    #[test]
+    fn 推进一格正好一格深() {
+        let s = shape();
+        for row in 0..s.rows_per_side() {
+            let seat = s.seat(Side::Player, row, 3);
+            let front = Unit::front_of(Side::Player, row);
+            let next = s.front_seat(front + Side::Player.forward(), 3);
+            assert!(next.z < seat.z, "红方应朝 z 减小的方向推进");
+            // 跨河的那一步是 `CELL + RIVER`：河界是格与格之间的**间隙**，
+            // 不是一格（见 `cell_center` 的注释）。这不是误差，是地形。
+            let step = seat.z - next.z;
+            let cross = front == 0;
+            let want = if cross { CELL + RIVER } else { CELL };
+            assert!(
+                (step - want).abs() < 1e-4,
+                "row {row} 推进一格实际差 {step}，应为 {want}（跨河多一个河宽）"
+            );
+        }
+    }
+
+    /// 纵深极端值必须被钳在棋盘内：宁可站错一排，也不能把单位画到棋盘外面。
+    #[test]
+    fn 纵深极端值不出棋盘() {
+        let s = shape();
+        let far = s.front_seat(i16::from(s.rows) + 3, 3);
+        assert!(
+            (far.z - s.cell_center(0, 3).z).abs() < 1e-4,
+            "推得太深应钳到远端底线（实际 z = {}）",
+            far.z
+        );
+        let back = s.front_seat(-99, 3);
+        assert!(
+            (back.z - s.cell_center(s.rows - 1, 3).z).abs() < 1e-4,
+            "退得太远应钳到近端底线（实际 z = {}）",
+            back.z
+        );
     }
 
     /// 拾取必须与摆模型同源：每个格心反算回来必须还是它自己。
@@ -1545,18 +1589,6 @@ mod tests {
                     "偏移 ({dx}, {dz}) 应仍属本格"
                 );
             }
-        }
-    }
-
-    /// 行军只前进一步，且方向朝河。
-    #[test]
-    fn 行军只前进一步() {
-        let s = shape();
-        for row in 0..s.rows_per_side() {
-            let seat = s.seat(Side::Player, row, 3).z;
-            let target = s.march_target(Side::Player, row, 3).z;
-            assert!(target < seat, "红方应朝 z 减小的方向推进");
-            assert!(seat - target <= CELL + RIVER, "一步不该超过一格加河宽");
         }
     }
 

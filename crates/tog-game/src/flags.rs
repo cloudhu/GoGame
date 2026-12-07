@@ -35,6 +35,25 @@ pub struct Flags {
     pub autoplay: bool,
     /// `TOG_AUTO_RESTART`：结束态自动重开（`R` 的替身，供无人值守用）。
     pub auto_restart: bool,
+    /// `TOG_AUTO_PICK=<n>`：自动路径在**地图**上选第 n 条路（从 0 起，默认 0）。
+    ///
+    /// # 为什么需要一个下标而不是"自动选第一条就行"
+    ///
+    /// 三幕的门位次里，第一条永远是战斗房、第二条是事件/商店房。
+    /// 只走第一条的话，"**绕开一场硬仗换一笔资源**"这条唯一的路径
+    /// 在自动路径上等于不存在——而它恰恰是这张地图要回答的问题。
+    /// 顺带：非战斗房的结算（不进战斗、直接进账、留在图上）也只有
+    /// 这条路径能跑到。
+    ///
+    /// 越界按**最后一条**处理，不是"什么都不做"：固定位次只有一条路，
+    /// 写 `TOG_AUTO_PICK=1` 在那里静默卡死，症状是"窗口不动了"。
+    pub auto_pick: Option<usize>,
+    /// `TOG_MAP_DWELL=<秒>`：地图在自动路径上停多久（默认 0.8）。
+    ///
+    /// 存在的唯一理由是截图：0.8 秒的窗口靠运气撞，而这张面板的排版
+    /// （两行选项、概览圈、血与火）只能用眼睛验。拉长到 5 秒，
+    /// `TOG_CAPTURE` 就能稳稳拍到它。
+    pub map_dwell: Option<f32>,
     /// `TOG_AUTO_TALENT`：三选一自动选第一张。
     ///
     /// 下面两条无人值守路径也包含在内：不自动选完，`flow_hotkeys` 会一直被
@@ -42,6 +61,16 @@ pub struct Flags {
     pub auto_talent: bool,
     /// `TOG_UI_DEBUG`：打印每个文字块的盒子高与文字高。
     pub ui_debug: bool,
+    /// `TOG_VFX_HOLD`：把闪光与粒子的停留时间拉长 8 倍，只用于截图。
+    ///
+    /// # 为什么需要它
+    ///
+    /// 一次受击的闪光只活 0.15～0.24 秒，而 `TOG_CAPTURE` 只截一张。
+    /// "光球多大、是什么颜色"是这一轮唯一的验收点，靠运气撞帧等于没验。
+    ///
+    /// 它**只**改表现时长，不改任何规则或尺寸参数——
+    /// 若为了截图把半径调大，拍到的就不是实机画面了。
+    pub vfx_hold: bool,
     /// `TOG_AUTO_DEPLOY`：整备页每 0.6 秒按原型排位布一张（坦克前排、其余后排）。
     pub auto_deploy: bool,
     /// `TOG_AUTO_DEPLOY_MAX=n`：自动布阵最多布到 n 尊。
@@ -98,10 +127,20 @@ static FLAGS: LazyLock<Flags> = LazyLock::new(|| {
         autoflow: on("TOG_AUTOFLOW"),
         autoplay,
         auto_restart: on("TOG_AUTO_RESTART"),
+        auto_pick: std::env::var("TOG_AUTO_PICK")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok()),
+        map_dwell: std::env::var("TOG_MAP_DWELL")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            // 0 或负数按默认处理：0 会让自动路径在地图上"一帧都看不见"，
+            // 那不是"更快"，是"这条路根本没法被观察到"。
+            .filter(|s| *s > 0.0),
         // 无人值守的两条路径也必须自动选天赋，否则它们会卡在三选一上：
         // `pick_talent_keys` 不选完，`flow_hotkeys` 就一直被锁着。
         auto_talent: on("TOG_AUTO_TALENT") || autoplay || on("TOG_SIM_INPUT"),
         ui_debug: on("TOG_UI_DEBUG"),
+        vfx_hold: on("TOG_VFX_HOLD"),
         auto_deploy: on("TOG_AUTO_DEPLOY"),
         // 解析失败按"不设上限"处理，与原来的 `unwrap_or(usize::MAX)` 等价。
         auto_deploy_max: std::env::var("TOG_AUTO_DEPLOY_MAX")

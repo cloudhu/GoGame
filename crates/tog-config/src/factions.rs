@@ -31,6 +31,11 @@ pub struct FactionsFile {
     pub pantheons: Vec<PantheonCfg>,
     /// 11 个词条。
     pub tags: Vec<TagCfg>,
+    /// 词条的结算顺序（id 列表）。
+    ///
+    /// 顺序不是装饰：词条加成是乘法，谁先落在谁头上决定链的形状。
+    /// 它必须与 `tags` 的键集完全一致——`check_factions` 盯着这件事。
+    pub axis_resolve_order: Vec<String>,
     /// 8 个流派。
     pub loadouts: Vec<LoadoutCfg>,
     /// 双子共鸣（两阵营配对）。
@@ -45,9 +50,66 @@ pub struct FactionsFile {
     pub resonance: ResonanceCfg,
     /// 战技的兑现率补偿。
     pub arts: ArtsCfg,
+    /// 词条连携参数（链深、事件上限）。
+    pub synergy: SynergyCfg,
+}
+
+/// 连携参数。
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct SynergyCfg {
+    /// 链深上限（含起始那一跳）。
+    pub max_depth: u8,
+    /// 一场战斗最多结算多少条词条事件（总量闸）。
+    pub max_events: u32,
 }
 
 impl FactionsFile {
+    /// 按 id 取词条。
+    #[must_use]
+    pub fn tag(&self, id: &str) -> Option<&TagCfg> {
+        self.tags.iter().find(|t| t.id == id)
+    }
+
+    /// 某阵营**相生**出的下一行。
+    ///
+    /// `dual_resonance` 的 `pair` 是有序的：`[Metal, Water]` 表示金生水。
+    /// 这张表同时被"双子共鸣"和"第二词条槽"消费——后者是 2026-12-07 新增：
+    /// 一尊五行神在 Lv100 解锁第二词条时，拿到的正是**它所生那一行**的本命词条。
+    /// 于是"相生"第一次有了战斗层的手感，而不只是卡面上一行说明。
+    #[must_use]
+    pub fn generates(&self, pantheon: &str) -> Option<&str> {
+        self.dual_resonance
+            .iter()
+            .find(|r| r.pair.first().is_some_and(|p| p == pantheon))
+            .and_then(|r| r.pair.get(1))
+            .map(String::as_str)
+    }
+
+    /// 把 11 条词条折成规则层的连携表，顺序取 `axis_resolve_order`。
+    ///
+    /// 返回 `None` 表示顺序表与词条键集对不上（漏写、错字、重复）。
+    /// 不在 `tog-core` 里做这件事：规则层不认识字符串 id。
+    #[must_use]
+    pub fn synergy_rules(&self) -> Option<tog_core::SynergyRules> {
+        let mut tags = Vec::with_capacity(self.tags.len());
+        for id in &self.axis_resolve_order {
+            let cfg = self.tag(id)?;
+            tags.push(tog_core::TagRule {
+                tag: tag_of(&cfg.id)?,
+                when: cfg.battle.when.to_when(),
+                stat: cfg.battle.stat.to_stat(),
+                pct: cfg.battle.pct,
+                target: cfg.battle.target.to_target(),
+                chain: cfg.battle.chain,
+            });
+        }
+        Some(tog_core::SynergyRules {
+            tags,
+            max_depth: self.synergy.max_depth,
+            max_events: self.synergy.max_events,
+        })
+    }
+
     /// 某阵营参与的双子共鸣。没有配对时返回 `None`（8 阵营里必然有，但别假定）。
     #[must_use]
     pub fn resonance_of(&self, pantheon: &str) -> Option<&DualResonanceCfg> {
@@ -191,6 +253,27 @@ pub struct GodCfg {
     ///
     /// 阶位决定**能不能刷到**，不决定强弱：价格一律 3 体力（`docs/16 §4.1`）。
     pub rank: u8,
+    /// 功能定位：`Carry` / `Guard` / `Mage` / `Support` / `Summoner`。
+    ///
+    /// # 为什么逐人写，而不是从原型推
+    ///
+    /// 距离（射程）与伤害腿是**原型的形状**：战士贴脸、法师隔排，六个数字就能定。
+    /// 功能不是：同是战士，李逵是主将（全队保他），鲁智深是坦克（他保全队）。
+    /// 这条差异只能逐人写，也是"同原型不同职责"的唯一来源。
+    ///
+    /// 必填。漏写的症状是"这尊神在卡面与选靶上都退回主将"，
+    /// 而主将会优先收割残血——一条看不见的战术变化，查起来要翻整份名册。
+    pub func: FuncCfg,
+    /// 伤害腿覆盖：`Physical` / `Magical` / `True`。
+    ///
+    /// 不写时用原型的伤害腿（绝大多数如此）。写出来只为一类卡：
+    /// **拳脚与内伤**（武松、李逵、燕青、焦挺）——他们无视甲胄，
+    /// 在原型的物理腿上打不出"破甲"的性格，只能单独标真实伤害。
+    ///
+    /// 为什么是覆盖而不是把原型改成真伤：原型是**数值形状**，
+    /// 改一个原型会让二十多尊神一起变成真伤；而"拳脚高手"是四个人。
+    #[serde(default)]
+    pub damage: Option<crate::combat::DamageKindCfg>,
     /// 战技：这尊神"什么时候来一下"（`tog_core::Art`）。
     ///
     /// 也是**必填**，理由与 `proto` 相同。它进战斗，是"108 尊神只有 6 种打法"
@@ -202,6 +285,47 @@ pub struct GodCfg {
     pub art: ArtCfg,
     /// 机制说明。
     pub note: String,
+}
+
+/// 功能定位的配置侧镜像。
+///
+/// 与 [`ArtCfg`] 同理：`tog-core` 不依赖 serde，两侧各写一份，
+/// 映射在 [`FuncCfg::to_func`] 里一次写死，加一个功能时两边都会编译报错。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum FuncCfg {
+    /// 主将（ADC）。
+    Carry,
+    /// 坦克。
+    Guard,
+    /// 法师。
+    Mage,
+    /// 辅助。
+    Support,
+    /// 召唤。
+    Summoner,
+}
+
+impl FuncCfg {
+    /// 全部五种，顺序与 `tog_core::role::Func::ALL` 一致。
+    pub const ALL: [Self; 5] = [
+        Self::Carry,
+        Self::Guard,
+        Self::Mage,
+        Self::Support,
+        Self::Summoner,
+    ];
+
+    /// 折成规则层的功能定位。
+    #[must_use]
+    pub fn to_func(self) -> tog_core::Func {
+        match self {
+            Self::Carry => tog_core::Func::Carry,
+            Self::Guard => tog_core::Func::Guard,
+            Self::Mage => tog_core::Func::Mage,
+            Self::Support => tog_core::Func::Support,
+            Self::Summoner => tog_core::Func::Summoner,
+        }
+    }
 }
 
 /// 战技的配置侧镜像（`tog-core` 不依赖 serde，所以枚举各写一份）。
@@ -329,6 +453,111 @@ pub struct TagCfg {
     pub mult_axis: MultAxisCfg,
     /// 最大叠层。
     pub max_stack: u8,
+    /// 战斗面：这条词条打起来怎么兑现。
+    ///
+    /// 经济面（`axis` / `phase` / `native`）管掉落与卡面，战斗面管开战/命中/阵亡。
+    /// 两面共用同一个 `id`：词条一旦分两份，"卡面写显圣、打起来是供奉"
+    /// 就没有任何机制能拦住。
+    pub battle: TagBattleCfg,
+}
+
+/// 词条的战斗面。
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct TagBattleCfg {
+    /// 什么时候兑现。
+    pub when: TagWhenCfg,
+    /// 加成落在哪一项。
+    pub stat: TagStatCfg,
+    /// 每次加多少（百分比）。
+    pub pct: f32,
+    /// 加给谁（只有 `BattleStart` 读它）。
+    pub target: TagTargetCfg,
+    /// 点燃几个友军（链式）。0 = 不传播。
+    pub chain: u8,
+}
+
+/// 战斗面的触发时机（配置侧镜像）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum TagWhenCfg {
+    /// 开战（链式）。
+    BattleStart,
+    /// 自己出手时。
+    OnAction,
+    /// 命中时。
+    OnHit,
+    /// 击杀时。
+    OnKill,
+    /// 阵亡时。
+    Death,
+}
+
+impl TagWhenCfg {
+    /// 折成规则层枚举。
+    #[must_use]
+    pub fn to_when(self) -> tog_core::TagWhen {
+        match self {
+            Self::BattleStart => tog_core::TagWhen::BattleStart,
+            Self::OnAction => tog_core::TagWhen::OnAction,
+            Self::OnHit => tog_core::TagWhen::OnHit,
+            Self::OnKill => tog_core::TagWhen::OnKill,
+            Self::Death => tog_core::TagWhen::Death,
+        }
+    }
+}
+
+/// 加成的属性（配置侧镜像）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum TagStatCfg {
+    /// 输出。
+    Offense,
+    /// 生命上限。
+    MaxHp,
+    /// 攻速。
+    Speed,
+    /// 双防。
+    Defense,
+    /// 减速（落到敌人身上）。
+    Slow,
+    /// 治疗。
+    Heal,
+}
+
+impl TagStatCfg {
+    /// 折成规则层枚举。
+    #[must_use]
+    pub fn to_stat(self) -> tog_core::TagStat {
+        match self {
+            Self::Offense => tog_core::TagStat::Offense,
+            Self::MaxHp => tog_core::TagStat::MaxHp,
+            Self::Speed => tog_core::TagStat::Speed,
+            Self::Defense => tog_core::TagStat::Defense,
+            Self::Slow => tog_core::TagStat::Slow,
+            Self::Heal => tog_core::TagStat::Heal,
+        }
+    }
+}
+
+/// 加成目标（配置侧镜像）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub enum TagTargetCfg {
+    /// 自己。
+    SelfOnly,
+    /// 一个友军。
+    Ally,
+    /// 全体友军。
+    AllAllies,
+}
+
+impl TagTargetCfg {
+    /// 折成规则层枚举。
+    #[must_use]
+    pub fn to_target(self) -> tog_core::TagTarget {
+        match self {
+            Self::SelfOnly => tog_core::TagTarget::SelfOnly,
+            Self::Ally => tog_core::TagTarget::Ally,
+            Self::AllAllies => tog_core::TagTarget::AllAllies,
+        }
+    }
 }
 
 /// 词条作用轴。
@@ -593,4 +822,27 @@ pub struct ResonanceCfg {
     pub tiers: Vec<ResonanceTierCfg>,
     /// 说明。
     pub note: String,
+}
+
+/// 词条 id → 规则层枚举。
+///
+/// 写在配置层而不是 `tog-core`：规则层刻意不认识字符串 id
+/// （见 `tog_core::synergy::Tag` 的注释）。映射一次写死，
+/// 加词条时 `match` 会编译报错，不会出现"配置认、运行时认不出来"。
+#[must_use]
+pub fn tag_of(id: &str) -> Option<tog_core::Tag> {
+    Some(match id {
+        "epiphany" => tog_core::Tag::Epiphany,
+        "offering" => tog_core::Tag::Offering,
+        "divine_war" => tog_core::Tag::DivineWar,
+        "sacrifice" => tog_core::Tag::Sacrifice,
+        "reincarnation" => tog_core::Tag::Reincarnation,
+        "preparation" => tog_core::Tag::Preparation,
+        "rite" => tog_core::Tag::Rite,
+        "alchemy" => tog_core::Tag::Alchemy,
+        "frostbite" => tog_core::Tag::Frostbite,
+        "sermon" => tog_core::Tag::Sermon,
+        "growth" => tog_core::Tag::Growth,
+        _ => return None,
+    })
 }

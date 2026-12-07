@@ -9,6 +9,7 @@
 
 use crate::combat::{BattleRules, Stats};
 use crate::level::{Grades, LevelCurve, XpCurve};
+use crate::synergy::SynergyRules;
 
 /// 全部规则参数。
 #[derive(Debug, Clone, PartialEq)]
@@ -23,6 +24,8 @@ pub struct Rules {
     pub battle: BattleRules,
     /// 1 级裸装基准属性。
     pub base_stats: Stats,
+    /// 词条连携参数。
+    pub synergy: SynergyRules,
 }
 
 impl Rules {
@@ -32,6 +35,7 @@ impl Rules {
     /// 参数越界或两处配置互相矛盾时返回 [`RulesError`]。
     pub fn validate(&self) -> Result<(), RulesError> {
         self.battle.validate()?;
+        self.synergy.validate()?;
         if let Some(min) = self.grades.crushing_tier_level()
             && self.battle.crushing.min_level != min
         {
@@ -49,6 +53,8 @@ impl Rules {
 pub enum RulesError {
     /// 战斗参数非法。
     Battle(crate::combat::RulesError),
+    /// 词条连携参数非法。
+    Synergy(crate::synergy::SynergyError),
     /// 碾压解锁等级在 `grades.ron` 与 `combat` 注入值之间不一致。
     CrushingTierMismatch {
         /// 质变节点表里声明解锁碾压的等级。
@@ -62,6 +68,7 @@ impl core::fmt::Display for RulesError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Battle(e) => write!(f, "{e}"),
+            Self::Synergy(e) => write!(f, "{e}"),
             Self::CrushingTierMismatch { table, battle } => write!(
                 f,
                 "碾压解锁等级不一致：质变节点表为 {table}，战斗参数为 {battle}"
@@ -74,8 +81,15 @@ impl std::error::Error for RulesError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Battle(e) => Some(e),
+            Self::Synergy(e) => Some(e),
             Self::CrushingTierMismatch { .. } => None,
         }
+    }
+}
+
+impl From<crate::synergy::SynergyError> for RulesError {
+    fn from(value: crate::synergy::SynergyError) -> Self {
+        Self::Synergy(value)
     }
 }
 

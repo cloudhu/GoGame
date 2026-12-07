@@ -902,6 +902,16 @@ fn resolve_battle(c: &Combatants) -> BattleOutcome {
     let model = PowerModel::from_rules(rules());
     let mut units = Vec::with_capacity(6 + c.enemy_pv.len());
 
+    // # 量具**不**设射程（2026-12-07）
+    //
+    // 这里的单位全都共用 `base_stats` 一个向量——量具测的是"战力配平",
+    // 与原型形状无关。射程是原型的属性，硬在这里发明一份"平均射程"
+    // 会让读数带上一个它并不掌握的自由度。
+    //
+    // 代价写清楚：**量具的高估是真的**。近战在实机里要先走位，
+    // 而这里一步不走。所以量具说"能过"时，实机要按原型的近战占比打折看；
+    // 反过来量具说"过不了"，实机只会更差。这条差异是刻意留的，
+    // 不是漏接——真正的判据是实机日志。
     for (i, pv) in c.player_pv.iter().enumerate() {
         let (row, col) = PLAYER_POS[i.min(PLAYER_POS.len() - 1)];
         units.push(Unit::new(
@@ -2925,6 +2935,7 @@ fn run_party_replay() {
             match u.dmg_kind {
                 tog_core::combat::DamageKind::Physical => "物理",
                 tog_core::combat::DamageKind::Magical => "法术",
+                tog_core::combat::DamageKind::True => "真实",
             },
             u.stats.atk,
             u.stats.mag,
@@ -4279,6 +4290,56 @@ struct Starter {
     /// 与游戏层的 `GodEntry::rank` 同源。少了它，量具只按香火加成算 PV，
     /// 而实机每一尊都带阶位底子——"量的和玩的是两个游戏"。
     rank: u8,
+    /// 功能定位（主将/坦克/法师/辅助/召唤）。
+    ///
+    /// 2026-12-07 起进战斗：它改选靶（主将收割、法师打最密列），
+    /// 量具不带上它，量的就是"没有定位的战斗"。
+    func: tog_config::factions::FuncCfg,
+    /// 伤害腿覆盖（`None` = 用原型的腿）。真伤只在那四个人身上。
+    damage: Option<tog_config::combat::DamageKindCfg>,
+    /// 词条候选（本命 → 相生）。第二槽在 Lv100 生效，由单位构造时按等级取。
+    tags: Vec<String>,
+}
+
+/// 一尊神可能带的词条 id：本命 + 相生（与 `run::god_tags` 同一口径）。
+///
+/// 返回**候选**而不是结果：第二槽要 Lv100 才生效，而等级是逐波变的。
+/// 在这里先算死，会让"第 25 波升到 100 级"这件事在词条上永远不生效。
+fn tag_ids_of(cfg: &Config, pantheon_id: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(p) = cfg.factions.pantheons.iter().find(|p| p.id == pantheon_id) else {
+        return out;
+    };
+    let Some(primary) = cfg.factions.native_tag(p) else {
+        return out;
+    };
+    out.push(primary.id.clone());
+    if let Some(next) = cfg.factions.generates(pantheon_id)
+        && let Some(partner) = cfg.factions.pantheons.iter().find(|p| p.id == next)
+        && let Some(second) = cfg.factions.native_tag(partner)
+        && second.id != primary.id
+    {
+        out.push(second.id.clone());
+    }
+    out
+}
+
+/// 按等级把候选词条折成槽位（槽数上限来自 `grades.ron`）。
+fn slots_of(cfg: &Config, rules: &Rules, ids: &[String], level: u16) -> Vec<tog_core::TagSlot> {
+    let slots = usize::from(rules.grades.tag_slots(level));
+    let mut out = Vec::new();
+    for id in ids.iter().take(slots) {
+        let Some(tag) = tog_config::factions::tag_of(id) else {
+            continue;
+        };
+        let Some(tcfg) = cfg.factions.tag(id) else {
+            continue;
+        };
+        if let Some(slot) = rules.synergy.slot(tag, tcfg.max_stack) {
+            out.push(slot);
+        }
+    }
+    out
 }
 
 fn run_run() {
@@ -4366,6 +4427,9 @@ fn run_run() {
                 proto: g.proto,
                 art: g.art.to_art(),
                 rank: g.rank,
+                func: g.func,
+                damage: g.damage,
+                tags: tag_ids_of(cfg, &p.id),
             });
         }
         out
@@ -4440,6 +4504,9 @@ fn run_run() {
                 proto: g.proto,
                 art: g.art.to_art(),
                 rank: g.rank,
+                func: g.func,
+                damage: g.damage,
+                tags: tag_ids_of(cfg, &p.id),
             });
         }
         starters = out;
@@ -4465,6 +4532,9 @@ fn run_run() {
                 proto: g.proto,
                 art: g.art.to_art(),
                 rank: g.rank,
+                func: g.func,
+                damage: g.damage,
+                tags: tag_ids_of(cfg, &p.id),
             });
         }
         starters = out;
@@ -4951,14 +5021,32 @@ fn run_run() {
                     talent.apply(&mut s, row < PLAYER_FRONT_ROWS);
                     s
                 };
+                let level = lv_own[i.min(lv_own.len().saturating_sub(1))];
+                let kind = st.damage.map_or_else(|| m.kind(), |d| d.to_kind());
                 let unit = Unit::new(
                     u32::try_from(i).unwrap_or(0) + 1,
                     Side::Player,
-                    lv_own[i.min(lv_own.len().saturating_sub(1))],
+                    level,
                     stats,
                     BoardPos::new(row, col),
                 )
-                .with_damage_kind(m.kind());
+                .with_damage_kind(kind)
+                // 五行与射程：与实机 `state.rs::begin_battle` 同源
+                // （`with_element(element_of(pantheon))` + `with_range(原型射程)`）。
+                //
+                // 五行这一项曾经漏了半年，症状不是"面板少写一行"，而是**相克整条轴
+                // 在量具里恒等于 1.0**——`element_mult` 要求双方都有五行，
+                // 玩家侧为 `None` 时敌人写什么五行都不生效。于是"让玩家按克制
+                // 布局"这句话根本量不出来，只会量到一个没有五行的游戏。
+                //
+                // 射程同理：量具不设射程会让近战"永远贴脸"，是一条已知高估；
+                // 更隐蔽的代价是**功能定位会被射程静默关掉**（见 `func_preferred`
+                // 里那段注释），于是"主将/法师"在量具里从未生效过。
+                .with_element(cfg.factions.element_of(&st.pantheon))
+                .with_range(cfg.combat.prototype(st.proto).expect("原型存在").range)
+                // 定位与词条：与实机同一口径（`begin_battle` 的 with_func/with_tags）。
+                .with_func(Some(st.func.to_func()))
+                .with_tags(slots_of(cfg, rules, &st.tags, level));
                 // 战技的触发器下标恒为 0（见 `state.rs::begin_battle` 的同款注释），
                 // 装备的从 1 起。装备触发器是**真触发器**，不是定价折算——
                 // 与实机同一条路：白值进属性，条件进战斗。
@@ -4976,6 +5064,13 @@ fn run_run() {
             // 量具若仍用 `WaveSpec::enemy_pv`，就永远量不出"重打能不能赢"。
             let foe_total = run.enemy_pv().unwrap_or(w.enemy_pv) as f32 * k;
             let foe_each = foe_total / 3.0;
+            // 敌将牌：与实机共用 `config/enemy_cards.ron` 的编成。
+            //
+            // 形状取自该牌的原型（同 PV 不同形状），所以"弓手隔排射、步兵贴脸"
+            // 在量具里也成立——否则量的仍是"没有身份的基准向量敌人"。
+            // 量具的站位是 `enemy_pos`（列 0/1/2），与实机三个座位不同，
+            // 那条差异是历史口径，不在这一次改动里（见 `docs/18 §6.3`）。
+            let room_element = cfg.enemies.room_element(w.room);
             // 敌人**必须**用基准向量，不能用某个原型。
             //
             // 这是这个量具的第一版犯过的错：拿 `Warrior` 造敌人，量出来
@@ -4992,13 +5087,46 @@ fn run_run() {
                 .level_for_mult(foe_each / rules.base_stats.atk.max(1.0));
             for j in 0..3usize {
                 let (row, col) = enemy_pos(j);
-                units.push(Unit::new(
+                let card = cfg.enemy_cards.card_at(w.room, j).unwrap_or_else(|| {
+                    panic!("房 {} 没有敌将牌编成（check_enemy_cards 应已拦住）", w.room)
+                });
+                let proto = cfg
+                    .combat
+                    .prototype(card.proto)
+                    .unwrap_or_else(|| panic!("敌将牌 {} 的原型不存在", card.name));
+                // 敌将牌只改"怎么打"（射程/选靶/词条/五行），不改"多能打"：
+                // 属性形状恒为基准向量（`PowerModel::from_rules`）。
+                // 用原型形状会让"三个步兵"的存活时间翻倍，而面板只写同一个敌 PV。
+                // 伤害腿：基准向量两条腿同值，取物理；牌显式写了覆盖才改。
+                let ekind = card
+                    .damage
+                    .map_or_else(|| tog_core::combat::DamageKind::Physical, |d| d.to_kind());
+                let element = card.element.map(|e| e.to_element()).or(room_element);
+                let mut etags = Vec::new();
+                for id in &card.tags {
+                    if let (Some(t), Some(tc)) =
+                        (tog_config::factions::tag_of(id), cfg.factions.tag(id))
+                        && let Some(slot) = rules.synergy.slot(t, tc.max_stack)
+                    {
+                        etags.push(slot);
+                    }
+                }
+                let e = Unit::new(
                     u32::try_from(j).unwrap_or(0) + 100,
                     Side::Enemy,
                     foe_lv,
                     model.stats(foe_each),
                     BoardPos::new(row, col),
-                ));
+                )
+                .with_damage_kind(ekind)
+                // 以下四项与实机 `enemy_preview::to_battle_unit` 逐项对齐。
+                // 少一项，量具量的就是"一个没有身份的敌人"——
+                // 2026-12-07 实测：漏掉词条会让同一份配置从 Lv55 掉到 Lv28。
+                .with_element(element)
+                .with_range(proto.range)
+                .with_func(Some(card.func.to_func()))
+                .with_tags(etags);
+                units.push(e);
             }
 
             // `SIM_EXPORT_PARTY=<path>`：把这一波量具**自己装配**的单位写下来。
@@ -5036,7 +5164,15 @@ fn run_run() {
                 }
             }
 
-            let mut battle = Battle::new(units, rules.battle);
+            // 与实机同一条入口：开战连携必须结算，否则量具量的是"没有词条的游戏"。
+            //
+            // `SIM_NO_SYNERGY=1` 是**归因用的对照**，不是可选的玩法口径：
+            // 它回答"这 27 级是连携带来的，还是别的东西"。基线永远取默认档。
+            let mut battle = if std::env::var("SIM_NO_SYNERGY").is_ok() {
+                Battle::new(units, rules.battle)
+            } else {
+                tog_core::synergy::open_battle(units, rules.battle, &rules.synergy)
+            };
             battle.run_to_end();
             let won = battle.player_won();
             let hp = battle.hp_ratio(Side::Player) * 100.0;
@@ -5627,6 +5763,12 @@ fn dissect(units: Vec<Unit>, rules: BattleRules) -> Dissect {
                     }
                 }
             },
+            // 走位不影响这一份统计（它是"打了多少"而不是"走到哪"），
+            // 但**必须**显式列出而不是写 `_`：以后再加事件时，
+            // 编译器会在这里提醒"这个新事件要不要算进输出"。
+            tog_core::combat::BattleEvent::Advance { .. } => {}
+            // 连携不改伤害，只改属性；它的效果已经体现在后续 Attack 的 damage 里。
+            tog_core::combat::BattleEvent::Synergy { .. } => {}
             tog_core::combat::BattleEvent::Timeout { .. } => {}
         }
     }

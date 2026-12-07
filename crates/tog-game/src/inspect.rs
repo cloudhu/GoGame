@@ -59,6 +59,8 @@ pub(crate) enum Target {
     Offer(usize),
     /// 上阵英雄（按 id，不是下标——布阵会改下标）。
     God(u32),
+    /// 敌方英雄（按战斗单位 id）。整备期的敌情情报。
+    Enemy(u32),
     /// 待选天赋第 n 项。
     Talent(usize),
 }
@@ -282,6 +284,7 @@ struct World<'w, 's> {
     shape: Res<'w, BoardShape>,
     session: Res<'w, Session>,
     pilot: Res<'w, Pilot>,
+    enemy: Res<'w, crate::enemy_preview::EnemyPreview>,
     state: Res<'w, State<AppState>>,
     nodes: PanelNodes<'w, 's>,
 }
@@ -298,6 +301,7 @@ fn refresh_panel(world: World, mut cache: Local<(Option<Target>, bool, String)>)
         shape,
         session,
         pilot,
+        enemy,
         state,
         mut nodes,
     } = world;
@@ -307,7 +311,7 @@ fn refresh_panel(world: World, mut cache: Local<(Option<Target>, bool, String)>)
     let target = if playing { None } else { insp.shown() };
     let (title, body) = match target {
         Some(t) => describe(
-            t, &hand, &shop, &pool, &data, &gear, &roster, &shape, &session, &pilot,
+            t, &hand, &shop, &pool, &data, &gear, &roster, &shape, &session, &pilot, &enemy,
         ),
         None => (String::new(), String::new()),
     };
@@ -365,6 +369,7 @@ fn target_name(t: Target) -> String {
         Target::Hand(i) => format!("手牌 {}", i + 1),
         Target::Offer(i) => format!("货架 {}", i + 1),
         Target::God(id) => format!("上阵英雄 #{id}"),
+        Target::Enemy(id) => format!("敌方英雄 #{id}"),
         Target::Talent(i) => format!("天赋 {}", i + 1),
     }
 }
@@ -385,6 +390,7 @@ fn describe(
     shape: &BoardShape,
     session: &Session,
     pilot: &Pilot,
+    enemy: &crate::enemy_preview::EnemyPreview,
 ) -> (String, String) {
     match target {
         Target::Hand(slot) => match hand.slots.get(slot).and_then(Option::as_ref) {
@@ -407,6 +413,10 @@ fn describe(
                 god_text(god, data, pool, gear, shape, session, pilot),
             ),
             None => ("上阵".to_string(), "这尊神已经不在场上。".to_string()),
+        },
+        Target::Enemy(id) => match enemy.find(id) {
+            Some(unit) => (format!("敌方 · {}", unit.name), enemy_text(unit, enemy)),
+            None => ("敌方".to_string(), "这一波已经打完了。".to_string()),
         },
         Target::Talent(i) => talent_text(i, data, pilot),
     }
@@ -445,13 +455,86 @@ fn stats_lines(s: &Stats, kind: DamageKind) -> Vec<String> {
     ]
 }
 
+/// 敌方英雄。身份是可读的，属性口径必须说实话：
+/// 它按本波战力摊分，不是抽中英雄那一套原型向量。
+fn enemy_text(
+    u: &crate::enemy_preview::EnemyUnit,
+    preview: &crate::enemy_preview::EnemyPreview,
+) -> String {
+    let mut out = Vec::new();
+    out.push(format!("{} · Lv{} · {} 阶", u.name, u.level, u.rank));
+    out.push(format!(
+        "身份  {}",
+        if u.pantheon.is_empty() {
+            "无五行".to_string()
+        } else {
+            u.pantheon.clone()
+        }
+    ));
+    out.push(format!("定位  {}（距离·伤害·功能）", u.proto_label));
+    out.push(format!(
+        "词条  {}",
+        if u.tag.is_empty() {
+            "无（白板）"
+        } else {
+            &u.tag
+        }
+    ));
+    // 「说明」是这张牌存在的理由：它不是数值，是**该先打谁**的线索。
+    // 面板若只写定位与词条，玩家看到"弓手"也只能靠猜它烦不烦人。
+    if !u.note.is_empty() {
+        out.push(format!("说明  {}", u.note));
+    }
+    out.push(format!("战技  {}", u.art.label()));
+    out.push(format!(
+        "五行  {}",
+        u.element.map_or("无".to_string(), |e| format!("{e:?}"))
+    ));
+    out.push(format!("战力  {:.0} / 全波 {:.0}", u.pv, preview.total_pv));
+    // 觉醒状态与头顶牌用同一套符号：★ 金身 / ☆ 未觉醒。
+    // 敌方没有合成进度（它不是靠叠同名卡长大的），所以只给二态，不给 ●●○。
+    out.push(if u.awake {
+        "觉醒  ★ 已觉醒（金身标识；属性仍按战力摊分）".to_string()
+    } else {
+        "觉醒  ☆ 未觉醒".to_string()
+    });
+    if preview.boss_name.as_deref() == Some(u.name.as_str()) {
+        out.push("标识  ◆ 本房 BOSS".to_string());
+    }
+    out.push("── 属性（按房间战力摊分）──".to_string());
+    out.extend(stats_lines(&u.stats, u.kind));
+    if !preview.act_name.is_empty() {
+        out.push(format!("幕词条  {}", preview.act_name));
+        out.push(format!("  {}", preview.act_desc));
+    }
+    if let Some(m) = &preview.boss_mechanic {
+        out.push(format!("机制  {m}"));
+    }
+    out.push("属性按本波战力摊分，不随身份原型改变。".to_string());
+    cap(out)
+}
+
+/// 射程的展示行。数值只从 `combat.ron` 取，不在界面这层再抄一份表。
+///
+/// 文案里写清口径，避免"3 格"被读成"棋盘上三行"：纵深轴上双方前排相距 1 格，
+/// 所以 1 = 贴脸、3 = 能隔着两排打。
+fn range_line(proto: tog_config::combat::ProtoKeyCfg, data: &GameData) -> String {
+    let r = data.config.combat.prototype(proto).map_or(0, |p| p.range);
+    if r <= 1 {
+        "射程    1 格（近战：先冲到贴脸再出手）".to_string()
+    } else {
+        format!("射程    {r} 格（远程：隔着 {} 排也能打）", r - 1)
+    }
+}
+
 /// 手牌上的卡。英雄牌显示原型基准，其余显示功能描述。
 fn card_text(card: &HandCard, data: &GameData) -> String {
     match card {
         HandCard::Hero(c) => {
             let mut out = Vec::new();
             out.push(format!("{} · {} 阶", c.name, c.rank));
-            out.push(format!("原型  {}", c.proto_label));
+            out.push(format!("定位  {}（距离·伤害·功能）", c.proto_label));
+            out.push(range_line(c.proto, data));
             out.push(format!(
                 "词条  {}",
                 if c.tag.is_empty() { &c.role } else { &c.tag }
@@ -555,6 +638,10 @@ fn god_text(
     out.push("── 战斗属性（含装备/天赋）──".to_string());
     out.extend(stats_lines(&stats, kind));
     out.push(format!("穿透    {:.0}%", stats.pen * 100.0));
+    // 射程必须看得见：它决定"这一尊会不会先冲出去"，而这件事
+    // 在战斗里表现为"他怎么半天没打"。玩家读不到这个数，
+    // 就只能把它归因成"这个英雄很废"。
+    out.push(range_line(god.proto, data));
     // 词条名从卡池反查：GodEntry 只存上阵必需字段，卡面文案留在池里。
     // 与 `deploy::withdraw_at` 的反查同理——不把卡字段复制进单位。
     let tag = pool.by_name(&god.name).map_or_else(String::new, |c| {

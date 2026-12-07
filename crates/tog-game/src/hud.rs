@@ -696,6 +696,8 @@ fn refresh_hud(
         phase,
         battle: session,
         run: run_session,
+        enemy_preview,
+        route,
     } = world;
     let rules = &data.rules;
 
@@ -711,6 +713,7 @@ fn refresh_hud(
             _ => "交战 · 结算",
         },
         AppState::Reward => "战后",
+        AppState::Map => "地图",
         AppState::RunOver => "一局结束",
     };
     let mut status = format!("【{stage}】");
@@ -718,12 +721,23 @@ fn refresh_hud(
     // 没有它，第 3 波和第 7 波在画面上完全一样——而这正是这一个版本
     // 最需要被看见的差别。
     if let Some(run) = run_session.as_ref() {
+        // 进度读 `route::progress_label`，**不读** `Session` 里那份：
+        // 一局的形状现在由玩家选（`route`），而 `Session::plan` 只是
+        // 默认路线。两套口径并存的症状是"地图上位次 4、HUD 第 9 波"，
+        // 而两个数各自都对——只是属于两条不同的路。
         status.push_str(&format!(
             "   {}   香火 {}   全队 +{} 级",
-            run.progress_label(),
+            crate::route::progress_label(run, &route),
             run.run.faith(),
             run.run.level()
         ));
+        // 棋手血：这一局**唯一的止步判据**（神火只是重打的折扣）。
+        //
+        // 只在开了血量（`life_max > 0`）时显示：没开的话那个 0/0 会让玩家
+        // 以为自己已经死了，而实际上这一局按旧口径在跑。
+        if run.run.life_max() > 0 {
+            status.push_str(&format!("   血 {}/{}", run.run.life(), run.run.life_max()));
+        }
         // 神火只有"还剩几点"这一个事实，但它是**这局唯一的容错预算**：
         // 不显示的话，玩家在第 3 次输掉时才发现"原来已经没得退了"，
         // 而那时候他前面每一次失败都可以更谨慎地花。
@@ -816,7 +830,19 @@ fn refresh_hud(
             roster.capacity
         ),
         AppState::Battle => "交战中 · 空格 继续".to_string(),
-        AppState::Reward => "空格 进入下一波（体力 +3）".to_string(),
+        // 本房还有波就接着打，本房打完才上地图——与 `state::after_reward`
+        // 同一条判据。这里只是把它说出来，判据不在 UI 里。
+        AppState::Reward
+            if run_session
+                .as_ref()
+                .is_some_and(|s| s.run.current().is_some()) =>
+        {
+            "空格 → 本房下一波".to_string()
+        }
+        AppState::Reward => "空格 → 地图，选下一条路".to_string(),
+        // 地图的按键提示归地图面板自己写（`route::refresh_map`）：
+        // 那个面板知道这一位有几条路，这里只知道"现在是地图"。
+        AppState::Map => String::new(),
         AppState::RunOver => "这一局结束 · R 重开".to_string(),
     };
 
@@ -909,6 +935,9 @@ fn refresh_hud(
         AppState::Ready => format!("开战 · {}/{}", roster.gods.len(), roster.capacity),
         AppState::Battle => "交战中…".to_string(),
         AppState::Reward => "战后 · 空格继续".to_string(),
+        // 地图上那个按钮不是"开战"，是"选路"——写"开战"会让玩家以为
+        // 地图上的两条路只是换个地方打同一场仗。
+        AppState::Map => "选路 …".to_string(),
         AppState::RunOver => "一局结束".to_string(),
     };
 
@@ -941,6 +970,18 @@ fn refresh_hud(
                     if !p.counter.is_empty() {
                         t.push('\n');
                         t.push_str(&p.counter);
+                    }
+                    // 具名阵容：这三个名字就是棋盘上悬浮可查的三尊。
+                    // 不写"敌兵 1/2/3"——玩家要能对着名字规划站位与相克。
+                    if !enemy_preview.units.is_empty() {
+                        let lineup = enemy_preview
+                            .units
+                            .iter()
+                            .map(|u| format!("{} Lv{}", u.name, u.level))
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                        t.push('\n');
+                        t.push_str(&lineup);
                     }
                     t
                 })

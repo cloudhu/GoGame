@@ -631,12 +631,17 @@ type SeatKey = (usize, u8, u32, u8, u8);
 
 /// 按原型挑一个空格：扛得住的往前站，扛不住的往后站，各列人数先拉平。
 ///
-/// # 依据只有一条
-/// `Battle::pick_target` 同列取 row 最小者——同一列里站在前面的那尊替后面的挡刀。
-/// 棋盘上没有射程、也没有"远程绕后"，所以站位唯一的作用就是**谁先挨打**。
+/// # 依据有两条（2026-12-07 加了第二条）
+///
+/// 1. `Battle::pick_target` 同列取 row 最小者——同一列里站在前面的那尊替后面的挡刀。
+/// 2. **射程**：近战（射程 1）站前排，远程站后排。射手站在最后一排也能打，
+///    而近战站在最后一排要先走三步（`Unit::front`），那三步是白送的输出。
+///
+/// 第 2 条让"谁站前面"不再只是防御问题——它直接决定这一尊头两轮有没有输出。
+/// 刺客因此从后排挪到前排：它脆，但射程 1，摆在后排等于让它先散步再打架。
 ///
 /// 于是：
-/// - **行**：坦克/战士取最小可用行，其余四种取最大可用行；
+/// - **行**：坦克/战士/刺客取最小可用行，其余三种取最大可用行；
 /// - **列**：挑当前己方人数最少的列。集火也是按列发生的，
 ///   全队挤一列等于让所有敌人打同一个目标；
 /// - 再比到中线的距离、行、列，只为让结果确定且队伍不歪。
@@ -649,7 +654,14 @@ fn planned_free_cell(roster: &Roster, shape: &BoardShape, proto: ProtoKeyCfg) ->
     // 到中线的**两倍**距离，整数比较：`f32` 不能当 `min_by_key` 的键。
     let mid2 = u32::from(cols.saturating_sub(1));
     let off = |col: u8| (u32::from(col) * 2).abs_diff(mid2);
-    let front = matches!(proto, ProtoKeyCfg::Tank | ProtoKeyCfg::Warrior);
+    // 与 `combat.ron` 的 `range: 1` 一一对应。这里写死三个键而不是去查配置：
+    // `planned_free_cell` 是纯函数（不拿 `GameData`），而"哪几个原型是近战"
+    // 是原型表的**定义**，不是可调参数。射程真改了，这条也该一起改——
+    // 单测 `自动布阵把近战放前排远程放后排` 会红。
+    let front = matches!(
+        proto,
+        ProtoKeyCfg::Tank | ProtoKeyCfg::Warrior | ProtoKeyCfg::Assassin
+    );
 
     let mut best: Option<(SeatKey, (u8, u8))> = None;
     for row in 0..shape.rows_per_side() {
@@ -1283,18 +1295,22 @@ mod tests {
         let roster = Roster::empty(6);
         let last_row = shape.rows_per_side() - 1;
 
-        for proto in [ProtoKeyCfg::Tank, ProtoKeyCfg::Warrior] {
-            let (row, _) = planned_free_cell(&roster, &shape, proto).expect("空棋盘必有空格");
-            assert_eq!(row, 0, "{} 扛得住，该站最前排", proto.name());
-        }
         for proto in [
-            ProtoKeyCfg::Mage,
-            ProtoKeyCfg::Ranger,
+            ProtoKeyCfg::Tank,
+            ProtoKeyCfg::Warrior,
             ProtoKeyCfg::Assassin,
-            ProtoKeyCfg::Support,
         ] {
             let (row, _) = planned_free_cell(&roster, &shape, proto).expect("空棋盘必有空格");
-            assert_eq!(row, last_row, "{} 扛不住，该站最后一排", proto.name());
+            assert_eq!(
+                row,
+                0,
+                "{} 是近战（射程 1），站后排等于先白走几步",
+                proto.name()
+            );
+        }
+        for proto in [ProtoKeyCfg::Mage, ProtoKeyCfg::Ranger, ProtoKeyCfg::Support] {
+            let (row, _) = planned_free_cell(&roster, &shape, proto).expect("空棋盘必有空格");
+            assert_eq!(row, last_row, "{} 射程够，站最后一排也能打", proto.name());
         }
     }
 
