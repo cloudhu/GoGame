@@ -1,0 +1,267 @@
+//! 装备的鼠标交互：双击卸下、拖拽转移或卸下。
+//!
+//! # 为什么单独一个模块
+//!
+//! `gear.rs` 管**规则**（谁穿了什么、还能不能穿），`inspect.rs` 管**面板画什么**。
+//! 这个模块夹在中间：读面板上的点击与拖拽，调规则层的 `equip` / `unequip`，
+//! 再把结果翻成一句人话。塞进任一既有模块，那个模块就要开始关心另一半的事——
+//! 这类耦合的症状是"改面板布局时装备穿不上了"，而编译期一句话都不会说。
+//!
+//! # 三条路径
+//!
+//! | 手势 | 落点 | 结果 |
+//! |---|---|---|
+//! | 双击装备行 | — | 卸回库存 |
+//! | 拖装备行 | 己方另一尊 | 转移（先卸后穿，失败不丢装备） |
+//! | 拖装备行 | 空地 / 手牌 / 商店 | 卸回库存 |
+//!
+//! # 为什么"拖回原处"与"未超阈值"都不算操作
+//!
+//! `PointerDragStart` 在指针**首次移动**时就触发（它没有距离阈值），所以一次
+//! 单击也可能走一遍 start/end。不拦这两条，单击装备行就等于卸下装备——
+//! 而玩家根本不知道自己做错了什么，只会觉得"这游戏装备会自己掉"。
+
+use bevy::prelude::*;
+
+use crate::board::Roster;
+use crate::cards::Toast;
+use crate::data::GameData;
+use crate::deploy::DRAG_SLOP;
+use crate::gear::GearPool;
+use crate::inspect::{Inspectable, Inspector, Target};
+use crate::sale::DropZones;
+use crate::state::AppState;
+
+/// 正在被拖的一件装备。
+#[derive(Resource, Default)]
+pub(crate) struct GearDrag {
+    /// `(装备下标, 原穿戴者 id)`。`None` = 没有进行中的拖拽。
+    from: Option<(usize, u32)>,
+    /// 位移是否超过 [`DRAG_SLOP`]。没超过就只是一次点击，不改任何装备。
+    moved: bool,
+}
+
+pub(crate) struct GearUiPlugin;
+
+impl Plugin for GearUiPlugin {
+    fn build(&self, app: &mut App) {
+        // observer 挂在装备行实体上（`inspect::setup_panel` 建行时挂），
+        // 不走 schedule；这里只准备拖拽状态。
+        app.init_resource::<GearDrag>();
+    }
+}
+
+/// 拖拽开始：锁定这一行指向的那件装备。
+///
+/// 只响应**左键**：右键在单位上是换位/出售，在装备行上没有任何语义，
+/// 让它落进同一个状态机会把两条手势链混成一条。
+pub(crate) fn gear_drag_start(
+    event: On<PointerDragStart>,
+    rows: Query<&Inspectable>,
+    state: Res<State<AppState>>,
+    mut drag: ResMut<GearDrag>,
+    mut insp: ResMut<Inspector>,
+) {
+    if event.button != PointerButton::Primary || *state.get() != AppState::Ready {
+        return;
+    }
+    let Ok(mark) = rows.get(event.entity) else {
+        return;
+    };
+    let Target::Gear { gear, god } = mark.0 else {
+        return;
+    };
+    drag.from = Some((gear, god));
+    drag.moved = false;
+    // 拖动过程中把面板钉在这件装备上：玩家得知道自己手里拿的是什么，
+    // 否则"我在拖哪一件"只能靠记忆，而三槽里常常有两件长得一样。
+    insp.pin_to(Some(mark.0));
+}
+
+/// 拖拽中：累计位移过阈值才算"拖"。
+pub(crate) fn gear_drag_move(
+    event: On<PointerDrag>,
+    state: Res<State<AppState>>,
+    mut drag: ResMut<GearDrag>,
+) {
+    if event.button != PointerButton::Primary || *state.get() != AppState::Ready {
+        return;
+    }
+    if drag.from.is_some() && event.distance.length() >= DRAG_SLOP {
+        drag.moved = true;
+    }
+}
+
+/// 松手：按落点决定转移还是卸下。
+///
+/// 参数多，但这八项各自都是不同资源，收成一个结构只会把"谁在改什么"藏起来。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gear_drag_end(
+    event: On<PointerDragEnd>,
+    zones: DropZones,
+    mut drag: ResMut<GearDrag>,
+    mut pool: ResMut<GearPool>,
+    roster: Res<Roster>,
+    data: Res<GameData>,
+    mut insp: ResMut<Inspector>,
+    mut toast: ResMut<Toast>,
+) {
+    let Some((gear, from)) = drag.from.take() else {
+        return;
+    };
+    let moved = std::mem::take(&mut drag.moved);
+    if event.button != PointerButton::Primary || !zones.in_ready() {
+        return;
+    }
+    // 没超过阈值 = 一次点击，交给 `pin_click` / `gear_double_click`。
+    if !moved {
+        return;
+    }
+
+    let slots = &data.config.equipment.slots;
+    let gear_name = pool.name_at(gear).unwrap_or_default();
+    let from_name = god_name(&roster, from);
+
+    // 商店面板浮在棋盘上方：落在面板上必须算"卸下"，
+    // 不能被"这一格恰好在面板下面"偷换成转移。
+    let target = if zones.over_shop(event.pointer.position) {
+        None
+    } else {
+        zones
+            .cell_at(event.pointer.position)
+            .and_then(|(row, col)| roster.occupant(row, col))
+            .map(|g| g.id)
+    };
+
+    let Some(to) = target else {
+        // 空地 / 手牌 / 商店 = 卸下。这是玩家说的"拖回手牌"的落点：
+        // 装备本来就不在手里，卸下来等于回到可分配的库存。
+        unequip_to_pool(
+            &mut pool,
+            gear,
+            from,
+            &from_name,
+            &gear_name,
+            slots.removable,
+            &mut insp,
+            &mut toast,
+        );
+        return;
+    };
+    if to == from {
+        // 拖回原处 = 取消。撤销视线移动，但不改装备——
+        // 否则"拿起又放下"等于卸下，这个手势就没人敢用了。
+        insp.pin_to(Some(Target::God(from)));
+        return;
+    }
+    if !slots.removable {
+        // 与 `unequip_to_pool` 同一句话：同一条规则在两个手势上说两种话，
+        // 玩家会以为是两条不同的限制。
+        toast.warn("本局规则不允许拆卸装备");
+        return;
+    }
+
+    // 先卸后穿：`equip` 的"空闲份数"检查要求这件此刻没被穿走。
+    //
+    // 唯一的失败窗口是目标槽满 / 同名到上限 / 库存里没有空闲份数——那时装备
+    // 已经在库存里，玩家没有损失，只是没穿到目标身上。反过来先穿后卸
+    // 会在失败时留下一件"两份同时存在"的装备，那才是真的丢东西。
+    // （原型不合**不是**失败：`equip` 只降白值，不拒绝，见 `Fit::OffProto`。）
+    pool.unequip(gear, from);
+    let to_name = god_name(&roster, to);
+    match pool.equip(gear, to, &roster, slots) {
+        Ok(_) => {
+            toast.show(format!("{from_name} → {to_name}：{gear_name} 已转移"));
+            insp.pin_to(Some(Target::God(to)));
+            println!("▶ 装备转移：{gear_name} {from_name} → {to_name}");
+        }
+        Err(e) => {
+            toast.warn(format!("{} · {gear_name} 已卸回库存", e.message()));
+            insp.pin_to(Some(Target::God(from)));
+            println!("▶ 装备转移失败：{}（{gear_name} 回库存）", e.message());
+        }
+    }
+}
+
+/// 双击装备行：卸回库存。
+///
+/// 连击计数由 picking 维护（`PickingSettings::multi_click_interval`，默认 500ms），
+/// 自己开计时器会与引擎判定不一致：480ms 内的两下，引擎算双击、
+/// 自制的算两次单击——`cards.rs` 的出牌逻辑踩过同一个坑。
+///
+/// 参数八个，但每一项都是不同资源，收成结构只会把"谁在改什么"藏起来。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gear_double_click(
+    event: On<PointerClick>,
+    rows: Query<&Inspectable>,
+    state: Res<State<AppState>>,
+    data: Res<GameData>,
+    roster: Res<Roster>,
+    mut pool: ResMut<GearPool>,
+    mut insp: ResMut<Inspector>,
+    mut toast: ResMut<Toast>,
+) {
+    if *state.get() != AppState::Ready || event.button != PointerButton::Primary {
+        return;
+    }
+    if event.count < 2 {
+        return;
+    }
+    let Ok(mark) = rows.get(event.entity) else {
+        return;
+    };
+    let Target::Gear { gear, god } = mark.0 else {
+        return;
+    };
+    let owner = god_name(&roster, god);
+    let gear_name = pool.name_at(gear).unwrap_or_default();
+    unequip_to_pool(
+        &mut pool,
+        gear,
+        god,
+        &owner,
+        &gear_name,
+        data.config.equipment.slots.removable,
+        &mut insp,
+        &mut toast,
+    );
+}
+
+/// 卸下一份并给提示。双击与"拖到空地"共用这一条出口：
+/// 两处各写一遍的话，"规则不允许拆卸"这句提示迟早只在其中一处出现。
+#[allow(clippy::too_many_arguments)]
+fn unequip_to_pool(
+    pool: &mut GearPool,
+    gear: usize,
+    god: u32,
+    owner: &str,
+    gear_name: &str,
+    removable: bool,
+    insp: &mut Inspector,
+    toast: &mut Toast,
+) {
+    if !removable {
+        toast.warn("本局规则不允许拆卸装备");
+        return;
+    }
+    if pool.unequip(gear, god) {
+        // 后半句是必需的：装备一卸就离开"装备行"这个唯一的抓手，
+        // 提示里不写出下一条路，玩家会认为它被吞了。
+        toast.show(format!("{owner} 卸下 {gear_name} · 已回库存 · G 键重穿"));
+        // 视线留在原处：玩家卸完通常还想看这尊剩下的装备，或者再点下一件。
+        insp.pin_to(Some(Target::God(god)));
+        println!("▶ 装备卸下：{owner} 卸下 {gear_name}");
+    } else {
+        toast.warn(format!("{owner} 身上没有这件装备"));
+    }
+}
+
+/// 英雄名。查不到时用 id 占位而不是空串——空名字会让提示读起来像
+/// " 卸下 破军 · 已回库存"，玩家无法确认是谁。
+fn god_name(roster: &Roster, id: u32) -> String {
+    roster
+        .gods
+        .iter()
+        .find(|g| g.id == id)
+        .map_or_else(|| format!("英雄 #{id}"), |g| g.name.clone())
+}

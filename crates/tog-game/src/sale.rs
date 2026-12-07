@@ -206,7 +206,7 @@ fn right_drag_move(
 /// 收成一份不是为了省参数，是让"出售区"的定义只有一处：
 /// 商店按钮永远算，面板只在打开时算。拆散了写，改判定时很容易只改一半。
 #[derive(SystemParam)]
-struct DropZones<'w, 's> {
+pub(crate) struct DropZones<'w, 's> {
     state: Res<'w, State<AppState>>,
     shape: Res<'w, BoardShape>,
     shop: Res<'w, Shop>,
@@ -226,7 +226,7 @@ struct DropZones<'w, 's> {
 }
 
 impl DropZones<'_, '_> {
-    fn over_shop(&self, pos: Vec2) -> bool {
+    pub(crate) fn over_shop(&self, pos: Vec2) -> bool {
         let over_button = self
             .buttons
             .iter()
@@ -237,6 +237,20 @@ impl DropZones<'_, '_> {
                 .iter()
                 .any(|(node, t)| in_rect(pos, t.translation, node.size));
         over_button || over_panel
+    }
+
+    /// 当前是否在整备期。装备交互只在这一阶段成立。
+    pub(crate) fn in_ready(&self) -> bool {
+        *self.state.get() == AppState::Ready
+    }
+
+    /// 屏幕坐标 → 己方格。
+    ///
+    /// 与右键换位、手牌放置共用同一份换算。谁另写一套，"高亮的格子"与
+    /// "真正落下的格子"之间就会有一个像素级偏差——玩家只会觉得"这一格点不中"。
+    pub(crate) fn cell_at(&self, pos: Vec2) -> Option<(u8, u8)> {
+        let (camera, transform) = self.cameras.iter().next()?;
+        crate::deploy::cell_at_screen(pos, camera, transform, &self.shape)
     }
 }
 
@@ -385,8 +399,32 @@ impl SellCleanup<'_, '_> {
         if self.insp.selected_target() == Some(Target::God(id)) {
             self.insp.clear_target();
         }
-        println!("▶ 出售：{name} → 体力 +{energy} · 脱下 {n} 件装备");
-        self.toast.show(format!("售出 {name}：体力 +{energy}"));
+        println!("▶ 出售：{name} → 体力 +{energy} · 脱下 {n} 件装备 · 牌回牌组");
+        // 装备脱回库存、牌回牌堆、体力 +1——三件事各说一半的话，
+        // 玩家最容易怀疑的是"我卖掉的牌是不是永远消失了"。
+        self.toast
+            .show(format!("售出 {name}：体力 +{energy} · 装备已脱 · 牌回牌组"));
+    }
+}
+
+/// 出售后把这张牌退回牌堆：本局持有数减一。返回是否真的减了。
+///
+/// # 为什么单独成函数
+/// 这一行是"牌回牌组"这条需求的**全部实现**。埋在 `handle_sells` 里的话，
+/// 它只能靠实机观察（"卖掉之后商店一整局不出它"）来验证，而那需要打完一局。
+/// 抽成纯函数，`出售后同名卡重新可抽` 就能把它钉住。
+///
+/// # 为什么不减到负数
+/// `held` 记的是"买过几张"。出售一张就是交还一张，减到 0 为止：
+/// 继续往下减会让一尊**从没买过**的神凭空多出一次抽取机会——
+/// 那是玩家看不见、但会改变商店分布的一类偏差。
+pub(crate) fn return_to_pool(held: &mut std::collections::HashMap<String, u8>, name: &str) -> bool {
+    match held.get_mut(name) {
+        Some(h) if *h > 0 => {
+            *h -= 1;
+            true
+        }
+        _ => false,
     }
 }
 
@@ -396,6 +434,7 @@ fn handle_sells(
     state: Res<State<AppState>>,
     mut roster: ResMut<Roster>,
     mut stamina: ResMut<Stamina>,
+    mut shop: ResMut<crate::cards::Shop>,
     mut cleanup: SellCleanup,
 ) {
     if *state.get() != AppState::Ready {
@@ -405,6 +444,8 @@ fn handle_sells(
     for req in requests.read() {
         let outcome = sell_unit(&mut roster, &mut stamina, req.id);
         if let SellOutcome::Sold { id, name, energy } = outcome {
+            // 出售 = 把牌退回牌堆。语义与理由见 `return_to_pool`。
+            return_to_pool(&mut shop.held, &name);
             cleanup.apply(id, &name, energy);
         }
     }
@@ -533,5 +574,31 @@ mod tests {
         assert_eq!(sell_unit(&mut r, &mut s, 9999), SellOutcome::NoSuchGod);
         assert_eq!(s.current, 2);
         assert_eq!(r.gods.len(), 2);
+    }
+
+    #[test]
+    fn 出售后同名卡重新可抽() {
+        // 抽卡的过滤条件是 `held < cap`（`cards.rs::HeroSource`）。
+        // 用上限 2 模拟"已经抽到顶"：卖掉一张，牌堆里必须重新有空位。
+        const CAP: u8 = 2;
+        let mut held = std::collections::HashMap::new();
+        held.insert("武松".to_string(), CAP);
+        assert!(held["武松"] >= CAP, "先确认起点是抽不出来的满额状态");
+
+        assert!(return_to_pool(&mut held, "武松"));
+        assert_eq!(held["武松"], CAP - 1);
+        assert!(held["武松"] < CAP, "退一张之后，商店必须能再刷出这尊神");
+    }
+
+    #[test]
+    fn 出售没买过的牌不减成负数() {
+        // 从没买过的牌不该因为一次出售而"多出一次机会"：
+        // 那是玩家看不见、但会改变商店分布的偏差。
+        let mut held = std::collections::HashMap::new();
+        held.insert("林冲".to_string(), 0u8);
+        assert!(!return_to_pool(&mut held, "林冲"));
+        assert_eq!(held["林冲"], 0);
+        assert!(!return_to_pool(&mut held, "从没买过"));
+        assert!(!held.contains_key("从没买过"), "不存在的条目不该被创建");
     }
 }

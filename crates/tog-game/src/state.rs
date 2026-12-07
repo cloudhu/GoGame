@@ -1144,6 +1144,21 @@ fn settle_battle(
         table.log.push(format!("> 走位 {steps} 次"));
     }
 
+    // 阵亡数。规则层每波从 `Roster` 重建单位（等级/觉醒/装备/词条全保留），
+    // 所以"死了"只属于这一场。但这句话必须写在玩家看得见的地方：
+    // 下一波英雄满血站回阵位时，没有这一行，玩家只会怀疑是"复活 bug"。
+    let down = battle
+        .battle
+        .units
+        .iter()
+        .filter(|u| u.side == Side::Player && !u.alive)
+        .count();
+    if down > 0 {
+        table.log.push(format!(
+            "> 阵亡 {down} 尊 · 下一波满血复活（等级/装备/词条保留）"
+        ));
+    }
+
     // 金身也要留一笔。觉醒是这一局最重的正反馈，而它的表现只有一块金冠和
     // 一条四秒就消失的提示——不留进战报，玩家事后只能记得"好像闪过一下"。
     let awake = table.roster.book.awake_count();
@@ -1164,6 +1179,11 @@ fn settle_battle(
             parts.push(format!("走位 {steps} 步"));
         }
         rows.push(format!("发威　{}", parts.join(" · ")));
+    }
+    if down > 0 {
+        // 与"发威"分开一行：那是收获，这是代价，混在一行会让玩家
+        // 把"阵亡 3 尊"读成"这波赚了 3 尊"。
+        rows.push(format!("阵亡　{down} 尊 · 下一波满血复活"));
     }
 
     // ── 挨打先记账 ──

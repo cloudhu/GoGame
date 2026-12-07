@@ -68,6 +68,11 @@ enum Step {
     ToBattle,
     /// 移到右下「商店」按钮的中心（右键拖出售的落点）。
     ToShop,
+    /// 移到属性面板里第 `n` 行装备的中心（双击卸下 / 拖拽转移）。
+    ///
+    /// 位置由面板自己的节点给出，脚本不写死坐标——装备行会随英雄的
+    /// 装备数量增减，写死一个 y 值等于把"三槽"这个配置抄进脚本。
+    ToGear(usize),
     /// 按下左键。
     Press,
     /// 松开左键。
@@ -87,6 +92,7 @@ impl Step {
             Step::ToPlate => "ToPlate".to_string(),
             Step::ToBattle => "ToBattle".to_string(),
             Step::ToShop => "ToShop".to_string(),
+            Step::ToGear(n) => format!("ToGear({n})"),
             Step::Press => "Press".to_string(),
             Step::Release => "Release".to_string(),
             Step::PressRight => "PressRight".to_string(),
@@ -116,6 +122,8 @@ enum Aim {
     Button,
     /// 商店按钮（出售落点）。
     Shop,
+    /// 属性面板里的装备行。
+    Gear,
 }
 
 /// 模拟器状态。
@@ -180,6 +188,9 @@ impl Plugin for InputSimPlugin {
             }
             "battle" => {
                 app.add_systems(PostStartup, prime_battle);
+            }
+            "gear" => {
+                app.add_systems(PostStartup, prime_gear);
             }
             _ => {}
         }
@@ -271,6 +282,61 @@ fn prime_sell(mut hand: ResMut<Hand>, pool: Res<CardPool>) {
         return;
     };
     hand.slots[0] = Some(HandCard::Hero(card));
+}
+
+/// 预置：场上 1 尊、身上穿满槽位，供装备交互脚本用。
+///
+/// 起手 `start_deck: []`（2026-12-03 起只发装备牌），脚本第一步就会卡在
+/// "场上没有人"——面板不会铺出装备行，`ToGear` 永远解析不出位置。
+/// 这里只补夹具：牌从卡池取，装备走 `grant` → `equip` 同一条路，规则一行没改。
+fn prime_gear(
+    mut roster: ResMut<Roster>,
+    session: Res<Session>,
+    data: Res<GameData>,
+    pool: Res<CardPool>,
+    mut gear: ResMut<crate::gear::GearPool>,
+) {
+    let Some(card) = pool.cards().first().cloned() else {
+        println!("[sim] 卡池为空，装备预置跳过");
+        return;
+    };
+    let own = tog_core::personal_level(card.rank, 0, session.rank_levels, session.merge_levels);
+    let level = session.run.level().saturating_add(own);
+    let name = card.name.clone();
+    let god = entry_of(&card, FIRST_SEAT.0, FIRST_SEAT.1, level);
+    let Some(id) = roster.deploy(god) else {
+        println!("[sim] 无法上阵（容量已满），装备预置跳过");
+        return;
+    };
+    let slots = &data.config.equipment.slots;
+    let tiers = &data.config.equipment.tiers;
+    let mut worn = 0usize;
+    for i in 0..gear.entries().len() {
+        if worn >= usize::from(slots.per_god) {
+            break;
+        }
+        // `grant` 的第二项是**淬炼阶**，不是份数：给 T1，与开局发的那件一致。
+        if gear.grant(i, 1, tiers) && gear.equip(i, id, &roster, slots).is_ok() {
+            worn += 1;
+        }
+    }
+
+    // 第二尊：空槽，给"拖拽转移"当落点。
+    //
+    // 找一张不同名的卡：同名会被 `play_card` 当成合成材料，
+    // 而这里要的是"另一尊英雄"，不是"同一尊的第二张"。
+    if let Some(other) = pool.cards().iter().find(|c| c.name != name).cloned() {
+        let own =
+            tog_core::personal_level(other.rank, 0, session.rank_levels, session.merge_levels);
+        let other_level = session.run.level().saturating_add(own);
+        roster.deploy(entry_of(
+            &other,
+            FIRST_SEAT.0,
+            FIRST_SEAT.1 + 1,
+            other_level,
+        ));
+    }
+    println!("[sim] 装备预置：{name} 上阵并穿 {worn} 件（脚本将拖给隔壁、再双击卸下）");
 }
 
 /// 预置：两张同名 + 一张别的英雄牌，供开战脚本用。
@@ -486,9 +552,43 @@ fn script(mode: &str) -> Vec<Step> {
             acts.extend([Step::PressRight, Step::ToShop, Step::Wait]);
             acts.extend([Step::ReleaseRight, Step::Wait]);
         }
+        // 装备交互：局面已由 `prime_gear` 预置（场上 2 尊，前者穿满槽位）。
+        //
+        // 脚本验两条最容易安静失效的路径：
+        // ① 拖第一行到隔壁那尊 → 转移（先卸后穿，失败不丢装备）
+        // ② 双击第一行 → 卸回库存
+        // 前半段（上阵、穿装备）由预置替玩家做完，因为起手不发英雄牌。
+        "gear" => {
+            // 点己方格钉住英雄。不用 `ToPlate`：头顶牌同时含敌我，
+            // 取最左侧会命中敌方单位，而敌方没有装备行。
+            acts.extend([
+                Step::ToCell(FIRST_SEAT.0, FIRST_SEAT.1),
+                Step::Wait,
+                Step::Wait,
+            ]);
+            acts.extend(click());
+            // 静止窗口：留约 1.5 秒给 `TOG_CAPTURE` 截"身上穿满三件"的面板。
+            // 没有它，脚本在 2 秒内就跑完，截图只能拍到"已经卸空"的那一帧——
+            // 于是面板看起来"装备行根本没渲染"，而它其实渲染过。
+            acts.extend(std::iter::repeat_n(Step::Wait, 300));
+            acts.extend([Step::Wait, Step::Wait]);
+            // ① 拖到隔壁那尊。中间不插 Wait：拖拽必须真的产生位移，
+            // 而每一步都是一帧——插入等待只会让"按下"与"移动"隔得更远。
+            acts.extend([Step::ToGear(0), Step::Wait, Step::Press]);
+            acts.extend([
+                Step::ToCell(FIRST_SEAT.0, FIRST_SEAT.1 + 1),
+                Step::Wait,
+                Step::Wait,
+            ]);
+            acts.extend([Step::Release, Step::Wait, Step::Wait]);
+            // ② 双击第一行（面板此时钉在接受方身上，列表只剩它的一件）。
+            acts.extend([Step::ToGear(0), Step::Wait, Step::Wait]);
+            acts.extend(double_click());
+            acts.extend([Step::Wait, Step::Wait]);
+        }
         other => {
             panic!(
-                "未知的 TOG_SIM_INPUT={other}（deploy/click/drag/merge/select/awake/full/inspect/sell）"
+                "未知的 TOG_SIM_INPUT={other}（deploy/click/drag/merge/select/awake/full/inspect/gear/sell）"
             )
         }
     }
@@ -537,6 +637,11 @@ struct SimScreen<'w, 's> {
         (&'static ComputedNode, &'static UiGlobalTransform),
         With<crate::cards::ShopButton>,
     >,
+    /// 属性面板里的装备行（双击卸下 / 拖拽转移）。
+    ///
+    /// 带 `GearRow` 的组件值而不是只取实体：脚本说的是"第几行"，
+    /// 而实体创建顺序与显示顺序不是同一件事（空槽会隐藏）。
+    gear_rows: Query<'w, 's, (&'static crate::inspect::GearRow, &'static UiGlobalTransform)>,
     /// 当前悬停命中（判断"上一次点击是否已经生效"）。
     hover: Query<'w, 's, &'static PointerInteraction>,
 }
@@ -559,6 +664,7 @@ fn drive(
         plates,
         battle_button,
         shop_button,
+        gear_rows,
         hover,
     } = screen;
     if sim.done {
@@ -629,6 +735,9 @@ fn drive(
             // 由 inspect 模块的 ▶ 日志判定（钉住后移开不应出现"收起"）。
             "inspect" => after == before,
             "inspect_god" => after == before + 1 && seated,
+            // 装备：双击装备行之后，提示必须写着"卸下"。
+            // 只验"人数没变"是不够的——那在"双击完全没生效"时同样成立。
+            "gear" => rules.toast.text.contains("卸下"),
             // 右键拖到商店：人离场，且不留下"卡在手、人还在场"的双份真相。
             // 还要求 toast 真的写了售出——只看人数会漏掉"按了别处顺手清空"的假阳性。
             "sell" => {
@@ -688,6 +797,7 @@ fn drive(
         Aim::Plate => hits.iter().any(|e| plates.contains(*e)),
         Aim::Button => hits.iter().any(|e| battle_button.contains(*e)),
         Aim::Shop => hits.iter().any(|e| shop_button.contains(*e)),
+        Aim::Gear => hits.iter().any(|e| gear_rows.contains(*e)),
     };
     if matches!(act, Step::Press | Step::PressRight) && !on_target {
         sim.stall += 1;
@@ -721,6 +831,10 @@ fn drive(
             .min_by(|a, b| a.x.total_cmp(&b.x)),
         Step::ToBattle => battle_button.iter().next().map(|t| t.translation),
         Step::ToShop => shop_button.iter().map(|(_, t)| t.translation).next(),
+        Step::ToGear(n) => gear_rows
+            .iter()
+            .find(|(row, _)| row.0 == n)
+            .map(|(_, t)| t.translation),
         Step::Press | Step::Release | Step::PressRight | Step::ReleaseRight | Step::Wait => {
             Some(sim.last)
         }
@@ -741,15 +855,19 @@ fn drive(
         Step::ToPlate => sim.aim = Aim::Plate,
         Step::ToBattle => sim.aim = Aim::Button,
         Step::ToShop => sim.aim = Aim::Shop,
+        Step::ToGear(..) => sim.aim = Aim::Gear,
         Step::Press | Step::Release | Step::PressRight | Step::ReleaseRight | Step::Wait => {}
     }
 
     let action = match act {
-        Step::ToCard | Step::ToCell(..) | Step::ToPlate | Step::ToBattle | Step::ToShop => {
-            PointerAction::Move {
-                delta: position - sim.last,
-            }
-        }
+        Step::ToCard
+        | Step::ToCell(..)
+        | Step::ToPlate
+        | Step::ToBattle
+        | Step::ToShop
+        | Step::ToGear(..) => PointerAction::Move {
+            delta: position - sim.last,
+        },
         Step::Press => PointerAction::Press(PointerButton::Primary),
         Step::Release => PointerAction::Release(PointerButton::Primary),
         Step::PressRight => PointerAction::Press(PointerButton::Secondary),
@@ -762,14 +880,24 @@ fn drive(
     if sim.baseline.is_none()
         && matches!(
             act,
-            Step::ToCard | Step::ToCell(..) | Step::ToPlate | Step::ToBattle | Step::ToShop
+            Step::ToCard
+                | Step::ToCell(..)
+                | Step::ToPlate
+                | Step::ToBattle
+                | Step::ToShop
+                | Step::ToGear(..)
         )
     {
         sim.baseline = Some(rules.roster.gods.len());
     }
     if matches!(
         act,
-        Step::ToCard | Step::ToCell(..) | Step::ToPlate | Step::ToBattle | Step::ToShop
+        Step::ToCard
+            | Step::ToCell(..)
+            | Step::ToPlate
+            | Step::ToBattle
+            | Step::ToShop
+            | Step::ToGear(..)
     ) {
         sim.last = position;
     }

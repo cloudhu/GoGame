@@ -38,6 +38,7 @@ mod enemy_preview;
 mod flags;
 mod forge;
 mod gear;
+mod gear_ui;
 mod hud;
 mod input_sim;
 mod inspect;
@@ -144,6 +145,9 @@ fn main() -> AppExit {
             DeployPlugin,
             sale::SalePlugin,
             GearPlugin,
+            // 装备的鼠标交互排在 `GearPlugin` 之后：它只读写 `GearPool` 与
+            // `GearDrag`，不参与装配；注册顺序在这里只影响可读性。
+            gear_ui::GearUiPlugin,
             // 铸造台排在装备之后：它写 `GearPool`，而 `GearPlugin` 的
             // `auto_equip` 排在同一帧的 `SimSet::Equip`——顺序由 `SimSet` 决定，
             // 插件注册先后不影响。放在这里只是为了读起来"先有装备、再谈铸造"。

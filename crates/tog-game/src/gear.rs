@@ -595,6 +595,22 @@ impl GearPool {
         worn
     }
 
+    /// 单件装备的显示名：T1 只写名字，T2 起带中文阶位。
+    ///
+    /// # 为什么单独成一个方法
+    /// HUD 摘要（[`Self::describe`]）与详情面板都要这一句，两处各拼一遍的话，
+    /// "T1 不带罗马数字"这条约定迟早只在其中一处成立——症状是同一件装备
+    /// 在右侧摘要里叫"破军"、点开却叫"破军I"，玩家会以为是两件。
+    #[must_use]
+    pub fn name_at(&self, index: usize) -> Option<String> {
+        let e = self.entries.get(index)?;
+        Some(if e.tier > 1 {
+            format!("{}{}", e.cfg.name, roman(e.tier))
+        } else {
+            e.cfg.name.clone()
+        })
+    }
+
     /// 一尊神身上的装备名，给 HUD 用。没有则返回 `—`。
     ///
     /// 带阶位（`破军II`）：装备的强度有一半在阶位上，只写名字会让
@@ -614,14 +630,7 @@ impl GearPool {
         let names: Vec<String> = counts
             .into_iter()
             .map(|(i, n)| {
-                let e = &self.entries[i];
-                // T1 不带罗马数字：`roman(1)` 是 "I"，而"破军I"会让
-                // 玩家以为 I 是个需要理解的档位。
-                let base = if e.tier > 1 {
-                    format!("{}{}", e.cfg.name, roman(e.tier))
-                } else {
-                    e.cfg.name.clone()
-                };
+                let base = self.name_at(i).unwrap_or_default();
                 if n > 1 { format!("{base}×{n}") } else { base }
             })
             .collect();
@@ -1018,6 +1027,38 @@ mod tests {
         assert_eq!(p.total_worn(), 0);
         p.equip(w, r.gods[1].id, &r, &s).expect("卸下后应当能换人");
         assert_eq!(p.worn_on(r.gods[1].id), vec![w]);
+    }
+
+    /// 拖拽转移的顺序：**必须先卸后穿**。
+    ///
+    /// 这条钉的是 `gear_ui::gear_drag_end` 的实现前提。装备只有一份、
+    /// 正穿在 A 身上时，直接 `equip` 给 B 会报 `AllWorn`——`equip` 看不见
+    /// "这其实是同一个主人要搬家"。所以转移必须两步走。
+    ///
+    /// 改天有人图省事写成"直接 equip 到目标"，游戏里的症状是"拖不过去"，
+    /// 而这条测试会立刻红。
+    #[test]
+    fn 转移必须先卸后穿() {
+        let mut p = pool();
+        let r = roster(&[ProtoKeyCfg::Warrior, ProtoKeyCfg::Tank]);
+        let s = slots(3);
+        let w = gear_for(&p, ProtoKeyCfg::Warrior);
+        let (a, b) = (r.gods[0].id, r.gods[1].id);
+        p.equip(w, a, &r, &s).expect("A 先穿上");
+
+        let name = p.entries()[w].cfg.name.clone();
+        let copies = p.entries()[w].copies;
+        assert_eq!(
+            p.equip(w, b, &r, &s),
+            Err(EquipError::AllWorn(name, copies)),
+            "只有一份且已穿走时，直接换人必须失败"
+        );
+        assert_eq!(p.worn_on(b).len(), 0, "失败不能给 B 留下痕迹");
+
+        assert!(p.unequip(w, a));
+        assert!(p.equip(w, b, &r, &s).is_ok(), "先卸后穿才是转移");
+        assert_eq!(p.worn_on(a).len(), 0);
+        assert_eq!(p.worn_on(b), vec![w]);
     }
 
     /// 每神上限独立生效：`per_god = 1` 时，第二件穿给同一尊必须报"该神满"。

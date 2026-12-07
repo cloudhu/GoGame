@@ -59,6 +59,15 @@ pub(crate) enum Target {
     Offer(usize),
     /// 上阵英雄（按 id，不是下标——布阵会改下标）。
     God(u32),
+    /// 某尊上阵英雄身上的第 `gear` 件装备。
+    ///
+    /// # 为什么是"装备下标 + 英雄 id"两个字段
+    ///
+    /// 同名装备可叠三份，而且**同一件可能同时穿在三个人身上**
+    ///（`GearEntry::wearers` 是列表，见 `gear.rs` 的说明）。
+    /// 只说"这件装备"根本回答不了"谁的这件"——面板要写的穿戴者、
+    /// 库存剩几份、能不能卸，全都取决于这两者一起。
+    Gear { gear: usize, god: u32 },
     /// 敌方英雄（按战斗单位 id）。整备期的敌情情报。
     Enemy(u32),
     /// 待选天赋第 n 项。
@@ -122,6 +131,18 @@ impl Inspector {
         self.pinned
     }
 
+    /// 把面板钉到某个目标（`None` = 收起）。
+    ///
+    /// 用于**程序触发**的视线转移：卸下装备后玩家想看的还是这尊的剩余装备，
+    /// 转移到另一尊身上后想看的是接收方。
+    ///
+    /// 不复用 [`Self::toggle`]：那是"再点一次取消"的开关语义，
+    /// 用在程序里会让"对同一个目标连续操作两次"的第二次意外收起面板。
+    pub(crate) fn pin_to(&mut self, target: Option<Target>) {
+        self.pinned = target;
+        self.hover = target;
+    }
+
     /// 目标离场后清空钉住，避免面板停在一尊"已经不在场上"的英雄上。
     pub(crate) fn clear_target(&mut self) {
         self.pinned = None;
@@ -168,17 +189,30 @@ enum PanelText {
 }
 
 /// 面板宽度。236 与左右两块面板同宽，视觉上是一列。
-const PANEL_W: f32 = 236.0;
+///
+/// `pub(crate)`：`hud.rs` 的敌情块要按它算左移量，否则两块的文字会叠在
+/// 一起——而那个位置正是玩家布阵时要对着看的"敌方 115 · 我 125"。
+pub(crate) const PANEL_W: f32 = 236.0;
 
 /// 面板顶边。全队面板从 66 起，六尊 + 装备行最多约 210px；
-/// 286 留出余量，又不碰到右下开战按钮（bottom=126 → top≈554）。
-const PANEL_TOP: f32 = 286.0;
+///
+/// 250 是 2026-12-07 下调后的值（原 286）。下调的原因很具体：
+/// 装备行插到标题与正文之间后，17 行正文 + 3 行装备把面板底缘推到了
+/// 开战按钮（top≈554）上——截图里「开战 · 2/3」直接压在正文最后一行的右上角。
+/// 只降 `MAX_LINES` 的话，装备少的英雄又会比装备多的英雄矮一截；
+/// 把顶边一起上移，两种情况的底缘都留出余量。
+const PANEL_TOP: f32 = 250.0;
 
 /// 正文最多写几行。超出时截断并加一行"…（详见战报）"——
 /// 让面板高度有上界，否则一段长词条会把面板顶到开战按钮上。
-const MAX_LINES: usize = 17;
+///
+/// 17 → 14（2026-12-07）：装备行固定占掉标题下的位置（最多 `per_god` 行，
+/// 当前 3 行）。正文不减的话，装了装备的英雄一定把面板撑出屏幕。
+const MAX_LINES: usize = 14;
 
-fn setup_panel(mut commands: Commands) {
+fn setup_panel(mut commands: Commands, data: Res<GameData>) {
+    // 槽数来自配置（`slots.per_god`，2026-12-04 起它是唯一的件数上限）。
+    let rows = usize::from(data.config.equipment.slots.per_god);
     commands
         .spawn((
             Node {
@@ -197,14 +231,69 @@ fn setup_panel(mut commands: Commands) {
             BackgroundColor(Color::srgba(0.03, 0.05, 0.09, 0.94)),
             BorderColor::all(INK_HOT),
             // 面板只是展示：它压在棋盘上方，可拾取会吃掉格子点击。
+            // 装备行是例外——它们要接悬停、单击、双击与拖拽，所以那几行
+            // 自己带 `Pickable`，父节点的 `IGNORE` 不向下继承。
             Pickable::IGNORE,
             PanelRoot,
         ))
         .with_children(|p| {
             p.spawn((Text::new(""), text_style(11.0, INK_HOT), PanelText::Title));
+            // 装备行排在**属性之前**。两个理由：
+            //
+            // ① 玩家点开一尊英雄，第一件想知道的事是"他穿了什么"——
+            //    属性数字在下面的正文里，滚不滚得下去都不影响这一眼。
+            // ② 正文最多 17 行（`MAX_LINES`），装备行排在它后面会被推到
+            //    面板底缘、甚至压到开战按钮上（`PANEL_TOP` 286，正文 17 行
+            //    约 204px，按钮 top 约 554）。排在前面，这个碰撞就不存在。
+            //
+            // 启动时按配置建满，之后只改内容与 `Inspectable` 的 target。
+            //
+            // 不在 `refresh_panel` 里动态 spawn：那会在鼠标正悬停于某一行时
+            // 销毁并重建它，指针事件落在已经消失的实体上——表现是"点了一下，
+            // 面板闪一下又弹回去"，而代码里没有任何一处报错。
+            for slot in 0..rows {
+                let mut row = p.spawn((
+                    GearRow(slot),
+                    Node {
+                        width: Val::Percent(100.0),
+                        padding: UiRect::axes(Val::Px(5.0), Val::Px(2.0)),
+                        border_radius: BorderRadius::all(Val::Px(3.0)),
+                        ..default()
+                    },
+                    BackgroundColor(Color::srgba(0.10, 0.15, 0.22, 0.90)),
+                    Visibility::Hidden,
+                    // 可拾取且挡住下层：点装备行不该同时点到它下面的棋盘格子。
+                    Pickable::default(),
+                ));
+                attach(&mut row, Target::Gear { gear: 0, god: 0 });
+                // 装备行自己的一套手势。挂在 `attach` 之后：
+                // 双击的第二次点击会先被 `pin_click` 翻成"取消钉住"，
+                // 随后 `gear_double_click` 把面板钉回这尊英雄——
+                // 顺序反过来会让面板在拆卸后立刻收起。
+                row.observe(crate::gear_ui::gear_drag_start)
+                    .observe(crate::gear_ui::gear_drag_move)
+                    .observe(crate::gear_ui::gear_drag_end)
+                    .observe(crate::gear_ui::gear_double_click);
+                row.with_children(|r| {
+                    r.spawn((Text::new(""), text_style(10.0, INK), GearRowText(slot)));
+                });
+            }
             p.spawn((Text::new(""), text_style(10.0, INK), PanelText::Body));
         });
 }
+
+/// 面板里的一行装备。`0` 是列表位置，不是 `GearPool` 下标——
+/// 同一个位置在换一尊英雄后指向完全不同的装备。
+///
+/// 字段是 `pub(crate)`：输入模拟器要按位置挑"第几行"去点，
+/// 而它不该知道面板的内部布局。
+#[derive(Component)]
+pub(crate) struct GearRow(pub(crate) usize);
+
+/// 装备行的文字节点。与 [`GearRow`] 分开：文本在子实体上，
+/// 父行负责点击区域与背景，两者职责不同。
+#[derive(Component)]
+pub(crate) struct GearRowText(usize);
 
 // ── observer ────────────────────────────────────────────────────────────
 
@@ -269,7 +358,20 @@ fn clear_on_restart(mut insp: ResMut<Inspector>) {
 #[derive(SystemParam)]
 struct PanelNodes<'w, 's> {
     roots: Query<'w, 's, &'static mut Node, With<PanelRoot>>,
-    texts: Query<'w, 's, (&'static PanelText, &'static mut Text)>,
+    // `Without` 是给调度器看的：正文文本与装备行文本各是一个 `&mut Text`
+    // 查询，不声明互斥的话 Bevy 会在运行期报"两个查询重叠"，
+    // 而这在编译期是合法的——最容易拖到实机才发现。
+    texts: Query<'w, 's, (&'static PanelText, &'static mut Text), Without<GearRowText>>,
+    gear_rows: Query<
+        'w,
+        's,
+        (
+            &'static GearRow,
+            &'static mut Visibility,
+            &'static mut Inspectable,
+        ),
+    >,
+    gear_texts: Query<'w, 's, (&'static GearRowText, &'static mut Text), Without<PanelText>>,
 }
 
 #[derive(SystemParam)]
@@ -289,7 +391,7 @@ struct World<'w, 's> {
     nodes: PanelNodes<'w, 's>,
 }
 
-fn refresh_panel(world: World, mut cache: Local<(Option<Target>, bool, String)>) {
+fn refresh_panel(world: World, mut cache: Local<(Option<Target>, bool, String, Vec<usize>)>) {
     let World {
         insp,
         hand,
@@ -316,10 +418,22 @@ fn refresh_panel(world: World, mut cache: Local<(Option<Target>, bool, String)>)
         None => (String::new(), String::new()),
     };
 
-    if cache.0 == target && cache.1 == insp.is_pinned() && cache.2 == body {
+    // 面板停在装备详情时，装备行要留在原地。
+    //
+    // 只认 `Target::God` 的话会形成一个死锁：点开一件装备 → 面板切到 Gear
+    // → 目标不再是 God → 整列装备行被隐藏 → 玩家想点第二件时，那一行
+    // 已经不在了，只能先重新点英雄。面板不该因为"你看了它对的一行"而关掉自己。
+    let owner = match target {
+        Some(Target::God(id)) => Some(id),
+        Some(Target::Gear { god, .. }) => Some(god),
+        _ => None,
+    };
+    let worn: Vec<usize> = owner.map_or_else(Vec::new, |id| gear.worn_on(id));
+
+    if cache.0 == target && cache.1 == insp.is_pinned() && cache.2 == body && cache.3 == worn {
         return;
     }
-    *cache = (target, insp.is_pinned(), body.clone());
+    *cache = (target, insp.is_pinned(), body.clone(), worn.clone());
 
     let want = if target.is_some() {
         Display::Flex
@@ -340,6 +454,57 @@ fn refresh_panel(world: World, mut cache: Local<(Option<Target>, bool, String)>)
             *t = Text::new(want.clone());
         }
     }
+
+    // 装备行：按 `worn_on` 的顺序铺，空槽隐藏。
+    //
+    // 顺序必须与 `worn_on` 一致：点击那一行的 `Target::Gear{gear}` 要指向
+    // 玩家看到的那一件。自己再排一次（比如按名字）会让"点第三行，
+    // 拆下来的是第一件"——而这件事只会在同名多件时发生，极难复现。
+    for (row, mut vis, mut mark) in &mut nodes.gear_rows {
+        match (owner, worn.get(row.0).copied()) {
+            (Some(god_id), Some(g)) => {
+                *vis = Visibility::Visible;
+                let want = Target::Gear {
+                    gear: g,
+                    god: god_id,
+                };
+                if mark.0 != want {
+                    mark.0 = want;
+                }
+            }
+            _ => {
+                *vis = Visibility::Hidden;
+            }
+        }
+    }
+    for (row, mut t) in &mut nodes.gear_texts {
+        let want = worn
+            .get(row.0)
+            .map_or_else(String::new, |&g| gear_row_label(&gear, g));
+        if t.0 != want {
+            *t = Text::new(want);
+        }
+    }
+}
+
+/// 面板标题上的装备名。查不到时给一个能读的占位而不是空串——
+/// 空标题会让面板看起来"没打开"，而那正好是"配置里少了这件"的症状。
+fn gear_name(pool: &GearPool, index: usize) -> String {
+    pool.name_at(index)
+        .unwrap_or_else(|| format!("未知装备 #{index}"))
+}
+
+/// 装备行的文字：名字（含阶位）+ 它设计给哪个原型。
+///
+/// 适配原型必须写出来：穿错原型的装备不是不能用，但拿不到全额白值
+///（`GearPool::equip` 返回 `Fit::OffProto`）。列表里不写，
+/// 玩家只能靠"这件怎么感觉没加成"去猜。
+fn gear_row_label(pool: &GearPool, index: usize) -> String {
+    let Some(entry) = pool.entries().get(index) else {
+        return format!("未知装备 #{index}");
+    };
+    let name = pool.name_at(index).unwrap_or_default();
+    format!("{name}  · {}件", entry.cfg.target_proto.name())
 }
 
 /// 目标变化时打一行日志。自动局没人用鼠标，若"悬停/钉住到底生效没有"
@@ -369,6 +534,7 @@ fn target_name(t: Target) -> String {
         Target::Hand(i) => format!("手牌 {}", i + 1),
         Target::Offer(i) => format!("货架 {}", i + 1),
         Target::God(id) => format!("上阵英雄 #{id}"),
+        Target::Gear { gear, god } => format!("装备 #{gear} · 英雄 #{god}"),
         Target::Enemy(id) => format!("敌方英雄 #{id}"),
         Target::Talent(i) => format!("天赋 {}", i + 1),
     }
@@ -413,6 +579,16 @@ fn describe(
                 god_text(god, data, pool, gear, shape, session, pilot),
             ),
             None => ("上阵".to_string(), "这尊神已经不在场上。".to_string()),
+        },
+        Target::Gear { gear: index, god } => match roster.gods.iter().find(|g| g.id == god) {
+            Some(owner) => (
+                format!("装备 · {}", gear_name(gear, index)),
+                gear_detail(index, owner.id, &owner.name, data, gear),
+            ),
+            None => (
+                "装备".to_string(),
+                "这件装备的穿戴者已经不在场上。".to_string(),
+            ),
         },
         Target::Enemy(id) => match enemy.find(id) {
             Some(unit) => (format!("敌方 · {}", unit.name), enemy_text(unit, enemy)),
@@ -576,8 +752,19 @@ fn gear_text(g: &GearCard, data: &GameData) -> String {
     let Some(cfg) = data.config.equipment.gear.get(g.idx) else {
         return "装备索引失效，找不到这件装备的配置。".to_string();
     };
+    let mut out = gear_body(cfg, g.tier);
+    out.push("拖到己方英雄身上装备。".to_string());
+    cap(out)
+}
+
+/// 装备的白值 / 代价 / 条件 / 当量。手牌里的装备牌与「已穿详情」共用这一段。
+///
+/// # 为什么必须共用
+/// 两处各写一遍的话，某天加一种 `Standing`（例如新增"吸血"）会只在一处生效，
+/// 而症状是"卡面写着 +8%，穿上却一点没加"——玩家只会归因成装备坏了。
+fn gear_body(cfg: &tog_config::equipment::GearCfg, tier: u8) -> Vec<String> {
     let mut out = Vec::new();
-    out.push(format!("{} · T{}", cfg.name, g.tier));
+    out.push(format!("{} · T{}", cfg.name, tier));
     out.push(format!(
         "适配  {} 原型 · {} 神系",
         cfg.target_proto.name(),
@@ -604,7 +791,38 @@ fn gear_text(g: &GearCard, data: &GameData) -> String {
         }
     }
     out.push(format!("战力当量  PV {}", cfg.pv_t1));
-    out.push("拖到己方英雄身上装备。".to_string());
+    out
+}
+
+/// 已穿上的一件装备：在 [`gear_body`] 之上补「谁的、还能不能动」。
+///
+/// 这一段才是玩家做决定的地方——要不要拆给别人、这尊还能不能再叠一件。
+/// 只写白值的话，面板回答了"它多强"，却没回答"我现在能拿它干什么"。
+fn gear_detail(gear: usize, god_id: u32, owner: &str, data: &GameData, pool: &GearPool) -> String {
+    let Some(entry) = pool.entries().get(gear) else {
+        return format!("装备索引 {gear} 失效：配置里找不到这件。");
+    };
+    let mut out = gear_body(&entry.cfg, entry.tier);
+    out.push("── 穿戴 ──".to_string());
+    out.push(format!("穿戴者  {owner}"));
+    // 同名上限按**这一尊身上**数，与 `GearPool::equip` 的判定同一口径：
+    // 写全局份数会让玩家以为还能再叠，而实际上是他自己已经满了。
+    out.push(format!(
+        "本尊同名  {} / {} 件",
+        entry.worn_by(god_id),
+        entry.cfg.stack_limit
+    ));
+    out.push(format!(
+        "库存  {}/{} 份 · 空闲 {}",
+        entry.copies,
+        entry.cfg.stack_limit,
+        entry.free_copies()
+    ));
+    out.push(if data.config.equipment.slots.removable {
+        "双击卸下 · 拖到空地卸下 · 拖到其他英雄身上转移".to_string()
+    } else {
+        "本局规则不允许拆卸".to_string()
+    });
     cap(out)
 }
 
@@ -635,14 +853,16 @@ fn god_text(
         .combat
         .prototype_model(god.proto)
         .map_or(DamageKind::Physical, |m| m.kind());
-    out.push("── 战斗属性（含装备/天赋）──".to_string());
-    out.extend(stats_lines(&stats, kind));
-    out.push(format!("穿透    {:.0}%", stats.pen * 100.0));
-    // 射程必须看得见：它决定"这一尊会不会先冲出去"，而这件事
-    // 在战斗里表现为"他怎么半天没打"。玩家读不到这个数，
-    // 就只能把它归因成"这个英雄很废"。
-    out.push(range_line(god.proto, data));
-    // 词条名从卡池反查：GodEntry 只存上阵必需字段，卡面文案留在池里。
+
+    // ── 决策信息在前，数值在后 ──
+    //
+    // 面板有行数上限（`MAX_LINES`，装备行还占掉标题下几行），超出会截断。
+    // 截断必须落在"属性数值"这一段的尾巴上，不能落在词条/觉醒上：
+    // 数值回答"它为什么强"，词条与觉醒回答"我要不要用它、还要不要合它"。
+    // 反过来排过一次，结果是面板最后一行写着"…（详见战报）"，
+    // 而玩家最需要的"距觉醒还差几张"正好被这句截掉。
+    //
+    // 词条名从卡池反查：`GodEntry` 只存上阵必需字段，卡面文案留在池里。
     // 与 `deploy::withdraw_at` 的反查同理——不把卡字段复制进单位。
     let tag = pool.by_name(&god.name).map_or_else(String::new, |c| {
         if c.tag.is_empty() {
@@ -657,8 +877,9 @@ fn god_text(
         data.rules.grades.tag_slots(god.level)
     ));
     out.push(format!("战技    {}", god.art.label()));
-    let worn = gear.describe(god.id);
-    out.push(format!("装备    {}", worn));
+    // 装备不再写进正文：标题下那几行**可点击的装备栏**就是它，
+    // 而且那里能拆、能拖、能看详细属性。同一份信息写两遍的代价不是多一行字，
+    // 是玩家会以为"面板上这行是操作入口"，点了却没反应。
     if god.awake {
         out.push(format!("已觉醒 · 面板 ×{:.2}", session.awake_mult));
     } else {
@@ -666,6 +887,14 @@ fn god_text(
         let left = max.saturating_sub(god.merges);
         out.push(format!("距觉醒还差 {left} 张同名卡"));
     }
+    // 射程必须看得见：它决定"这一尊会不会先冲出去"，而这件事
+    // 在战斗里表现为"他怎么半天没打"。玩家读不到这个数，
+    // 就只能把它归因成"这个英雄很废"。
+    out.push(range_line(god.proto, data));
+
+    out.push("── 战斗属性（含装备/天赋）──".to_string());
+    out.extend(stats_lines(&stats, kind));
+    out.push(format!("穿透    {:.0}%", stats.pen * 100.0));
     cap(out)
 }
 

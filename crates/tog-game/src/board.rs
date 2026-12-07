@@ -942,6 +942,10 @@ impl Plugin for BoardPlugin {
                     apply_level_visuals,
                     update_selection_ring,
                     march,
+                    // 阵亡倒下与复活站起。与 `march` 同改 `Transform`
+                    //（一个转、一个平移），调度器会串行，不存在"一边倒下
+                    // 一边被拉回阵位"的竞争。
+                    animate_downs,
                 ),
             )
             // 收兵即回位。**没有**配套的"开战过界"：过界现在由规则层推进，
@@ -1156,6 +1160,86 @@ fn setup_board(
 //（`BattleEvent::Advance`），表现层照着播即可。
 // 保留两个来源的后果不是报错，而是"画面上已经冲到河岸、规则上还在后排"——
 // 两者各自都说得通，只有玩家看出来的那一下才露馅。
+/// 躺下 / 站起的角速度（每秒插值比例）。
+///
+/// 7.0 是"0.15 秒倒下去"的手感：比一次出手（约 1 秒）短得多，
+/// 但长到能看见过程——瞬间归位的话，玩家会分不清"倒下了"和"掉帧了"。
+const DOWN_SPEED: f32 = 7.0;
+
+/// 把模型放倒或扶正。用 `slerp` 而不是按欧拉角插值：后者在 ±π 附近会绕一圈，
+/// 模型原地转一整圈才站起，看起来像卡住了。
+///
+/// `dt` 而不是 `&Time`：把"过了多久"变成入参，这条动画就能脱开 Bevy 单测——
+/// 而"倒下必须恰好 90°"是一个可以直接断言的事实，不该只能靠截图认。
+fn tilt(t: &mut Transform, down: bool, dt: f32) {
+    let target = if down {
+        Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)
+    } else {
+        Quat::IDENTITY
+    };
+    let step = (dt * DOWN_SPEED).clamp(0.0, 1.0);
+    t.rotation = t.rotation.slerp(target, step);
+}
+
+/// 阵亡的单位躺下，下一波开战自动站起。
+///
+/// # 为什么表现层要单独做这件事
+///
+/// 规则层每波都从 `Roster` 重建单位（等级、觉醒、装备、词条全部保留），
+/// 所以"死亡"在数据上只属于一场战斗——下一波就是满血重生。
+/// 但如果画面上什么都不发生，玩家读到的信息是"我的人明明还站着，
+/// 却打不出伤害"，那会被归因成数值 bug，而不是"这一波打输了"。
+/// **倒下 + 复活是这个机制唯一的可观测面**：没有它，"两回合满血"这条规则
+/// 在实机上等于不存在。
+///
+/// # 为什么不改缩放
+/// `apply_level_visuals` 按 `roster.is_changed()` 管缩放（等级越高越大）。
+/// 这里再动 `scale` 就是两个系统抢同一个字段，症状是"人一会儿大一会儿小"。
+/// 只旋转，冲突就不存在。
+fn animate_downs(
+    session: Option<Res<crate::state::BattleSession>>,
+    roster: Res<Roster>,
+    time: Res<Time>,
+    mut gods: Query<(&GodRoot, &mut Transform), Without<crate::enemy_preview::EnemyMarker>>,
+    mut enemies: Query<(&crate::enemy_preview::EnemyMarker, &mut Transform), Without<GodRoot>>,
+) {
+    let dt = time.delta_secs();
+    let Some(session) = session else {
+        // 整备期：全部站直。战后不扶正的话模型会一直躺着，
+        // 而"躺着却还能开下一波"比不倒下更让人困惑。
+        for (_, mut t) in &mut gods {
+            tilt(&mut t, false, dt);
+        }
+        for (_, mut t) in &mut enemies {
+            tilt(&mut t, false, dt);
+        }
+        return;
+    };
+    // 每帧对每个模型做一次线性查找：场上最多 6 + 3 个单位，
+    // 建哈希表反而更贵，而且那张表要在 `step` 之后才准。
+    let is_down = |uid: u32| {
+        session
+            .battle
+            .units
+            .iter()
+            .find(|u| u.id == uid)
+            .is_some_and(|u| !u.alive)
+    };
+    for (root, mut t) in &mut gods {
+        // 阵位下标 → 本波的单位 id → 它是否还活着。三跳都由 `BattleSession`
+        // 的显式映射回答：`GodEntry::id` 是稳定身份，`player_ids` 是"第几尊"，
+        // 拿任何一个去反推另一个都会在换位后出错。
+        let down = roster
+            .find(root.id)
+            .and_then(|i| session.player_ids.get(i).copied())
+            .is_some_and(is_down);
+        tilt(&mut t, down, dt);
+    }
+    for (mark, mut t) in &mut enemies {
+        tilt(&mut t, is_down(mark.0), dt);
+    }
+}
+
 /// 收兵：全部退回各自阵位。
 fn march_home(
     roster: Res<Roster>,
@@ -1684,5 +1768,39 @@ mod tests {
         book.bump_pact();
         book.clear();
         assert_eq!(book.pact(), 0, "重开一局要清零");
+    }
+
+    /// 倒下恰好 90°，站起回到原来的朝向。
+    ///
+    /// 钉两件事：① 角度不是"差不多躺下"，而是绕 Z 轴 π/2；
+    /// ② 扶正之后 `rotation` 必须精确回到单位四元数——留一点残余角的话，
+    /// 每打一场就多歪一点，十场之后英雄会斜着站在棋盘上。
+    #[test]
+    fn 倒下九十度且能站直() {
+        let mut t = Transform::IDENTITY;
+        // dt 给足（10 秒），`slerp` 的步长被 clamp 到 1，一步到位。
+        tilt(&mut t, true, 10.0);
+        let angle = t.rotation.to_euler(EulerRot::XYZ).2.abs();
+        assert!(
+            (angle - std::f32::consts::FRAC_PI_2).abs() < 1e-4,
+            "倒下应当是 90°，实际 {angle}"
+        );
+
+        tilt(&mut t, false, 10.0);
+        assert!(
+            t.rotation.angle_between(Quat::IDENTITY) < 1e-4,
+            "站起必须回到原朝向，不能留下残余角"
+        );
+    }
+
+    /// 同一帧连调两次不会越转越多：`slerp` 的目标是绝对朝向，不是增量。
+    #[test]
+    fn 重复倒下不会转过头() {
+        let mut t = Transform::IDENTITY;
+        for _ in 0..5 {
+            tilt(&mut t, true, 10.0);
+        }
+        let angle = t.rotation.to_euler(EulerRot::XYZ).2.abs();
+        assert!((angle - std::f32::consts::FRAC_PI_2).abs() < 1e-4);
     }
 }

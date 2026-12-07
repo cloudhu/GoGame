@@ -589,7 +589,12 @@ fn setup_hud(mut commands: Commands) {
         .spawn((
             Node {
                 position_type: PositionType::Absolute,
-                right: Val::Px(12.0),
+                // 让开属性面板：它右缘 12、宽 `PANEL_W`，再留 12 的间隔。
+                //
+                // 原来这里是 12（与属性面板同一列）。两块同时出现时——
+                // 钉住一尊英雄就会——"相克 金×15%"直接叠在属性正文上，
+                // 而这两个数恰好是布阵时要放在一起看的。
+                right: Val::Px(crate::inspect::PANEL_W + 24.0),
                 bottom: Val::Px(172.0),
                 width: Val::Px(150.0),
                 flex_direction: FlexDirection::Column,

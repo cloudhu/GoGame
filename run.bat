@@ -159,11 +159,12 @@ echo   [9]  start_retry.png   lost a wave, retrying (flame 2/3)
 echo   [a]  settle_reward.png post-battle bill (win)
 echo   [b]  settle_map.png   map: pick the next station
 echo   [c]  battle_tint.png  hit glow tinted by attacker
+echo   [d]  gear_panel.png  hero panel with 3 equipped items
 echo   [0]  Back
 echo  ------------------------------------------------------------
 echo.
 set "SEL="
-set /p "SEL=Select [0-9a-c]: "
+set /p "SEL=Select [0-9a-d]: "
 
 if "%SEL%"=="0" goto MENU
 if "%SEL%"=="1" goto CAP_READY
@@ -178,6 +179,7 @@ if "%SEL%"=="9" goto CAP_START_RETRY
 if /i "%SEL%"=="a" goto CAP_REWARD
 if /i "%SEL%"=="b" goto CAP_MAP
 if /i "%SEL%"=="c" goto CAP_TINT
+if /i "%SEL%"=="d" goto CAP_GEAR
 echo  Invalid selection.
 timeout /t 2 >nul
 goto CAPTURE_MENU
@@ -302,6 +304,18 @@ set "TOG_AUTOPLAY=1"
 set "TOG_AUTO_EQUIP=3"
 set "TOG_CAPTURE=screenshots/battle_tint.png"
 set "TOG_CAPTURE_DELAY=6.9"
+goto DO_CAPTURE
+
+rem The hero attribute panel with all three gear rows filled. prime_gear sets
+rem the board up (2 gods, the first one wearing 3 items), the script pins the
+rem hero and then holds still for ~300 frames before the drag/unequip half.
+rem 2.5s lands inside that hold; later and the first row is already moved away.
+:CAP_GEAR
+call :CLEAR_ENV
+call :NEED_CARGO
+set "TOG_SIM_INPUT=gear"
+set "TOG_CAPTURE=screenshots/gear_panel.png"
+set "TOG_CAPTURE_DELAY=2.5"
 goto DO_CAPTURE
 
 :DO_CAPTURE
