@@ -647,7 +647,12 @@ fn enemy_text(
             u.pantheon.clone()
         }
     ));
-    out.push(format!("定位  {}（距离·伤害·功能）", u.proto_label));
+    // 站位与射程并进同一行：面板行数是有预算的，而"为什么它站那儿"
+    // 恰好就是射程决定的——两行分开写只会多占一行，读者还得自己连线。
+    out.push(format!(
+        "定位  {} · {} · 射程{}",
+        u.proto_label, u.line, u.range
+    ));
     out.push(format!(
         "词条  {}",
         if u.tag.is_empty() {

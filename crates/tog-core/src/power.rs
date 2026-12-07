@@ -394,6 +394,8 @@ mod tests {
             capture_log: false,
             advance_cost: 50.0,
             true_mult: 0.62,
+            // 配平夹具只算 PV，不跑战斗；反应关掉与 combat.ron 关闭时同口径。
+            reactions: crate::combat::Reactions::default(),
         }
     }
 

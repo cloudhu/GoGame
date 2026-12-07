@@ -82,6 +82,12 @@ impl Plugin for HudPlugin {
                     pick_talent_keys
                         .after(refresh_talent_panel)
                         .in_set(crate::state::SimSet::Input),
+                    // Roadmap 读的是 `Route`（每走一站才变一次），
+                    // 但 `resource_changed` 在 `Route` 被 `ResMut` 借过之后
+                    // 一律判为"变过"（Bevy 的变更检测按可变借用记账），
+                    // 于是挂条件省不下什么——每帧十个节点的颜色比较是纯比较，
+                    // 不触发重排（`!=` 判过才写），比多一个条件更便宜。
+                    refresh_roadmap,
                     probe_ui,
                 ),
             );
@@ -442,8 +448,178 @@ fn auto_talent() -> bool {
     crate::flags::get().auto_talent
 }
 
-fn setup_hud(mut commands: Commands) {
-    // ── 顶栏：整行铺满，左边标题+状态，右边战绩 ──
+/// Roadmap 上的一个节点。坐标是 `(幕, 位次)`——不是数组下标：
+/// 下标会在配置改了幕内位数之后集体错位，而 `(幕, 位次)` 不会。
+#[derive(Component)]
+struct RoadmapDot {
+    act: u8,
+    slot: u8,
+}
+
+/// Roadmap 上方那一句进度（`第 3/15 站 · 幕一`）。
+#[derive(Component)]
+struct RoadmapSummary;
+
+/// 一个位次在 Roadmap 上的三种状态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StopState {
+    /// 已经走过，带着实际选的房型。
+    Past(String),
+    /// 现在要选。
+    Current(Vec<String>),
+    /// 还没到。固定位次知道房型，门位次不知道（要看玩家选哪条）。
+    Future(Option<String>),
+}
+
+/// 算出某个位次的状态。
+///
+/// 纯函数、只读 `Route` 与配置：Roadmap 是**进度显示**，不能有任何写路径——
+/// 一个会改 `Route` 的绘制函数，改错一处的症状是"看一眼地图就把路走了"。
+fn stop_state(
+    route: &crate::route::Route,
+    config: &tog_config::Config,
+    act: u8,
+    slot: u8,
+) -> StopState {
+    if let Some(stop) = route
+        .taken()
+        .iter()
+        .find(|s| s.act == act && s.slot == slot)
+    {
+        return StopState::Past(stop.kind.clone());
+    }
+    let candidates: Vec<String> = config
+        .slot_candidates(act, slot)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    if route.next() == Some((act, slot)) {
+        return StopState::Current(candidates);
+    }
+    // 固定位次只有一条候选——那就等于"知道下一站是什么房"，
+    // 这对规划有用（"第 5 站必是 BOSS"）。门位次给 `None`：它还取决于玩家。
+    StopState::Future(if candidates.len() == 1 {
+        candidates.first().cloned()
+    } else {
+        None
+    })
+}
+
+/// 房型 → 颜色。
+///
+/// 战斗族用暖色（金/紫/赤），非战斗房用冷色（青/绿/品/蓝）：
+/// **冷热比色相更容易在第一眼分清"这一站要不要打"**，而色相在 7px 的点上
+/// 几乎读不出来。
+fn room_color(kind: &str) -> Color {
+    match kind {
+        "battle" => Color::srgb(0.93, 0.76, 0.36),
+        "elite" => Color::srgb(0.72, 0.52, 0.95),
+        "boss" => Color::srgb(0.92, 0.36, 0.32),
+        "event" => Color::srgb(0.40, 0.78, 0.82),
+        "shop" => Color::srgb(0.48, 0.80, 0.50),
+        "altar" => Color::srgb(0.85, 0.44, 0.78),
+        "oracle" => Color::srgb(0.45, 0.62, 0.95),
+        // 未知房型给中性灰而不是透明：透明会让"没画出来"和"没有配色"
+        // 变成同一个画面。
+        _ => Color::srgb(0.60, 0.62, 0.68),
+    }
+}
+
+/// 画 Roadmap：颜色 + 一句进度。
+///
+/// 只改颜色与文本，不增删实体（理由见 `setup_hud` 里那段注释）。
+fn refresh_roadmap(
+    route: Res<crate::route::Route>,
+    data: Res<crate::data::GameData>,
+    mut dots: Query<(
+        &RoadmapDot,
+        &mut BackgroundColor,
+        &mut BorderColor,
+        &mut Node,
+    )>,
+    mut summary: Query<&mut Text, With<RoadmapSummary>>,
+) {
+    for (dot, mut fill, mut edge, mut node) in &mut dots {
+        let state = stop_state(&route, &data.config, dot.act, dot.slot);
+        let (color, filled, size) = match &state {
+            StopState::Past(kind) => (room_color(kind), true, 7.0),
+            StopState::Current(kinds) => {
+                // 候选只有一个就用它的色；门位次用白色——"还没定"这件事
+                // 本身就是要显示的信息。
+                let c = if kinds.len() == 1 {
+                    room_color(&kinds[0])
+                } else {
+                    Color::srgb(0.95, 0.94, 0.88)
+                };
+                (c, false, 9.0)
+            }
+            StopState::Future(Some(kind)) => (room_color(kind), false, 7.0),
+            StopState::Future(None) => (Color::srgb(0.55, 0.58, 0.66), false, 7.0),
+        };
+        let want = if filled {
+            color
+        } else if matches!(state, StopState::Current(_)) {
+            // 当前站：底色淡一点、描边亮，读起来像"这里在等一个选择"。
+            Color::srgba(
+                color.to_srgba().red,
+                color.to_srgba().green,
+                color.to_srgba().blue,
+                0.18,
+            )
+        } else {
+            Color::NONE
+        };
+        if fill.0 != want {
+            fill.0 = want;
+        }
+        // 未来的节点描边压暗：否则十五个点一样亮，看不出"现在到哪了"。
+        let edge_want = if matches!(state, StopState::Future(_)) {
+            Color::srgba(
+                color.to_srgba().red,
+                color.to_srgba().green,
+                color.to_srgba().blue,
+                0.45,
+            )
+        } else {
+            color
+        };
+        // `BorderColor` 是四个边各一个颜色（不是元组）——四边同色时
+        // 判 `top` 就够，写的时候四边一起写。
+        if edge.top != edge_want {
+            *edge = BorderColor::all(edge_want);
+        }
+        if node.width != Val::Px(size) {
+            node.width = Val::Px(size);
+            node.height = Val::Px(size);
+            node.border_radius = BorderRadius::all(Val::Px(size / 2.0));
+        }
+    }
+
+    let total = route.station_count(&data.config);
+    let done = route.taken().len();
+    // 有下一步时写"第 N 站"，走完时写"已走完"——一个不存在的下一站
+    // 写成 `N+1` 会让玩家以为还有一站没打。
+    let head = match route.next() {
+        Some(_) => format!("第 {}/{} 站 · {}", done + 1, total, route.label()),
+        None => format!("{}/{} 站 · 三幕走完", done, total),
+    };
+    for mut t in &mut summary {
+        if t.0 != head {
+            t.0.clone_from(&head);
+        }
+    }
+}
+
+fn setup_hud(mut commands: Commands, data: Res<crate::data::GameData>) {
+    // ── 顶栏：左标题+状态，右整局 Roadmap ──
+    //
+    // # 为什么 Roadmap 放在顶栏**里面**，而不是顶栏下面再挂一条
+    //
+    // 相机是按"上边不出 HUD（y ≥ 76）"反解出来的，顶栏每高一像素就从棋盘
+    // 吃掉一像素。做成顶栏右侧的第二栏，高度由左边的两行文字撑定（约 44px），
+    // Roadmap 只是填满右边那块本来就空着的地方——**零成本**。
+    // 真挂一条独立横条的话，`PANEL_TOP`、左侧两列、属性面板行数全都要跟着挪，
+    // 而它们各自都有"再挪就压到别的东西"的边界。
     commands
         .spawn((
             Node {
@@ -452,9 +628,12 @@ fn setup_hud(mut commands: Commands) {
                 // 顶栏左右都钉住：宽度交给布局算，窗口多宽它就多宽。
                 right: Val::Px(12.0),
                 top: Val::Px(10.0),
-                padding: UiRect::new(Val::Px(12.0), Val::Px(12.0), Val::Px(8.0), Val::Px(8.0)),
-                flex_direction: FlexDirection::Column,
-                row_gap: Val::Px(2.0),
+                padding: UiRect::new(Val::Px(12.0), Val::Px(12.0), Val::Px(7.0), Val::Px(7.0)),
+                flex_direction: FlexDirection::Row,
+                // 两端对齐：左边标题贴左缘，Roadmap 贴右缘。
+                justify_content: JustifyContent::SpaceBetween,
+                align_items: AlignItems::Center,
+                column_gap: Val::Px(16.0),
                 border: UiRect::all(Val::Px(1.0)),
                 border_radius: BorderRadius::all(Val::Px(RADIUS)),
                 ..default()
@@ -464,8 +643,73 @@ fn setup_hud(mut commands: Commands) {
             Pickable::IGNORE,
         ))
         .with_children(|bar| {
-            bar.spawn((Text::new("水浒108"), text_style(14.0, INK), HudSlot::Status));
-            bar.spawn((Text::new(""), text_style(11.5, INK_DIM), HudSlot::Hint));
+            bar.spawn(Node {
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(2.0),
+                ..default()
+            })
+            .with_children(|c| {
+                c.spawn((Text::new("水浒108"), text_style(14.0, INK), HudSlot::Status));
+                c.spawn((Text::new(""), text_style(11.5, INK_DIM), HudSlot::Hint));
+            });
+
+            // ── Roadmap：三幕 × 五节点 ──
+            //
+            // 三幕十五站全部**启动时建满**，之后只改颜色与一句话。
+            // 动态增删节点会在鼠标正好停在上面时销毁重建实体——症状是
+            // "地图闪一下又弹回"，且没有任何报错（装备行那次已经踩过）。
+            bar.spawn(Node {
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::FlexEnd,
+                row_gap: Val::Px(4.0),
+                ..default()
+            })
+            .with_children(|c| {
+                c.spawn((
+                    Text::new(""),
+                    text_style(10.0, INK_DIM),
+                    Pickable::IGNORE,
+                    RoadmapSummary,
+                ));
+                c.spawn(Node {
+                    flex_direction: FlexDirection::Row,
+                    align_items: AlignItems::Center,
+                    column_gap: Val::Px(12.0),
+                    ..default()
+                })
+                .with_children(|row| {
+                    for act in &data.config.rooms.acts {
+                        row.spawn(Node {
+                            flex_direction: FlexDirection::Row,
+                            align_items: AlignItems::Center,
+                            column_gap: Val::Px(3.0),
+                            ..default()
+                        })
+                        .with_children(|group| {
+                            group.spawn((
+                                Text::new(crate::route::act_name(act.act)),
+                                text_style(9.0, INK_DIM),
+                                Pickable::IGNORE,
+                            ));
+                            for slot in 1..=data.config.slots_of(act.act).max(1) {
+                                group.spawn((
+                                    Node {
+                                        width: Val::Px(7.0),
+                                        height: Val::Px(7.0),
+                                        border: UiRect::all(Val::Px(1.0)),
+                                        border_radius: BorderRadius::all(Val::Px(4.0)),
+                                        ..default()
+                                    },
+                                    BackgroundColor(Color::NONE),
+                                    BorderColor::all(LINE),
+                                    Pickable::IGNORE,
+                                    RoadmapDot { act: act.act, slot },
+                                ));
+                            }
+                        });
+                    }
+                });
+            });
         });
 
     // ── 左侧：一列两块（选中详情 / 战报）──

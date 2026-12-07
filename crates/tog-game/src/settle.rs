@@ -198,11 +198,31 @@ fn refresh_reward(
     mut root: Query<&mut Node, With<RewardRoot>>,
     mut title: Query<(&mut Text, &mut TextColor), (With<RewardTitle>, Without<RewardBody>)>,
     mut body: Query<&mut Text, (With<RewardBody>, Without<RewardTitle>)>,
+    mut sfx: ResMut<crate::sfx::SfxQueue>,
+    mut played: Local<Option<AppState>>,
 ) {
     let show = *state.get() == AppState::Reward;
     set_display(root.iter_mut(), show);
     if !show {
         return;
+    }
+    // 胜负音效：**进入这一屏的那一帧**放一次，而不是每次重画都放。
+    //
+    // `refresh_reward` 每帧都在写文字（它靠"值不同才改"省重排），
+    // 若把 push 放在无条件路径上，一屏会连响好几百声——而症状是
+    // "胜负音效像蜂鸣器"，一眼看不出是"每帧都放"。
+    // 先把本帧的状态记进 `played`，再用**上一帧**的值判断"是不是刚进来"。
+    // 只 take 不 replace 会让每一帧都认为自己是刚进来的（`None`），
+    // 症状就是胜负音变成蜂鸣器。
+    let prev = played.replace(*state.get());
+    let entered = prev != Some(AppState::Reward) && *state.get() == AppState::Reward;
+    if entered {
+        match settlement.tone {
+            Tone::Win => sfx.push(crate::sfx::Sfx::Win),
+            Tone::Loss => sfx.push(crate::sfx::Sfx::Lose),
+            // `End` 是整局走完，由结局屏自己负责（它有自己的语气）。
+            Tone::End => {}
+        }
     }
     let color = tone_color(settlement.tone);
     // 标题的颜色随语气走：赢了是金色、输了是灰玫瑰。

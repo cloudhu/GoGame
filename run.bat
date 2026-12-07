@@ -83,6 +83,7 @@ set "TOG_DEMO_LEVELS="
 set "TOG_DEMO_PILOT="
 set "TOG_DEMO_PILOT_LV="
 set "TOG_EXPORT_PARTY="
+set "TOG_MENU_PAGE="
 set "TOG_SHOP="
 set "TOG_SIM_INPUT="
 set "TOG_UI_DEBUG="
@@ -160,11 +161,13 @@ echo   [a]  settle_reward.png post-battle bill (win)
 echo   [b]  settle_map.png   map: pick the next station
 echo   [c]  battle_tint.png  hit glow tinted by attacker
 echo   [d]  gear_panel.png  hero panel with 3 equipped items
+echo   [e]  menu_main.png   home menu (4 items; Load is greyed)
+echo   [f]  menu_settings.png  settings page
 echo   [0]  Back
 echo  ------------------------------------------------------------
 echo.
 set "SEL="
-set /p "SEL=Select [0-9a-d]: "
+set /p "SEL=Select [0-9a-f]: "
 
 if "%SEL%"=="0" goto MENU
 if "%SEL%"=="1" goto CAP_READY
@@ -180,6 +183,8 @@ if /i "%SEL%"=="a" goto CAP_REWARD
 if /i "%SEL%"=="b" goto CAP_MAP
 if /i "%SEL%"=="c" goto CAP_TINT
 if /i "%SEL%"=="d" goto CAP_GEAR
+if /i "%SEL%"=="e" goto CAP_MENU_MAIN
+if /i "%SEL%"=="f" goto CAP_MENU_SETTINGS
 echo  Invalid selection.
 timeout /t 2 >nul
 goto CAPTURE_MENU
@@ -318,9 +323,27 @@ set "TOG_CAPTURE=screenshots/gear_panel.png"
 set "TOG_CAPTURE_DELAY=2.5"
 goto DO_CAPTURE
 
+rem Home menu. No AUTOPLAY: the menu stays for the whole run, so the delay
+rem only has to clear the 1s auto-press window that is not active here.
+:CAP_MENU_MAIN
+call :CLEAR_ENV
+call :NEED_CARGO
+set "TOG_CAPTURE=screenshots/menu_main.png"
+set "TOG_CAPTURE_DELAY=2.5"
+goto DO_CAPTURE
+
+rem Settings page. MENU_PAGE lands straight on it: this sandbox cannot click,
+rem and "does the settings page lay out right" is a question only a shot answers.
+:CAP_MENU_SETTINGS
+call :CLEAR_ENV
+call :NEED_CARGO
+set "TOG_MENU_PAGE=settings"
+set "TOG_CAPTURE=screenshots/menu_settings.png"
+set "TOG_CAPTURE_DELAY=2.5"
+goto DO_CAPTURE
+
 :DO_CAPTURE
-if not exist screenshots mkdir screenshots
-echo.
+if not exist screenshots mkdir screenshotsecho.
 echo  Capturing !TOG_CAPTURE! ...
 cargo run
 echo.

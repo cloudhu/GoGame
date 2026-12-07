@@ -5769,6 +5769,20 @@ fn dissect(units: Vec<Unit>, rules: BattleRules) -> Dissect {
             tog_core::combat::BattleEvent::Advance { .. } => {}
             // 连携不改伤害，只改属性；它的效果已经体现在后续 Attack 的 damage 里。
             tog_core::combat::BattleEvent::Synergy { .. } => {}
+            // 元素反应：爆发的 `amount` 是一段**独立**伤害，必须计进输出，
+            // 否则"伤害总量"会比实际少一截，而 Attack 事件里看不出来
+            // （它的 `damage` 不含爆发）。蒸发的收益已经折进 Attack 的
+            // `damage`（走 `supp` 乘区），滋生是回血、不算输出。
+            tog_core::combat::BattleEvent::Reaction {
+                attacker,
+                kind,
+                amount,
+                ..
+            } => {
+                if *attacker < 100 && *kind == tog_core::combat::ReactionKind::Burst {
+                    dealt += *amount;
+                }
+            }
             tog_core::combat::BattleEvent::Timeout { .. } => {}
         }
     }

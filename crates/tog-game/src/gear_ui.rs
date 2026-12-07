@@ -110,6 +110,7 @@ pub(crate) fn gear_drag_end(
     data: Res<GameData>,
     mut insp: ResMut<Inspector>,
     mut toast: ResMut<Toast>,
+    mut sfx: ResMut<crate::sfx::SfxQueue>,
 ) {
     let Some((gear, from)) = drag.from.take() else {
         return;
@@ -141,7 +142,7 @@ pub(crate) fn gear_drag_end(
     let Some(to) = target else {
         // 空地 / 手牌 / 商店 = 拆下。三处落点都是"我不想让他穿了"，
         // 而不是"我要卖掉"——装备没有价格，拆下来唯一的去处就是手牌。
-        unequip_to_hand(
+        if unequip_to_hand(
             &mut pool,
             &mut hand,
             &data.config.equipment.tiers,
@@ -152,7 +153,9 @@ pub(crate) fn gear_drag_end(
             slots.removable,
             &mut insp,
             &mut toast,
-        );
+        ) {
+            sfx.push(crate::sfx::Sfx::Unequip);
+        }
         return;
     };
     if to == from {
@@ -227,6 +230,7 @@ pub(crate) fn gear_double_click(
     mut hand: ResMut<Hand>,
     mut insp: ResMut<Inspector>,
     mut toast: ResMut<Toast>,
+    mut sfx: ResMut<crate::sfx::SfxQueue>,
 ) {
     if *state.get() != AppState::Ready || event.button != PointerButton::Primary {
         return;
@@ -242,7 +246,7 @@ pub(crate) fn gear_double_click(
     };
     let owner = god_name(&roster, god);
     let gear_name = pool.name_at(gear).unwrap_or_default();
-    unequip_to_hand(
+    if unequip_to_hand(
         &mut pool,
         &mut hand,
         &data.config.equipment.tiers,
@@ -253,7 +257,9 @@ pub(crate) fn gear_double_click(
         data.config.equipment.slots.removable,
         &mut insp,
         &mut toast,
-    );
+    ) {
+        sfx.push(crate::sfx::Sfx::Unequip);
+    }
 }
 
 /// 拆不下来 / 拆下来也无处放。
@@ -327,7 +333,14 @@ pub(crate) fn return_worn_to_hand(
     Ok(tier)
 }
 
-/// 拆下一份并给提示。
+/// 拆下一份并给提示。返回**是否真的拆下来了**。
+///
+/// # 为什么返回 `bool` 而不是 `()`
+///
+/// 调用方要靠它决定放哪段音效。若在函数里直接发音效，这个"纯提示函数"
+/// 就得持有 `SfxQueue`——而它同时被键盘路径（`gear.rs` 的 `Shift+G`）调用，
+/// 那条路径上没有 `ResMut`，于是要么再加一个参数，要么那里就静默没声音。
+/// 返回一个布尔，判断留给调用方，两边都不用知道对方的存在。
 ///
 /// 参数多，但每一项都是不同资源/配置：收成结构只会把"谁在改什么"藏起来。
 #[allow(clippy::too_many_arguments)]
@@ -342,10 +355,10 @@ fn unequip_to_hand(
     removable: bool,
     insp: &mut Inspector,
     toast: &mut Toast,
-) {
+) -> bool {
     if !removable {
         toast.warn("本局规则不允许拆卸装备");
-        return;
+        return false;
     }
     match return_worn_to_hand(pool, hand, gear, god, tiers) {
         Ok(tier) => {
@@ -357,8 +370,12 @@ fn unequip_to_hand(
             // 视线留在原处：玩家拆完通常还想看这尊剩下的装备，或者再点下一件。
             insp.pin_to(Some(Target::God(god)));
             println!("▶ 装备卸下：{owner} 卸下 {gear_name}（T{tier} → 手牌）");
+            true
         }
-        Err(e) => toast.warn(e.message()),
+        Err(e) => {
+            toast.warn(e.message());
+            false
+        }
     }
 }
 

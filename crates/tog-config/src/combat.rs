@@ -21,6 +21,11 @@ pub struct CombatFile {
     pub def_growth: f32,
     /// 五行相克的伤害倍率（S1 新增）。
     pub elements: ElementsCfg,
+    /// 五行附着与连锁反应（2026-12-07）。
+    ///
+    /// 缺省关闭：`#[serde(default)]` 让旧配置照常加载，且行为与接线前相同。
+    #[serde(default)]
+    pub reactions: ReactionsCfg,
     /// 1 级裸装基准属性。
     pub base_stats: BaseStatsCfg,
     /// 六个原型向量。
@@ -103,6 +108,63 @@ impl ElementsCfg {
         Elements {
             advantage: self.advantage,
             disadvantage: self.disadvantage,
+        }
+    }
+}
+
+/// 元素附着与连锁反应的参数。
+///
+/// # 为什么整段可以缺省
+///
+/// `#[serde(default)]` + 缺省即关闭：加这一段之前写好的 `combat.ron`
+/// 仍然能加载，而"关掉时战斗逐位回到接线之前"这条契约由 `enabled: false`
+/// 兜住。反过来（必填 + 默认开启）会让每一份历史配置在加载期就报
+/// "缺字段"，而那个报错会被读成"配置坏了"，不是"新功能上线了"。
+#[derive(Debug, Clone, Copy, Deserialize, Default)]
+pub struct ReactionsCfg {
+    /// 总开关。缺省关闭。
+    #[serde(default)]
+    pub enabled: bool,
+    /// 附着持续秒数。
+    #[serde(default = "default_aura_secs")]
+    pub aura_secs: f32,
+    /// 爆发额外伤害 = 主伤害 × 本系数。
+    #[serde(default = "default_burst_mult")]
+    pub burst_mult: f32,
+    /// 蒸发对主伤害的倍率。
+    #[serde(default = "default_vapor_mult")]
+    pub vapor_mult: f32,
+    /// 滋生回复的最大生命比例。
+    #[serde(default = "default_nurture_pct")]
+    pub nurture_pct: f32,
+}
+
+fn default_aura_secs() -> f32 {
+    6.0
+}
+
+fn default_burst_mult() -> f32 {
+    0.45
+}
+
+fn default_vapor_mult() -> f32 {
+    1.30
+}
+
+fn default_nurture_pct() -> f32 {
+    0.04
+}
+
+impl ReactionsCfg {
+    /// 转成规则层类型。
+    #[must_use]
+    pub fn to_reactions(&self) -> tog_core::combat::Reactions {
+        tog_core::combat::Reactions {
+            enabled: self.enabled,
+            aura_secs: self.aura_secs,
+            burst_mult: self.burst_mult,
+            vapor_mult: self.vapor_mult,
+            nurture_pct: self.nurture_pct,
         }
     }
 }

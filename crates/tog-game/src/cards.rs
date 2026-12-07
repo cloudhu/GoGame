@@ -71,7 +71,7 @@ const CARD_NAME: Color = Color::srgb(0.97, 0.96, 0.93);
 
 /// 警告色（"这一下没做成"）。比正红浅一档：它压在深色棋盘上，
 /// 纯红在暗底上发闷，偏橙的珊瑚色才既醒目又不刺眼。
-const WARN: Color = Color::srgb(1.00, 0.55, 0.44);
+pub(crate) const WARN: Color = Color::srgb(1.00, 0.55, 0.44);
 
 /// 觉醒色（白金）。
 ///

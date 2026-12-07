@@ -205,6 +205,37 @@ impl Element {
             Self::Earth => Self::Wood,
         }
     }
+
+    /// 生谁。金生水、水生木、木生火、火生土、土生金。
+    ///
+    /// # 与 [`Element::beats`] 是什么关系
+    ///
+    /// 五条相生、五条相克，合起来正好覆盖全部 `C(5,2) = 10` 个元素对。
+    /// 这不是巧合：五行图里任意两个元素之间**必然**有一条边，
+    /// 所以"两个不同元素撞在一起却什么都不发生"是一个不可达状态——
+    /// [`reaction`] 因此不需要为它编一个兜底分支。
+    #[must_use]
+    pub fn feeds(self) -> Self {
+        match self {
+            Self::Metal => Self::Water,
+            Self::Water => Self::Wood,
+            Self::Wood => Self::Fire,
+            Self::Fire => Self::Earth,
+            Self::Earth => Self::Metal,
+        }
+    }
+
+    /// 被谁生。是 [`Element::feeds`] 的反函数。
+    #[must_use]
+    pub fn fed_by(self) -> Self {
+        match self {
+            Self::Metal => Self::Earth,
+            Self::Water => Self::Metal,
+            Self::Wood => Self::Water,
+            Self::Fire => Self::Wood,
+            Self::Earth => Self::Fire,
+        }
+    }
 }
 
 /// 相克参数。
@@ -234,6 +265,139 @@ pub fn element_mult(attacker: Option<Element>, target: Option<Element>, rules: &
     } else {
         1.0
     }
+}
+
+/// 五行相克或相生撞上附着时会发生什么。
+///
+/// # 为什么是"三种反应 + 附着"，而不是照抄七种元素反应
+///
+/// 元素反应之所以在原神里有七种，是因为那边有风（扩散）、岩（结晶）、
+/// 雷（感电/超导）三套**额外**的机制语言。这里只有五行，能表达的
+/// 关系也只有两种：**克**与**生**。所以反应不该是七种情绪的清单，
+/// 而该是五行图的两条边各自的后果：
+///
+/// | 关系 | 反应 | 后果 |
+/// |---|---|---|
+/// | 新元素克附着元素 | [`Burst`](Self::Burst) 爆发 | 立刻再补一段伤害 |
+/// | 附着元素克新元素 | [`Vaporize`](Self::Vaporize) 蒸发 | 本次主伤害被放大 |
+/// | 两者相生 | [`Nurture`](Self::Nurture) 滋生 | 攻击者回血 |
+///
+/// 三种都只改"这一下"，不新增护盾、不新增控制、不新增持续伤害——
+/// 那些每一样都要一套新状态机与一个新的战报字段，而它们回答的问题是
+/// "这局怎么赢"，不是"这一下有多好看"。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReactionKind {
+    /// 只是附着（目标原本没有附着，或本来就是同一种元素——后者是刷新）。
+    Attach,
+    /// 爆发：新元素克附着元素。
+    Burst,
+    /// 蒸发：附着元素克新元素。
+    Vaporize,
+    /// 滋生：两元素相生。
+    Nurture,
+}
+
+impl ReactionKind {
+    /// 中文名。战报、飘字、日志共用一份。
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Attach => "附着",
+            Self::Burst => "爆发",
+            Self::Vaporize => "蒸发",
+            Self::Nurture => "滋生",
+        }
+    }
+
+    /// 是否是一次真的反应（而非单纯附着）。
+    #[must_use]
+    pub fn is_reaction(self) -> bool {
+        !matches!(self, Self::Attach)
+    }
+}
+
+/// 一次命中会触发哪种元素反应。`None` = 攻击者不带五行，什么都不发生。
+///
+/// # 为什么反应消耗附着，而附着要重新建立
+///
+/// 若反应后直接把新元素写上去，同一个人连打两下就能一直反应——
+/// 一发火打水附着是蒸发、第二发火又把水改写掉再蒸发，五行关系退化成
+/// "谁先出手谁一直赢"。所以反应会把附着**吃掉**，下一次命中才重新挂。
+/// 于是节奏是"附着 → 反应 → 附着 → 反应"，每两次命中一次反应。
+///
+/// # 为什么没有兜底分支
+///
+/// 五个元素两两组合共 10 对，而相生 5 对 + 相克 5 对正好覆盖全部 10 对。
+/// "撞上了却既不生也不克"在五行图里不存在，所以这里不需要编一个
+/// 兜底语义——单测 `任意两元素都有反应` 钉住这条。
+#[must_use]
+pub fn reaction(attacker: Option<Element>, aura: Option<Element>) -> Option<ReactionKind> {
+    let a = attacker?;
+    let Some(held) = aura else {
+        return Some(ReactionKind::Attach);
+    };
+    if a == held {
+        // 同元素：刷新持续时间，不反应。
+        return Some(ReactionKind::Attach);
+    }
+    if a.beats() == held {
+        Some(ReactionKind::Burst)
+    } else if held.beats() == a {
+        Some(ReactionKind::Vaporize)
+    } else {
+        // 既不相克，在五行图里就只能是相生。
+        Some(ReactionKind::Nurture)
+    }
+}
+
+/// 元素附着与连锁反应的参数。
+///
+/// # 为什么整段可以关掉
+///
+/// 这是一条**新乘区**（蒸发放大主伤害）加一段**新结算**（爆发补伤害）。
+/// 关掉它必须让战斗逐位回到接线之前，否则历史基线与模拟报告全部失准，
+/// 而失准的原因会看起来像"数值被调了"。`enabled: false` 时
+/// [`Unit::aura`] 恒为空、[`reaction`] 的结果不被消费，一切照旧。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Reactions {
+    /// 总开关。
+    pub enabled: bool,
+    /// 附着的持续时间（秒）。到期自动消失。
+    pub aura_secs: f32,
+    /// 爆发额外伤害 = 主伤害 × 这个系数。
+    pub burst_mult: f32,
+    /// 蒸发对主伤害的倍率（`> 1` 才是增益）。
+    pub vapor_mult: f32,
+    /// 滋生给攻击者回复的最大生命比例。
+    pub nurture_pct: f32,
+}
+
+impl Default for Reactions {
+    /// 默认**关闭**：与接线之前逐位相同。夹具不写这一段时不会被悄悄改变。
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            aura_secs: 6.0,
+            burst_mult: 0.45,
+            vapor_mult: 1.30,
+            nurture_pct: 0.04,
+        }
+    }
+}
+
+/// 一层元素附着。
+///
+/// # 为什么带秒数而不是"层数"
+///
+/// 层数模型（原神那种）需要回答"两层水加一层火算几次蒸发"，而那个问题
+/// 一旦答错，错误**不会**表现得像错误——它只表现为"伤害好像偏了一点"。
+/// 秒数模型只有"有/没有"，第二次命中就是反应，归因永远清楚。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Aura {
+    /// 附着的元素。
+    pub element: Element,
+    /// 还剩多少秒。
+    pub secs: f32,
 }
 
 /// 战斗属性。绝对值（已含等级与装备加成），不是基准值。
@@ -304,6 +468,12 @@ pub struct BattleRules {
     pub def_growth: f32,
     /// 五行相克倍率。
     pub elements: Elements,
+    /// 五行附着与连锁反应。
+    ///
+    /// 与 [`Self::elements`] 分开两段：相克是"一次伤害的乘区"，
+    /// 反应是"两次命中之间的状态"。挤进同一段会让"关掉反应"顺手
+    /// 把相克也关掉——而相克从 S1 起就在基线里。
+    pub reactions: Reactions,
     /// 碾压参数。
     pub crushing: Crushing,
     /// 是否记录战报。
@@ -349,6 +519,8 @@ pub enum RulesError {
     InvalidAdvanceCost,
     /// 真实伤害折扣必须在 `(0, 1)` 内。
     InvalidTrueMult,
+    /// 元素反应参数非法。
+    InvalidReactions,
 }
 
 impl core::fmt::Display for RulesError {
@@ -379,6 +551,11 @@ impl core::fmt::Display for RulesError {
                 f,
                 "真实伤害折扣非法：要求 0 < mult < 1（≥ 1 等于「真伤全面优于物理」，\
                  所有卡都会想带真伤）"
+            ),
+            Self::InvalidReactions => write!(
+                f,
+                "元素反应参数非法：要求 aura_secs > 0、burst_mult ≥ 0、\
+                 vapor_mult > 1、0 ≤ nurture_pct < 1"
             ),
         }
     }
@@ -427,6 +604,19 @@ impl BattleRules {
         }
         if !self.true_mult.is_finite() || !(self.true_mult > 0.0 && self.true_mult < 1.0) {
             return Err(RulesError::InvalidTrueMult);
+        }
+        let r = self.reactions;
+        if r.enabled
+            && (!r.aura_secs.is_finite()
+                || r.aura_secs <= 0.0
+                || !r.burst_mult.is_finite()
+                || r.burst_mult < 0.0
+                || !r.vapor_mult.is_finite()
+                || r.vapor_mult <= 1.0
+                || !r.nurture_pct.is_finite()
+                || !(0.0..1.0).contains(&r.nurture_pct))
+        {
+            return Err(RulesError::InvalidReactions);
         }
         Ok(())
     }
@@ -538,6 +728,14 @@ pub struct Unit {
     /// 默认 `None` 而不是某一行的原因：相克是一个新乘区，默认必须让它恒为 1.0，
     /// 否则迁移前的每一份基线与单测都会因为"多了一个 ×1.15"而漂移。
     pub element: Option<Element>,
+    /// 身上挂着的元素附着（[`Element`] + 剩余秒数）。`None` = 干净。
+    ///
+    /// # 为什么挂在单位上，而不是 `Battle` 的旁表
+    ///
+    /// 与 `gear` 同一条理由：附着天生属于"这一尊"，而旁表要维护
+    /// `id → 附着` 的映射并在单位阵亡、排序、重建时同步——漏同步的症状
+    /// 是"打一个死了的人还能反应"，而它不会报错。
+    pub aura: Option<Aura>,
     /// 是否存活。
     pub alive: bool,
     /// 装备运行时状态。默认空，此时所有钩子都是空操作。
@@ -571,6 +769,7 @@ impl Unit {
             crit: CritCounter::from_rate(stats.crit_rate),
             dmg_kind: DamageKind::Physical,
             element: None,
+            aura: None,
             alive: true,
             gear: crate::gear::GearState::default(),
         }
@@ -830,6 +1029,35 @@ pub enum BattleEvent {
         depth: u8,
         /// 加成的百分比。
         pct: f32,
+    },
+    /// 一次元素反应（或单纯附着）。
+    ///
+    /// # 为什么附着也进战报
+    ///
+    /// 因为表现层需要它：五行粒子要按"这一下是什么元素"播，而"谁是火、
+    /// 谁是水"在战斗期只有规则层知道（`Unit.element`）。不写进战报，
+    /// 表现层就得自己再查一遍单位——那正是"看的和打的是两份数据"的开端。
+    ///
+    /// 附着（[`ReactionKind::Attach`]）`damage` 为 0，它只说明"这一下带属性"。
+    Reaction {
+        /// 逻辑帧号。
+        tick: u32,
+        /// 出手的一方。
+        attacker: u32,
+        /// 被打的一方。
+        target: u32,
+        /// 攻击者所属阵营。
+        side: Side,
+        /// 反应类型。
+        kind: ReactionKind,
+        /// 攻击者的元素（一定是 `Some`——没有五行就不会有这条事件）。
+        element: Element,
+        /// 反应额外造成的伤害（爆发）或回复的生命（滋生）；附着为 0。
+        ///
+        /// 回复用**这个字段**而不是另开一个：两者都是"这一下在伤害之外
+        /// 还动了多少血"，分成两个字段后，战报的"最重一击"统计必须
+        /// 记得排除回血那一条，而漏排不会报错。
+        amount: f32,
     },
     /// 超时结算。
     Timeout {
@@ -1117,6 +1345,16 @@ impl Battle {
             if u.alive {
                 u.atb += u.stats.atk_speed * tick_hz * dt;
             }
+            // 附着随时间到期。放在同一趟循环里而不是单开一趟：
+            // 它同样"按单位、按 dt"推进，而单开一趟就多一次对 `units`
+            // 的全量遍历——那种重复在 45 秒上限里不会被注意到，
+            // 却会让"附着到底什么时候掉"多出一个更新点。
+            if let Some(aura) = &mut u.aura {
+                aura.secs -= dt.max(0.0);
+                if aura.secs <= 0.0 {
+                    u.aura = None;
+                }
+            }
         }
 
         // ② 收集本帧可行动者，按 (row, col, side, id) 排序保证确定性
@@ -1196,7 +1434,7 @@ impl Battle {
             let crit = self.units[idx].crit.register_hit();
 
             // ② 计算伤害（只读双方）
-            let (dmg, crushed) = {
+            let (dmg, crushed, react) = {
                 let attacker = &self.units[idx];
                 let target = &self.units[target_idx];
                 let crushed = attacker.crushes(target, &self.rules.crushing);
@@ -1205,12 +1443,27 @@ impl Battle {
                 // 不为它单开一个参数：`damage()` 的入参一旦多一个，
                 // 所有夹具与调用点都要跟着改，而其中大多数根本不关心五行。
                 let counter = element_mult(attacker.element, target.element, &self.rules.elements);
+                // 元素反应在**伤害计算之前**判定：蒸发是"这一下更疼"，
+                // 它必须进 `supp` 才能被减免、被暴击、被穿透正确地处理。
+                // 放到结算之后再加一段伤害，就变成了一段不吃减免的真实伤害——
+                // 那会让"蒸发"顺带把"真实伤害克坦克"这条对策也偷走。
+                let react = if self.rules.reactions.enabled {
+                    reaction(attacker.element, target.aura.map(|a| a.element))
+                } else {
+                    None
+                };
+                let vapor = if react == Some(ReactionKind::Vaporize) {
+                    self.rules.reactions.vapor_mult
+                } else {
+                    1.0
+                };
                 let supp = if crushed {
                     self.rules.crushing.damage_mult
                 } else {
                     1.0
                 } * gear_mult
-                    * counter;
+                    * counter
+                    * vapor;
                 // 分流点：攻击方走哪条腿，防御方就取对应那一项。
                 // 物理 → atk/def，法术 → mag/res，真实 → 高攻 / 0 防再打 `true_mult` 折扣。
                 // 三者都只是"取哪两个数 + 要不要打折"，公式本身不变，
@@ -1230,15 +1483,33 @@ impl Battle {
                     supp,
                     &self.rules,
                 );
-                (dmg, crushed)
+                (dmg, crushed, react)
             };
 
             // ③ 落伤害（先问免伤，只碰 target）
             let dodged = self.units[target_idx].gear.take_dodge();
             let dmg = if dodged { 0.0 } else { dmg };
+            let atk_element = self.units[idx].element;
+            // 先取出来：后面持有 `target` 的可变借用，不能再读 `self.rules`。
+            let (burst_mult, nurture_pct, aura_secs) = (
+                self.rules.reactions.burst_mult,
+                self.rules.reactions.nurture_pct,
+                self.rules.reactions.aura_secs,
+            );
 
             let target = &mut self.units[target_idx];
             target.hp -= dmg;
+            // 爆发：额外补一段伤害，基数是**已经算好的主伤害**。
+            // 单独结算而不是折进主伤害，是因为它不该被蒸发同时放大
+            // （两者互斥），也不该再吃一次暴击——它就是"再挨一下"。
+            let burst = match react {
+                Some(ReactionKind::Burst) if !dodged && target.alive => {
+                    let extra = dmg * burst_mult;
+                    target.hp -= extra;
+                    extra
+                }
+                _ => 0.0,
+            };
             let killed = target.hp <= 0.0;
             if killed {
                 target.hp = 0.0;
@@ -1285,6 +1556,59 @@ impl Battle {
                     crushed,
                     target_hp_left: hp_left,
                 });
+            }
+
+            // ④ 元素反应落地：附着写/清、滋生回血、战报。
+            //
+            // 顺序是"先攻击、再反应"：战报读起来是"这一下打成什么样 →
+            // 附带的元素反应是什么"。反过来读像"元素先反应、伤害后到"，
+            // 而实际不是这样。
+            //
+            // 闪避不附着：一根没打中的箭不该在身上留下水渍。
+            // 这条也让"闪避"这条装备触发顺带对反应免疫，不需要单独处理。
+            if !dodged && let (Some(kind), Some(element)) = (react, atk_element) {
+                // 反应**吃掉**附着，只有单纯附着才把元素挂上去。
+                // 详见 `reaction()` 上关于"为什么反应消耗附着"的说明。
+                self.units[target_idx].aura = if killed {
+                    None
+                } else {
+                    match kind {
+                        ReactionKind::Attach => Some(Aura {
+                            element,
+                            secs: aura_secs,
+                        }),
+                        _ => None,
+                    }
+                };
+
+                // 滋生：攻击者按**自身最大生命**的比例回血，不按伤害比例。
+                // 按伤害算会变成"打得越狠回得越多"，一个爆发队能靠相生反应
+                // 永续续航——那是另一条规则，不是"相生"。
+                let heal = if kind == ReactionKind::Nurture {
+                    let u = &mut self.units[idx];
+                    let before = u.hp;
+                    u.hp = (u.hp + u.stats.max_hp * nurture_pct).min(u.stats.max_hp);
+                    u.hp - before
+                } else {
+                    0.0
+                };
+                let amount = if kind == ReactionKind::Nurture {
+                    heal
+                } else {
+                    burst
+                };
+
+                if self.rules.capture_log {
+                    self.log.push(BattleEvent::Reaction {
+                        tick: self.tick,
+                        attacker: self.units[idx].id,
+                        target: self.units[target_idx].id,
+                        side: self.units[idx].side,
+                        kind,
+                        element,
+                        amount,
+                    });
+                }
             }
 
             if killed {
@@ -1445,6 +1769,15 @@ mod tests {
             capture_log: true,
             advance_cost: 50.0,
             true_mult: 0.62,
+            // 夹具**关掉**反应：它是一堆"伤害该等于多少"的定点断言，
+            // 而反应会让第二下打出不同的数。反应本身由 `反应` 那几条测。
+            reactions: Reactions {
+                enabled: false,
+                aura_secs: 6.0,
+                burst_mult: 0.45,
+                vapor_mult: 1.30,
+                nurture_pct: 0.04,
+            },
         }
     }
 
@@ -2123,6 +2456,292 @@ mod tests {
         );
         assert!((real - 62.0).abs() < 1e-3, "真伤应为 100×0.62，实际 {real}");
         assert!(real > physical);
+    }
+
+    // ── 五行相生与连锁反应 ──────────────────────────────────
+
+    /// 相生与相克互为补集：五个元素两两组合共 10 对，每一对**必然**
+    /// 落在"克"或"生"上，不存在"既不克也不生"的第三种关系。
+    ///
+    /// 这条钉的是 `reaction()` 里没有兜底分支这件事。若哪天补一个元素，
+    /// 这条测试会立刻炸——而补元素时**没人会记得**去看反应函数。
+    #[test]
+    fn 任意两元素都有反应() {
+        let all = Element::ALL;
+        for (i, &a) in all.iter().enumerate() {
+            for &b in &all[i + 1..] {
+                let related = a.beats() == b || b.beats() == a;
+                let feeding = a.feeds() == b || b.feeds() == a;
+                assert!(
+                    related ^ feeding,
+                    "{a:?} 与 {b:?} 的关系不唯一（克 {related} / 生 {feeding}）——\
+                     五行里一对元素只能有一条边"
+                );
+                assert!(
+                    reaction(Some(a), Some(b)).is_some_and(ReactionKind::is_reaction),
+                    "{a:?} 撞上 {b:?} 的附着应当有反应"
+                );
+            }
+        }
+    }
+
+    /// 相生与相克都是互逆函数——改一行的生关系会悄悄变成两行。
+    #[test]
+    fn 相生与相克各自互逆() {
+        for e in Element::ALL {
+            assert_eq!(e.feeds().fed_by(), e, "生/被生不是互逆：{e:?}");
+            assert_ne!(e.feeds(), e, "元素不能生自己");
+            assert_ne!(e.beats(), e, "元素不能克自己");
+            assert_ne!(e.feeds(), e.beats(), "{e:?} 生与克不能是同一个");
+        }
+    }
+
+    /// 三种反应各自对应哪种关系。
+    #[test]
+    fn 反应类型按关系分派() {
+        // 金克木：金打木附着 = 爆发，木打金附着 = 蒸发。
+        assert_eq!(
+            reaction(Some(Element::Metal), Some(Element::Wood)),
+            Some(ReactionKind::Burst)
+        );
+        assert_eq!(
+            reaction(Some(Element::Wood), Some(Element::Metal)),
+            Some(ReactionKind::Vaporize)
+        );
+        // 金生水：相生 = 滋生，方向无关。
+        assert_eq!(
+            reaction(Some(Element::Metal), Some(Element::Water)),
+            Some(ReactionKind::Nurture)
+        );
+        assert_eq!(
+            reaction(Some(Element::Water), Some(Element::Metal)),
+            Some(ReactionKind::Nurture)
+        );
+        // 同元素 = 刷新附着，不是反应。
+        assert_eq!(
+            reaction(Some(Element::Fire), Some(Element::Fire)),
+            Some(ReactionKind::Attach)
+        );
+        // 目标干净 = 附着。
+        assert_eq!(
+            reaction(Some(Element::Fire), None),
+            Some(ReactionKind::Attach)
+        );
+        // 攻击者没有五行 = 什么都不发生（旧单位不会被这条机制影响）。
+        assert_eq!(reaction(None, Some(Element::Fire)), None);
+    }
+
+    /// 第一击给目标挂上**攻击者**的元素。
+    ///
+    /// 这是整套反应的起点：附着记的是"谁打上去的"，不是"被打的人本来是什么"。
+    /// 若记成后者，金系打木系敌人会立刻爆发——那等于把已有的相克乘区
+    /// 再叠一次，相克就从 +15% 变成 +60%，而这件事在面板上看不出来。
+    #[test]
+    fn 第一击挂上攻击者的元素() {
+        let mut r = rules();
+        r.reactions.enabled = true;
+        let a = Unit::new(1, Side::Player, 100, base(), BoardPos::new(0, 0))
+            .with_element(Some(Element::Metal));
+        let b = Unit::new(100, Side::Enemy, 100, base(), BoardPos::new(0, 0))
+            .with_element(Some(Element::Wood));
+        let mut battle = Battle::new(vec![a, b], r);
+        let ai = battle.index_of(1).expect("玩家在阵中");
+        let ti = battle.index_of(100).expect("敌人在阵中");
+        battle.units[ai].atb = 100.0;
+        battle.step(1.0 / 60.0);
+
+        let kinds: Vec<_> = battle
+            .log
+            .iter()
+            .filter_map(|e| match e {
+                BattleEvent::Reaction { kind, element, .. } => Some((*kind, *element)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kinds, vec![(ReactionKind::Attach, Element::Metal)]);
+        assert_eq!(
+            battle.units[ti].aura.map(|a| a.element),
+            Some(Element::Metal),
+            "挂上去的必须是攻击者的五行"
+        );
+    }
+
+    /// 第二名队友接上不同元素 → 爆发，且附着被吃掉。
+    ///
+    /// # 为什么要三个人
+    ///
+    /// 附着记的是攻击者的元素，所以同一个人重复打同一个目标永远是同元素
+    /// （`Attach` 刷新）。反应只在**不同元素的队友交替打同一个目标**时发生——
+    /// 这正是这条机制要奖励的东西：队伍凑五行，不是单人堆数值。
+    #[test]
+    fn 不同元素接上会爆发并吃掉附着() {
+        let mut r = rules();
+        r.reactions.enabled = true;
+        let wood = Unit::new(1, Side::Player, 100, base(), BoardPos::new(0, 0))
+            .with_element(Some(Element::Wood));
+        let metal = Unit::new(2, Side::Player, 100, base(), BoardPos::new(0, 1))
+            .with_element(Some(Element::Metal));
+        let foe = Unit::new(100, Side::Enemy, 100, base(), BoardPos::new(0, 0));
+        let mut battle = Battle::new(vec![wood, metal, foe], r);
+        let mi = battle.index_of(2).expect("金系队友在阵中");
+        let ti = battle.index_of(100).expect("敌人在阵中");
+
+        // 木系队友已经给敌人挂上了木。
+        battle.units[ti].aura = Some(Aura {
+            element: Element::Wood,
+            secs: 6.0,
+        });
+        let hp_before = battle.units[ti].hp;
+
+        battle.units[mi].atb = 100.0;
+        battle.step(1.0 / 60.0);
+
+        let burst = battle
+            .log
+            .iter()
+            .find_map(|e| match e {
+                BattleEvent::Reaction {
+                    kind,
+                    amount,
+                    element,
+                    ..
+                } if *kind == ReactionKind::Burst => Some((*element, *amount)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("金打木附着应当爆发"));
+        assert_eq!(burst.0, Element::Metal);
+        assert!(burst.1 > 0.0, "爆发必须真的补了伤害");
+        // 主伤害 + 爆发，两者一起掉血。
+        assert!(hp_before - battle.units[ti].hp > 0.0, "目标应当掉血");
+        // 反应吃掉附着：否则木系队友再补一下又能爆发，节奏变成"只要换人就能一直爆"。
+        assert!(
+            battle.units[ti].aura.is_none(),
+            "反应会吃掉附着——否则同一个人可以一直反应"
+        );
+    }
+
+    /// 蒸发让**主伤害**变大（而不是额外补一段）。
+    ///
+    /// 用同一套夹具打两场：一场目标带金附着、一场干净，比较主伤害。
+    /// 写死倍率会让每次调平衡都要改测试，而那不是这条测试要守的东西。
+    #[test]
+    fn 蒸发让主伤害变大() {
+        let mut r = rules();
+        r.reactions.enabled = true;
+        let run = |aura: Option<Element>| {
+            let wood = Unit::new(1, Side::Player, 100, base(), BoardPos::new(0, 0))
+                .with_element(Some(Element::Wood));
+            let foe = Unit::new(100, Side::Enemy, 100, base(), BoardPos::new(0, 0));
+            let mut battle = Battle::new(vec![wood, foe], r);
+            let ai = battle.index_of(1).expect("玩家在阵中");
+            let ti = battle.index_of(100).expect("敌人在阵中");
+            battle.units[ti].aura = aura.map(|element| Aura { element, secs: 6.0 });
+            battle.units[ai].atb = 100.0;
+            battle.step(1.0 / 60.0);
+            let kinds: Vec<_> = battle
+                .log
+                .iter()
+                .filter_map(|e| match e {
+                    BattleEvent::Reaction { kind, .. } => Some(*kind),
+                    _ => None,
+                })
+                .collect();
+            (attack_damage(&battle), kinds)
+        };
+
+        let (plain, plain_kinds) = run(None);
+        // 木打金附着：附着元素（金）克新元素（木）→ 蒸发。
+        let (vapor, kinds) = run(Some(Element::Metal));
+        assert_eq!(plain_kinds, vec![ReactionKind::Attach]);
+        assert_eq!(kinds, vec![ReactionKind::Vaporize], "木打金附着应当是蒸发");
+        assert!(
+            vapor > plain * 1.1,
+            "蒸发之后伤害该明显更高：干净 {plain:.1}，蒸发 {vapor:.1}"
+        );
+    }
+
+    /// 关掉 Reaction 时，附着不建立、行为与接线之前逐位相同。
+    #[test]
+    fn 关闭反应时什么都不发生() {
+        let r = rules(); // enabled: false
+        let a = Unit::new(1, Side::Player, 100, base(), BoardPos::new(0, 0))
+            .with_element(Some(Element::Metal));
+        let b = Unit::new(100, Side::Enemy, 100, base(), BoardPos::new(0, 0))
+            .with_element(Some(Element::Wood));
+        let mut battle = Battle::new(vec![a, b], r);
+        let ai = battle.index_of(1).expect("玩家在阵中");
+        let ti = battle.index_of(100).expect("敌人在阵中");
+        battle.units[ai].atb = 100.0;
+        battle.step(1.0 / 60.0);
+        assert!(battle.units[ti].aura.is_none(), "关闭时不该留下附着");
+        assert!(
+            !battle
+                .log
+                .iter()
+                .any(|e| matches!(e, BattleEvent::Reaction { .. })),
+            "关闭时不该有任何反应事件"
+        );
+    }
+
+    /// 附着会随时间过期——否则一个单位离场后，目标身上的印记永远在。
+    #[test]
+    fn 附着到期自动消失() {
+        let mut r = rules();
+        r.reactions.enabled = true;
+        r.reactions.aura_secs = 1.0;
+        let a = Unit::new(1, Side::Player, 100, base(), BoardPos::new(0, 0))
+            .with_element(Some(Element::Metal));
+        let b = Unit::new(100, Side::Enemy, 100, base(), BoardPos::new(0, 0));
+        let mut battle = Battle::new(vec![a, b], r);
+        let ai = battle.index_of(1).expect("玩家在阵中");
+        let ti = battle.index_of(100).expect("敌人在阵中");
+        battle.units[ai].atb = 100.0;
+        battle.step(1.0 / 60.0);
+        assert!(battle.units[ti].aura.is_some());
+        // 推 1.2 秒（分两步，避免一步跨过超时）。
+        battle.step(0.6);
+        battle.step(0.6);
+        assert!(
+            battle.units[ti].aura.is_none(),
+            "附着应当在 aura_secs 之后消失"
+        );
+    }
+
+    /// 反应参数越界必须在加载期被挡住。
+    ///
+    /// 只有 `enabled` 时才校验：关掉的那一段不参与计算，
+    /// 于是历史配置里写歪的旧值不该被新规则拦住。
+    #[test]
+    fn 反应参数越界被拒() {
+        let mut r = rules();
+        r.reactions.enabled = true;
+        r.reactions.vapor_mult = 1.0;
+        assert_eq!(r.validate(), Err(RulesError::InvalidReactions));
+        r.reactions.vapor_mult = 1.3;
+        r.reactions.aura_secs = 0.0;
+        assert_eq!(r.validate(), Err(RulesError::InvalidReactions));
+        r.reactions.aura_secs = 6.0;
+        r.reactions.nurture_pct = 1.0;
+        assert_eq!(r.validate(), Err(RulesError::InvalidReactions));
+        // 关掉之后同样的歪值不该报错。
+        r.reactions.enabled = false;
+        r.reactions.nurture_pct = 1.0;
+        assert_eq!(r.validate(), Ok(()));
+    }
+
+    /// 玩家（id 1）最后一次出手的伤害——用来比较自己前后两次。
+    fn attack_damage(battle: &Battle) -> f32 {
+        battle
+            .log
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                BattleEvent::Attack {
+                    attacker, damage, ..
+                } if *attacker == 1 => Some(*damage),
+                _ => None,
+            })
+            .expect("战报里应有玩家出手的 Attack")
     }
 
     /// 真伤折扣越界（≥1 或 ≤0）必须在加载期被挡住。

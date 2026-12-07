@@ -65,6 +65,20 @@ pub(crate) enum VisualEvent {
         tag: tog_core::Tag,
         pct: f32,
     },
+    /// 一次元素附着或反应。
+    ///
+    /// # 为什么它要单独成一条视觉事件
+    ///
+    /// 反应发生在**伤害结算之内**（蒸发折算进主伤害）或**紧随其后**
+    /// （爆发补一段）。若只靠 `Hit` 播，玩家看到的是"伤害数字变大了"，
+    /// 而说不出"为什么变大"——那正是元素反应这条机制最该被读懂的地方。
+    Reaction {
+        attacker: u32,
+        target: u32,
+        kind: tog_core::combat::ReactionKind,
+        element: tog_core::Element,
+        amount: f32,
+    },
 }
 
 /// 从新增战报里抽视觉事件。`cursor` 是已经消费到的下标，只前进不回退。
@@ -97,6 +111,20 @@ pub(crate) fn drain_events(log: &[BattleEvent], cursor: &mut usize) -> Vec<Visua
             BattleEvent::Synergy { unit, tag, pct, .. } => {
                 out.push(VisualEvent::Synergy { unit, tag, pct })
             }
+            BattleEvent::Reaction {
+                attacker,
+                target,
+                kind,
+                element,
+                amount,
+                ..
+            } => out.push(VisualEvent::Reaction {
+                attacker,
+                target,
+                kind,
+                element,
+                amount,
+            }),
             BattleEvent::Timeout { .. } => {}
         }
     }
@@ -130,6 +158,124 @@ const PLAYER_TINTS: [fn() -> Color; 6] = [
 /// 敌人**不**按槽位分色：敌方是"对面那一片"，三个单位用三种颜色会让
 /// "我打的是谁"和"谁打的我"混成同一类问题。敌我靠色相区分，敌内靠位置区分。
 const ENEMY_TINT: Color = Color::srgb(1.00, 0.42, 0.30);
+
+// ── 五行粒子 ────────────────────────────────────────────────────────────
+
+/// 五行的粒子形态。**粒子按元素走，不按阵营走。**
+///
+/// # 为什么这五种不是同一种球换个颜色
+///
+/// 换颜色只能回答"这一下是什么属性"，而玩家真正需要读出来的是
+/// "这一下是怎么打上去的"。金属是**锐利碎片**（直线、几乎不落地）、
+/// 木是**飘叶**（左右摆、缓慢下坠）、水是**水珠**（下坠快、落地即散）、
+/// 火是**火苗**（向上窜、越升越暗）、土是**土块**（重、旋转、砸下来）。
+/// 五种运动里三种重力的方向与大小都不同，混战里不看颜色也能分辨。
+///
+/// # 与槽位色的关系
+///
+/// 槽位色（[`PLAYER_TINTS`]）回答的是"哪一尊打的"——那是**归属**。
+/// 元素色回答"用的什么属性"——那是**成因**。两者都要，所以粒子的
+/// 颜色归元素、飘字的颜色仍归槽位（见 `damage_label` 的说明）。
+/// 没有五行的一方（旧夹具、基础向量敌人）继续走槽位色与旧的圆球粒子，
+/// 于是"接线前是什么样"在画面上仍然看得见。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Grain {
+    /// 金：金光碎片。直线迸射、几乎不受重力、收得慢。
+    Metal,
+    /// 木：绿叶。水平速度小、左右摇摆着缓缓落下。
+    Wood,
+    /// 水：水珠。下坠快、收得快。
+    Water,
+    /// 火：火焰。向上窜、边升边暗。
+    Fire,
+    /// 土：土块。重、旋转、砸在地上。
+    Earth,
+}
+
+impl Grain {
+    /// 元素 → 形态。`None` 表示"没有五行"，调用方回到旧口径。
+    #[must_use]
+    pub(crate) fn of(element: tog_core::Element) -> Self {
+        match element {
+            tog_core::Element::Metal => Self::Metal,
+            tog_core::Element::Wood => Self::Wood,
+            tog_core::Element::Water => Self::Water,
+            tog_core::Element::Fire => Self::Fire,
+            tog_core::Element::Earth => Self::Earth,
+        }
+    }
+
+    /// 粒子配色。**这是五种元素在画面上唯一的定义处**：光球、粒子、飘字、
+    /// 附着标记都从这里取色，否则"金系打出来是橙色"这种事只会在一处发生。
+    #[must_use]
+    pub(crate) fn color(self) -> Color {
+        match self {
+            // 金要偏白一点：纯黄在深蓝紫棋盘上会读成"土"。
+            Self::Metal => Color::srgb(1.00, 0.90, 0.55),
+            Self::Wood => Color::srgb(0.42, 0.86, 0.38),
+            Self::Water => Color::srgb(0.36, 0.72, 1.00),
+            Self::Fire => Color::srgb(1.00, 0.45, 0.14),
+            Self::Earth => Color::srgb(0.76, 0.58, 0.32),
+        }
+    }
+
+    /// 自发光强度。火最亮、土最暗——土块不该像灯泡。
+    #[must_use]
+    fn glow(self) -> f32 {
+        match self {
+            Self::Metal => 0.75,
+            Self::Wood => 0.45,
+            Self::Water => 0.50,
+            Self::Fire => 0.95,
+            Self::Earth => 0.18,
+        }
+    }
+
+    /// 每帧的重力加速度（负值 = 向上飘）。
+    #[must_use]
+    fn gravity(self) -> f32 {
+        match self {
+            Self::Metal => 0.6,
+            Self::Wood => 0.9,
+            Self::Water => 8.5,
+            Self::Fire => -1.6,
+            Self::Earth => 9.5,
+        }
+    }
+
+    /// 存活时长。
+    #[must_use]
+    fn life(self) -> f32 {
+        match self {
+            Self::Metal => 0.34,
+            Self::Wood => 1.05,
+            Self::Water => 0.55,
+            Self::Fire => 0.50,
+            Self::Earth => 0.70,
+        }
+    }
+
+    /// 尺寸。
+    ///
+    /// 金属最薄、土块最厚：尺寸本身也是形态的一部分，
+    /// 一味缩小会让五种粒子在小屏幕上长成同一类像素点。
+    #[must_use]
+    fn size(self) -> Vec3 {
+        match self {
+            Self::Metal => Vec3::new(0.075, 0.018, 0.045),
+            Self::Wood => Vec3::new(0.10, 0.016, 0.055),
+            Self::Water => Vec3::splat(0.052),
+            Self::Fire => Vec3::new(0.065, 0.085, 0.065),
+            Self::Earth => Vec3::splat(0.068),
+        }
+    }
+}
+
+/// 元素 → 配色。给光球与附着标记用；没有五行时由调用方回落到槽位色。
+#[must_use]
+pub(crate) fn element_color(element: tog_core::Element) -> Color {
+    Grain::of(element).color()
+}
 
 /// 槽位 → 配色。越界钳到最后一色（宁可撞色，也不要 panic 或透明）。
 #[must_use]
@@ -186,6 +332,19 @@ pub(crate) fn damage_label(
         (format!("暴 {n}"), color, 18.0)
     } else {
         (format!("-{n}"), color, 14.0)
+    }
+}
+
+/// 反应数值的展示：整数值不带小数点，否则保留一位。
+///
+/// 与 [`damage_label`] 里那段同一个口径，抽出来共用：反应飘字写 `+4.0`
+/// 而伤害写 `-4` 会让同一场战斗里两种数字看起来不是一回事。
+#[must_use]
+fn format_amount(v: f32) -> String {
+    if v.fract() < 0.05 {
+        format!("{v:.0}")
+    } else {
+        format!("{v:.1}")
     }
 }
 
@@ -249,11 +408,20 @@ struct Flash {
 }
 
 /// 迸射粒子。
+///
+/// `grain` 为 `None` 表示"没有五行"：走旧的圆球 + 固定重力口径，
+/// 于是接线之前的画面在实机上仍然可复现（对账时看得见差别在哪）。
 #[derive(Component)]
 struct Spark {
     vel: Vec3,
     age: f32,
     life: f32,
+    grain: Option<Grain>,
+    /// 摆动 / 翻滚的相位。用序号算而不是随机数：同一场战斗重放时
+    /// 粒子的轨迹一致，截图与录屏才对得上。
+    seed: f32,
+    /// 出生时的缩放。
+    base: f32,
 }
 
 /// 死亡消散：缩到零再销毁实体。战斗结束的清理仍会兜底。
@@ -353,6 +521,22 @@ impl Units<'_, '_> {
             .and_then(|s| s.player_ids.iter().position(|&id| id == unit_id))
             .map_or(ENEMY_TINT, slot_tint)
     }
+
+    /// 这个单位的五行。`None` = 没有属性（旧夹具、基础向量敌人）。
+    ///
+    /// 只查 `battle.units`：敌我都在里面，不需要按阵营分支——
+    /// 按阵营分支会得到"敌人有五行、我方要另查一份"的两条路，
+    /// 而两条路里忘一条的症状是"我方水系打出白光"。
+    fn element(&self, unit_id: u32) -> Option<tog_core::Element> {
+        let s = self.session.as_ref()?;
+        let idx = s.battle.index_of(unit_id)?;
+        s.battle.units.get(idx).and_then(|u| u.element)
+    }
+
+    /// 粒子形态：有五行就按五行，没有就回落到旧口径。
+    fn grain(&self, unit_id: u32) -> Option<Grain> {
+        self.element(unit_id).map(Grain::of)
+    }
 }
 
 // ── 系统 ────────────────────────────────────────────────────────────────
@@ -374,6 +558,7 @@ fn play_events(
     transforms: Query<&Transform>,
     layers: Query<Entity, With<VfxLayer>>,
     shape: Res<BoardShape>,
+    mut sfx: ResMut<crate::sfx::SfxQueue>,
 ) {
     vfx.acc += time.delta_secs();
     let Ok(layer) = layers.single() else { return };
@@ -397,6 +582,9 @@ fn play_events(
                 // 分开取会让"飘字是青色、粒子是红色"（改了一处忘另一处）。
                 let tint = units.tint(attacker);
                 let (label, color, size) = damage_label(damage, crit, crushed, tint);
+                // 粒子的形态与配色跟着**攻击者的五行**走；没有就拿旧口径。
+                let grain = units.grain(attacker);
+                let hit_color = units.element(attacker).map_or(tint, element_color);
                 // 两个锚点，不是同一个：
                 // - `label_at` 要高（飘字得让开单位名与血条）
                 // - `hit_at` 要贴在躯干上（光球是"打中这里"的指示）
@@ -424,7 +612,7 @@ fn play_events(
                         &mut materials,
                         t,
                         hit_at,
-                        tint,
+                        hit_color,
                         crit || crushed,
                     );
                     spawn_sparks(
@@ -432,9 +620,15 @@ fn play_events(
                         &mut meshes,
                         &mut materials,
                         hit_at,
-                        tint,
+                        hit_color,
                         if crit || crushed { 12 } else { 6 },
+                        grain,
                     );
+                }
+                // 命中音按**攻击者的五行**取。没有五行就不响——
+                // 兜底成某一个元素会让"这场没有五行"听不出来。
+                if let Some(sound) = crate::sfx::hit_sound(units.element(attacker)) {
+                    sfx.push(sound);
                 }
                 if crit || crushed {
                     vfx.shake = vfx.shake.max(if crushed { 0.16 } else { 0.09 });
@@ -455,7 +649,16 @@ fn play_events(
                         dur: 0.45,
                         base: t.scale.x,
                     });
-                    spawn_sparks(&mut commands, &mut meshes, &mut materials, at, tint, 14);
+                    spawn_sparks(
+                        &mut commands,
+                        &mut meshes,
+                        &mut materials,
+                        at,
+                        tint,
+                        14,
+                        units.grain(unit),
+                    );
+                    sfx.push(crate::sfx::Sfx::Death);
                 }
             }
             VisualEvent::Synergy { unit, tag, pct } => {
@@ -472,6 +675,106 @@ fn play_events(
                         Color::srgb(1.00, 0.88, 0.55),
                         9.0,
                     );
+                }
+            }
+            VisualEvent::Reaction {
+                attacker,
+                target,
+                kind,
+                element,
+                amount,
+            } => {
+                let grain = Some(Grain::of(element));
+                let color = element_color(element);
+                if let Some(sound) = crate::sfx::reaction_sound(kind) {
+                    sfx.push(sound);
+                }
+                let Some(t) = units.entity(target).and_then(|e| transforms.get(e).ok()) else {
+                    continue;
+                };
+                let at = t.translation + Vec3::Y * 0.9;
+                match kind {
+                    // 附着：一小圈元素粒子。它要"看得见但不抢戏"——
+                    // 附着每两次命中就有一次，做大了整场都在放烟花。
+                    tog_core::combat::ReactionKind::Attach => {
+                        spawn_sparks(
+                            &mut commands,
+                            &mut meshes,
+                            &mut materials,
+                            at,
+                            color,
+                            4,
+                            grain,
+                        );
+                    }
+                    // 爆发：一段独立的伤害，所以给足粒子与震屏。
+                    // 飘字用元素色而不是归属色：这条信息说的是"什么属性炸了"。
+                    tog_core::combat::ReactionKind::Burst => {
+                        spawn_sparks(
+                            &mut commands,
+                            &mut meshes,
+                            &mut materials,
+                            at,
+                            color,
+                            16,
+                            grain,
+                        );
+                        spawn_float_text(
+                            &mut commands,
+                            layer,
+                            t.translation + Vec3::Y * 2.4,
+                            format!("{} · {}", kind.name(), format_amount(amount)),
+                            lighten(color, 0.15),
+                            15.0,
+                        );
+                        vfx.shake = vfx.shake.max(0.12);
+                    }
+                    // 蒸发：伤害已经折进主伤害，所以这里只报一句"为什么更疼"。
+                    tog_core::combat::ReactionKind::Vaporize => {
+                        spawn_sparks(
+                            &mut commands,
+                            &mut meshes,
+                            &mut materials,
+                            at,
+                            color,
+                            10,
+                            grain,
+                        );
+                        spawn_float_text(
+                            &mut commands,
+                            layer,
+                            t.translation + Vec3::Y * 2.4,
+                            kind.name().to_string(),
+                            lighten(color, 0.2),
+                            13.0,
+                        );
+                    }
+                    // 滋生：回血落在**攻击者**身上，所以粒子挂攻方。
+                    tog_core::combat::ReactionKind::Nurture => {
+                        let (pos, on_attacker) = units
+                            .entity(attacker)
+                            .and_then(|e| transforms.get(e).ok())
+                            .map_or((at, false), |a| (a.translation + Vec3::Y * 0.9, true));
+                        spawn_sparks(
+                            &mut commands,
+                            &mut meshes,
+                            &mut materials,
+                            pos,
+                            color,
+                            8,
+                            grain,
+                        );
+                        if on_attacker {
+                            spawn_float_text(
+                                &mut commands,
+                                layer,
+                                pos + Vec3::Y * 1.6,
+                                format!("{} +{}", kind.name(), format_amount(amount)),
+                                lighten(color, 0.2),
+                                12.0,
+                            );
+                        }
+                    }
                 }
             }
             VisualEvent::Advance { unit, from, to } => {
@@ -493,6 +796,9 @@ fn play_events(
                         target + Vec3::Y * 0.25,
                         units.tint(unit),
                         3,
+                        // 走位扬的是尘土，不是"他是什么元素"——
+                        // 用元素粒子会让"走过去"和"打了一下"看起来同一种事。
+                        None,
                     );
                 }
             }
@@ -597,6 +903,17 @@ fn spawn_flash(
     ));
 }
 
+/// 迸射一组粒子。
+///
+/// `grain` 决定"像什么"（形状 / 重力 / 颜色 / 寿命），`tint` 只在
+/// `grain == None` 时被读到——没有五行的单位继续按槽位色画圆球。
+///
+/// # 为什么元素粒子不用 `tint`
+///
+/// 元素色回答"用的什么属性"，槽位色回答"哪一尊打的"。命中时两者都该出现，
+/// 但它们落在**不同的通道**上：粒子用元素色（成因），飘字用槽位色（归属）。
+/// 粒子若也按槽位色，同一尊英雄换了个五行就等于换了个粒子形状却同色，
+/// 而"五行的差异"正是这一轮要让人看见的东西。
 fn spawn_sparks(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
@@ -604,28 +921,60 @@ fn spawn_sparks(
     at: Vec3,
     tint: Color,
     n: usize,
+    grain: Option<Grain>,
 ) {
-    let mesh = meshes.add(Sphere::new(0.055));
+    // 形状按形态取：碎片/叶片/水珠/火苗/土块。
+    // 一个球体 mesh 分五份材质也能做，但那样"金属是碎片"就只剩颜色——
+    // 而颜色在小尺寸粒子上几乎读不出来。
+    let shape = match grain {
+        Some(Grain::Metal) => meshes.add(Cuboid::new(1.0, 0.28, 0.62)),
+        Some(Grain::Wood) => meshes.add(Cuboid::new(1.0, 0.16, 0.55)),
+        Some(Grain::Water) => meshes.add(Sphere::new(0.5)),
+        Some(Grain::Fire) => meshes.add(Sphere::new(0.5)),
+        Some(Grain::Earth) => meshes.add(Cuboid::new(1.0, 1.0, 1.0)),
+        None => meshes.add(Sphere::new(0.055)),
+    };
+    let color = grain.map_or(tint, Grain::color);
     // 粒子的自发光跟着底色走：写死一个暖黄会让蓝色阵营的碎片看起来像"掉了别人的血"。
-    let glow = lighten(tint, 0.25).to_linear();
+    let glow = lighten(color, 0.25).to_linear();
+    let k = grain.map_or(0.45, Grain::glow);
     let material = materials.add(StandardMaterial {
-        base_color: tint,
-        emissive: LinearRgba::new(glow.red * 0.45, glow.green * 0.45, glow.blue * 0.45, 1.0),
+        base_color: color,
+        emissive: LinearRgba::new(glow.red * k, glow.green * k, glow.blue * k, 1.0),
         alpha_mode: AlphaMode::Blend,
         ..default()
     });
+    let base = grain.map_or(1.0, |g| {
+        g.size().x.max(g.size().y).max(g.size().z).max(0.001)
+    });
     for i in 0..n {
         let a = (i as f32 / n as f32) * std::f32::consts::TAU;
-        let vel = Vec3::new(a.cos() * 1.9, 1.2 + (i % 3) as f32 * 0.5, a.sin() * 1.9);
+        // 初速按形态给：金属快而平、水珠慢而散、火苗几乎不向外、土块带一点上抛。
+        let (speed, up) = match grain {
+            Some(Grain::Metal) => (2.6, 0.15),
+            Some(Grain::Wood) => (1.1, 1.0),
+            Some(Grain::Water) => (1.5, 1.1),
+            Some(Grain::Fire) => (0.55, 1.9),
+            Some(Grain::Earth) => (1.3, 1.4),
+            None => (1.9, 1.2 + (i % 3) as f32 * 0.5),
+        };
+        let vel = Vec3::new(a.cos() * speed, up, a.sin() * speed);
+        let life = hold(grain.map_or(0.42, Grain::life));
         commands.spawn((
             Spark {
                 vel,
                 age: 0.0,
-                life: hold(0.42),
+                life,
+                grain,
+                seed: i as f32 * 0.7,
+                base,
             },
-            Mesh3d(mesh.clone()),
+            Mesh3d(shape.clone()),
             MeshMaterial3d(material.clone()),
-            Transform::from_translation(at),
+            Transform::from_translation(at).with_scale(match grain {
+                Some(g) => g.size(),
+                None => Vec3::splat(1.0),
+            }),
         ));
     }
 }
@@ -700,12 +1049,58 @@ fn tick_sparks(
     mut commands: Commands,
     mut sparks: Query<(Entity, &mut Spark, &mut Transform)>,
 ) {
+    let dt = time.delta_secs();
     for (entity, mut spark, mut transform) in &mut sparks {
-        spark.age += time.delta_secs();
+        spark.age += dt;
         let t = (spark.age / spark.life).clamp(0.0, 1.0);
-        transform.translation += spark.vel * time.delta_secs();
-        spark.vel.y -= 5.5 * time.delta_secs();
-        transform.scale = Vec3::splat(1.0 - t);
+        match spark.grain {
+            // 金属：直线飞散，几乎不落。飞的是**碎片**，不是灰。
+            Some(Grain::Metal) => {
+                transform.translation += spark.vel * dt;
+                spark.vel.y -= Grain::Metal.gravity() * dt;
+                let s = spark.base * (1.0 - 0.55 * t);
+                transform.scale = Grain::Metal.size() * (s / spark.base).max(0.05);
+                transform.rotate_local_z(dt * 9.0 * if spark.seed < 3.0 { 1.0 } else { -1.0 });
+            }
+            // 木：左右摇摆着缓缓落下。摆动是这一种唯一的"活物感"来源。
+            Some(Grain::Wood) => {
+                let sway = (spark.age * 7.0 + spark.seed).sin() * 0.55;
+                transform.translation += (spark.vel + Vec3::X * sway) * dt;
+                spark.vel.y -= Grain::Wood.gravity() * dt;
+                let s = (1.0 - 0.35 * t).max(0.15);
+                transform.scale = Grain::Wood.size() * s;
+                transform.rotate_local_z(dt * 3.5 * sway.signum().max(-1.0));
+            }
+            // 水：直着坠，落地就收——水滴没有多少姿态。
+            Some(Grain::Water) => {
+                transform.translation += spark.vel * dt;
+                spark.vel.y -= Grain::Water.gravity() * dt;
+                transform.scale = Grain::Water.size() * (1.0 - 0.75 * t).max(0.05);
+            }
+            // 火：向上窜，越升越小（负重力），所以不是"落下来的火"。
+            Some(Grain::Fire) => {
+                transform.translation += spark.vel * dt;
+                spark.vel.y -= Grain::Fire.gravity() * dt;
+                // 横向微微摇摆，火苗才不是一排直线上升的光点。
+                transform.translation.x += (spark.age * 11.0 + spark.seed).sin() * dt * 0.35;
+                let s = (1.0 - 0.8 * t).max(0.05);
+                transform.scale = Grain::Fire.size() * s;
+            }
+            // 土：最重、翻滚着砸下来。
+            Some(Grain::Earth) => {
+                transform.translation += spark.vel * dt;
+                spark.vel.y -= Grain::Earth.gravity() * dt;
+                transform.rotate_local_x(dt * 7.0);
+                transform.rotate_local_z(dt * 4.0);
+                transform.scale = Grain::Earth.size() * (1.0 - 0.2 * t);
+            }
+            // 旧口径：圆球 + 固定重力，与接线之前逐字相同。
+            None => {
+                transform.translation += spark.vel * dt;
+                spark.vel.y -= 5.5 * dt;
+                transform.scale = Vec3::splat(1.0 - t);
+            }
+        }
         if t >= 1.0 {
             commands.entity(entity).despawn();
         }

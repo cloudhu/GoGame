@@ -111,12 +111,6 @@ pub enum SimSet {
     Equip,
 }
 
-/// 战斗推进的时间尺度。
-///
-/// 逻辑帧是 60Hz（`combat.ron` 的 `tick_hz`），实时播放一局要十几秒。
-/// 演示阶段用 4 倍速，让"看战斗"变成几秒钟的事；接入特效后应降到 1.0。
-const PLAYBACK_SPEED: f32 = 4.0;
-
 /// 已完成的战斗与战报缓冲。
 ///
 /// 战报是 `docs/08 P2` 的验收线：「让失败可归因」。所以这里存的是**已翻译成人话**的行，
@@ -673,7 +667,12 @@ fn begin_battle(
     mut materials: ResMut<Assets<StandardMaterial>>,
     enemy: Res<crate::enemy_preview::EnemyPreview>,
     enemies: Query<(Entity, &crate::enemy_preview::EnemyMarker)>,
+    mut sfx: ResMut<crate::sfx::SfxQueue>,
 ) {
+    // 开战鼓点。放在 `begin_battle` 而不是 `click_battle`：空格键与
+    // 自动路径也走这里，放在按钮上会让"键盘开战"没有声音——
+    // 而这类"某个入口少一段反馈"的分叉，正是把音效钉在入口上会得到的。
+    sfx.push(crate::sfx::Sfx::BattleStart);
     // 拆开只读包：下面的读取路径因此一行不用改。
     // 这**不是第二份状态**——`Res` 是 Copy 的借用句柄，拆出来的每一项
     // 与 `src` 里的那一项指向同一个资源（见 `ctx.rs` 的说明）。
@@ -1029,12 +1028,16 @@ fn unit_id(base: u32, i: usize) -> u32 {
 fn advance_battle(
     time: Res<Time>,
     data: Res<GameData>,
+    settings: Res<crate::settings::Settings>,
     mut session: ResMut<BattleSession>,
     mut phase: ResMut<NextState<TurnPhase>>,
 ) {
     let hz = data.rules.battle.tick_hz.max(1.0);
     let fixed = 1.0 / hz;
-    session.acc += time.delta_secs() * PLAYBACK_SPEED;
+    // 倍速来自常规设置（默认 4.0，与旧常量同值）。
+    // 它只改"一帧喂进去多少逻辑时间"，**不改逻辑帧长**——
+    // 战斗结果因此与倍速无关，1× 和 4× 打出来的是同一场。
+    session.acc += time.delta_secs() * settings.speed;
     // 上限防掉帧后瞬间追帧：一帧最多补 4 个逻辑帧，否则一次卡顿会跳过整场
     let mut budget = 4;
     while session.acc >= fixed && budget > 0 {
@@ -1159,13 +1162,39 @@ fn settle_battle(
         ));
     }
 
+    // 元素反应。三种分开数：爆发/蒸发是进攻成果，滋生是续航，混成一个数字
+    // 会让玩家读到"发生了 7 次反应"却不知道自己赢在哪。
+    //
+    // 只数**我方出手引出的**反应：敌人之间也会反应，而那与"我的队伍配得怎样"
+    // 无关，混进来会让玩家把一场惨败里的敌方内战读成自己的战绩。
+    let mut burst = 0usize;
+    let mut vapor = 0usize;
+    let mut nurture = 0usize;
+    for e in &battle.battle.log {
+        if let tog_core::combat::BattleEvent::Reaction { side, kind, .. } = e
+            && *side == Side::Player
+        {
+            match kind {
+                tog_core::combat::ReactionKind::Burst => burst += 1,
+                tog_core::combat::ReactionKind::Vaporize => vapor += 1,
+                tog_core::combat::ReactionKind::Nurture => nurture += 1,
+                tog_core::combat::ReactionKind::Attach => {}
+            }
+        }
+    }
+    if burst + vapor + nurture > 0 {
+        table.log.push(format!(
+            "> 五行反应：爆发 {burst} · 蒸发 {vapor} · 滋生 {nurture}"
+        ));
+    }
+
     // 金身也要留一笔。觉醒是这一局最重的正反馈，而它的表现只有一块金冠和
     // 一条四秒就消失的提示——不留进战报，玩家事后只能记得"好像闪过一下"。
     let awake = table.roster.book.awake_count();
     if awake > 0 {
         table.log.push(format!("> 金身 {awake} 尊"));
     }
-    if procs > 0 || awake > 0 || steps > 0 {
+    if procs > 0 || awake > 0 || steps > 0 || burst + vapor + nurture > 0 {
         // 这两样写在结算单的同一行：它们都是"这一场我的装备/觉醒有没有在工作"，
         // 分两行会让单子长到玩家不再读第三行。
         let mut parts: Vec<String> = Vec::new();
@@ -1177,6 +1206,11 @@ fn settle_battle(
         }
         if steps > 0 {
             parts.push(format!("走位 {steps} 步"));
+        }
+        // 反应单独一项：它回答的是"我的五行配得对不对"，与前两项不是同一类事。
+        let reactions = burst + vapor + nurture;
+        if reactions > 0 {
+            parts.push(format!("五行反应 {reactions} 次"));
         }
         rows.push(format!("发威　{}", parts.join(" · ")));
     }

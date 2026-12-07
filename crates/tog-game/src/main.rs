@@ -35,6 +35,7 @@ mod ctx;
 mod data;
 mod deploy;
 mod enemy_preview;
+mod esc;
 mod flags;
 mod forge;
 mod gear;
@@ -47,7 +48,9 @@ mod pilot;
 mod route;
 mod run;
 mod sale;
+mod settings;
 mod settle;
+mod sfx;
 mod state;
 mod unit_plate;
 mod vfx;
@@ -161,6 +164,19 @@ fn main() -> AppExit {
             // "飘字压在血条上还是下面"会变成随机的。
             unit_plate::UnitPlatePlugin,
             vfx::VfxPlugin,
+            // 音效排在表现层之后：它只消费别处排好的队列，
+            // 注册顺序只影响"这一帧的声音晚一帧"还是"早一帧"。
+            sfx::SfxPlugin,
+            // 常规设置：只有两项资源与一个"落到窗口上"的系统。
+            // 排在音效之后是因为设置页要读写 `SfxBank.cfg`——`SfxBank`
+            // 由 `SfxPlugin` 的 `Startup` 建，而这里只登记 `Update`，
+            // 顺序其实不影响；写在这儿是为了让"设置和音频有关"看得见。
+            settings::SettingsPlugin,
+            // ESC 的层表。必须排在 `MenuPlugin` 之后：它读 `MenuPage`，
+            // 而那个资源是 `MenuPlugin` 的 `init_resource` 插的。
+            // 反了的话读的是一个还不存在的资源（Bevy 会跳过整个系统，
+            // 于是 ESC 全线失效——而它不会报错）。
+            esc::EscPlugin,
             // 开发期指针模拟：只在 `TOG_SIM_INPUT` 存在时生效，
             // 用来把"双击 / 拖拽出牌"跑成一条可复现的日志。
             input_sim::InputSimPlugin,

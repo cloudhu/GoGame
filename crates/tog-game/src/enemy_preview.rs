@@ -56,6 +56,12 @@ pub(crate) struct EnemyUnit {
     pub rank: u8,
     /// 三条定位轴的展示串，例如 `远程·物理·主将`。
     pub proto_label: String,
+    /// 站位（前排 / 中排 / 后排）。
+    ///
+    /// 单列一个字段而不是让界面按 `row` 现算：布阵规则改了之后，
+    /// "为什么这个弓手在后排"必须能从面板上直接读到；两个各自算一遍
+    /// 的界面迟早会一个说前排、一个说后排。
+    pub line: &'static str,
     /// 词条名（多个用「·」连），空串表示白板。
     pub tag: String,
     /// 五行名（`金`/`木`…），无五行时为空串。
@@ -88,8 +94,7 @@ pub(crate) struct EnemyUnit {
 }
 
 impl EnemyUnit {
-    /// 转成战斗单位。
-    ///
+    /// 转成战斗单位。    ///
     /// 属性、等级、五行、射程、功能定位、词条全部直接搬过去，不重算——
     /// 这是「看的和打的是同一份」的落点。
     #[must_use]
@@ -126,6 +131,103 @@ impl EnemyPreview {
     #[must_use]
     pub(crate) fn find(&self, id: u32) -> Option<&EnemyUnit> {
         self.units.iter().find(|u| u.id == id)
+    }
+}
+
+/// 布阵排序只看三样：射程、物防、血量。
+///
+/// # 为什么**不**看攻击
+///
+/// "谁该站前面"问的是"谁挨打时更扛得住"。把伤害放进排序会让输出最高的
+/// 先挨打，与"坦克顶前面、法师缩后排"正好相反——而那种排法在面板上
+/// 看不出错了，只会表现成"这队敌人怎么这么好打"。
+///
+/// # 为什么射程是第一优先
+///
+/// 射程是**能不能打到**的问题，防与血只是**能扛多久**。一个射程 3 的弓手
+/// 站在前排，第一轮就被贴脸，射程优势等于没有；反过来一尊坦克站后排也只是
+/// 白挨两轮打。所以先按射程分层，层内再按抗击打分。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FormationShape {
+    /// 攻击距离（纵深格）。`0` = 不设限（旧口径），按近战处理。
+    pub range: u8,
+    /// 物防。
+    pub def: f32,
+    /// 满血。
+    pub max_hp: f32,
+}
+
+/// 两尊敌人谁该更靠前。
+///
+/// 纯函数 + `Ordering` 而不是一个分数：分数要挑权重，而"射程差 1 等于
+/// 多少点防"是一个永远调不准的问题。字典序不需要权重，也不会因为
+/// 某个属性整体膨胀而悄悄改变另一条规则的地位。
+#[must_use]
+fn front_order(a: &FormationShape, b: &FormationShape) -> std::cmp::Ordering {
+    a.range
+        .cmp(&b.range)
+        // 防、血都是"越大越靠前"，所以比较时反过来。
+        // `total_cmp` 而不是 `partial_cmp().unwrap()`：NaN 在配置写错时
+        // 是可能出现的，而 `unwrap` 会在战斗装配里 panic。
+        .then_with(|| b.def.total_cmp(&a.def))
+        .then_with(|| b.max_hp.total_cmp(&a.max_hp))
+}
+
+/// 把牌排到座位上：返回 `order[座位下标] = 牌下标`。
+///
+/// # 为什么座位要先自己排一遍
+///
+/// `ENEMY_SEATS` 是人手写的常量，它的顺序**不保证**由前到后
+/// （当前是 `(0,2) (0,5) (1,3)`：两个前排夹一个后排，字面顺序前后交错）。
+/// 若直接拿它的下标当"第几前"，第一尊坦克会被塞到第二个座位，
+/// 而两个前排之间看不出区别——症状是"布阵规则明明改了，画面没变"。
+///
+/// 座位按 `front_of(Enemy, row)` 升序、同层按 `col` 升序排，得到一条
+/// 从己方河岸往后走的轴；同层按列是从左到右，只是为了结果确定。
+#[must_use]
+pub(crate) fn formation_order(shapes: &[FormationShape], seats: &[(u8, u8)]) -> Vec<usize> {
+    // 稳定排序（`sort_by` 而非 `sort_unstable_by`）：同分时保持编成顺序，
+    // 于是"这一波敌人是谁"仍然可复现——零随机是这个模块的既有承诺。
+    let mut by_front: Vec<usize> = (0..shapes.len()).collect();
+    by_front.sort_by(|&a, &b| front_order(&shapes[a], &shapes[b]));
+
+    let mut seat_axis: Vec<usize> = (0..seats.len()).collect();
+    seat_axis.sort_by_key(|&i| {
+        (
+            tog_core::combat::Unit::front_of(tog_core::combat::Side::Enemy, seats[i].0),
+            seats[i].1,
+        )
+    });
+
+    let mut order = vec![0usize; seats.len()];
+    for (rank, &seat_idx) in seat_axis.iter().enumerate() {
+        // 牌可能比座位少（`seats.len()` 才是单位数，调用方按它取牌，
+        // 所以这里两者恒等）；`min` 只是不让越界变成 panic。
+        let card = by_front[rank.min(by_front.len().saturating_sub(1))];
+        order[seat_idx] = card;
+    }
+    order
+}
+
+/// 纵深排号 → 站位名。**相对本波实际用到的最深一排**，不是绝对排号。
+///
+/// # 为什么不能按绝对排号写死
+///
+/// 棋盘单边有 4 排，但 `ENEMY_SEATS` 只用前两排。按绝对排号写的表会把
+/// `row 1` 叫成"中排"——于是敌方唯一那排远程兵在面板上显示"中排"，
+/// 而玩家看得见后面还空着两排，只会以为布阵漏人了。
+///
+/// 按相对位置说的才是玩家要的那句话："这一波里，它是最靠后的一批"。
+/// 敌方 `row 0` 贴河（`front == 1`），所以是前排；我方 `row 0` 才是
+/// 己方前排——同一个数字在两侧是两片地。
+#[must_use]
+fn line_label(row: u8, deepest: u8) -> &'static str {
+    if row == 0 {
+        "前排"
+    } else if row >= deepest {
+        "后排"
+    } else {
+        "中排"
     }
 }
 
@@ -166,13 +268,47 @@ pub(crate) fn build_enemy_preview(session: &Session, data: &GameData) -> Option<
         .find(|b| b.room == wave.room);
 
     let synth = &data.rules.synergy;
-    let mut units = Vec::with_capacity(seats.len());
-    for (j, &(row, col)) in seats.iter().enumerate() {
-        let card = data.config.enemy_cards.card_at(wave.room, j)?;
+    let model = tog_core::PowerModel::from_rules(&data.rules);
+
+    // ① 先把这一波要上场的牌取满。
+    //
+    // 取牌口径与 `card_at` 完全一致（按编成顺序循环取模），只是**不再**
+    // 顺手把第 j 张塞进第 j 个座位——座位是"站哪儿"，牌是"谁"，
+    // 两者本来就该由布阵规则连起来，而不是由数组下标连起来。
+    let roster = data.config.enemy_cards.roster(wave.room)?;
+    if roster.is_empty() {
+        return None;
+    }
+    let mut picks = Vec::with_capacity(seats.len());
+    for j in 0..seats.len() {
+        let id = &roster[j % roster.len()];
+        let card = data.config.enemy_cards.card(id)?;
         let proto = data.config.combat.prototype(card.proto)?;
+        picks.push((card, proto, model.stats(per)));
+    }
+
+    // ② 排座位：射程近的、防高的、血厚的往前坐。
+    let shapes: Vec<FormationShape> = picks
+        .iter()
+        .map(|(_, proto, stats)| FormationShape {
+            range: proto.range,
+            def: stats.def,
+            max_hp: stats.max_hp,
+        })
+        .collect();
+    let order = formation_order(&shapes, &seats);
+    // 这一波实际用到的最后一排：站位名按它说"前/后"，不按绝对排号。
+    let deepest = seats.iter().map(|s| s.0).max().unwrap_or(0);
+    // 首领牌（编成第一位）走 `awake` 金身：它跟**牌**走，不跟座位走。
+    // 跟座位走的话，一个射程 3 的首领被排到后排就不再是金身，
+    // 而"BOSS 在不在场"是这一房的身份，不该由站位决定。
+    let boss_card = roster.first().map(String::as_str);
+
+    let mut units = Vec::with_capacity(seats.len());
+    for (seat_idx, &(row, col)) in seats.iter().enumerate() {
+        let (card, proto, stats) = &picks[order[seat_idx]];
         // 属性形状恒为基准向量（见文件头）。原型只借出"怎么打"的三项：
         // 射程、伤害腿（可被牌覆盖）、以及面板上的定位串。
-        let model = tog_core::PowerModel::from_rules(&data.rules);
         let element = card.element.map(|e| e.to_element()).or(room_element);
         let kind = card
             .damage
@@ -195,21 +331,25 @@ pub(crate) fn build_enemy_preview(session: &Session, data: &GameData) -> Option<
             .collect::<Vec<_>>()
             .join("·");
         units.push(EnemyUnit {
-            id: crate::state::ENEMY_ID_BASE + j as u32,
+            // id 绑**座位**而不是牌：`id` 是"第几个站在那里的敌人"，
+            // 面板、受击特效、战报都按它反查；绑牌的话同一张牌循环两次
+            // 就会撞 id。
+            id: crate::state::ENEMY_ID_BASE + seat_idx as u32,
             name: card.name.clone(),
             rank: card.rank,
             proto_label: tog_core::BattleRole::of(proto.range, kind, func).label(),
+            line: line_label(row, deepest),
             tag: tag_label,
             pantheon: element.map_or_else(String::new, |e| format!("{}系", e.name())),
             art: card.art.to_art(),
             element,
             // 属性按本波 PV 摊分，形状走基准向量：牌只改"怎么打"。
-            stats: model.stats(per),
+            stats: *stats,
             kind,
             func: Some(func),
             tags,
             level,
-            awake: j == 0 && boss.is_some(),
+            awake: boss_card == Some(card.id.as_str()) && boss.is_some(),
             pv: per,
             row,
             col,
@@ -245,15 +385,35 @@ pub(crate) fn prepare_enemy_preview(
 ) {
     match build_enemy_preview(&session, &data) {
         Some(next) => {
-            let names: Vec<&str> = next.units.iter().map(|u| u.name.as_str()).collect();
-            println!(
-                "▶ 敌情：房 {} · {} 尊 · 总战力 {:.0} · 幕「{}」 · {}",
-                next.key.room,
-                next.units.len(),
-                next.total_pv,
-                next.act_name,
-                names.join(" / ")
-            );
+            // 同一份敌情只打印一次。
+            //
+            // 这个函数挂在 `OnEnter(Ready)` 与 `OnEnter(Battle)` **两处**，
+            // 而这两处之间存在来回切换的可能（阵容为空时 `begin_battle`
+            // 会把状态推回 `Ready`，自动路径下一帧又推进来）。没有这道闸，
+            // 一次抖动就变成每帧一行敌情——而它看起来只是"日志有点多"，
+            // 真正的症状是那个循环本身。
+            //
+            // `PreviewKey` 就是为这件事存在的：它是 (房, 波, 战力) 的三元组，
+            // 三者都相同意味着"这一波没有变"。
+            let changed = preview.key != next.key;
+            // 日志按**座位顺序**打印，并带站位与射程：布阵规则改完之后，
+            // "谁站前排"是唯一能在无人值守日志里核对的东西——
+            // 只打名字的话，排序对错在日志上完全看不出来。
+            let names: Vec<String> = next
+                .units
+                .iter()
+                .map(|u| format!("{}[{}/{}/射{}]", u.name, u.line, u.proto_label, u.range))
+                .collect();
+            if changed {
+                println!(
+                    "▶ 敌情：房 {} · {} 尊 · 总战力 {:.0} · 幕「{}」 · {}",
+                    next.key.room,
+                    next.units.len(),
+                    next.total_pv,
+                    next.act_name,
+                    names.join(" / ")
+                );
+            }
             *preview = next;
         }
         None => *preview = EnemyPreview::default(),
@@ -348,6 +508,7 @@ mod tests {
             name: "县衙弓手".to_string(),
             rank: 1,
             proto_label: "远程·物理·主将".to_string(),
+            line: "前排",
             tag: "霜蚀".to_string(),
             pantheon: "木系".to_string(),
             art: tog_core::Art::Swift,
@@ -400,5 +561,118 @@ mod tests {
         let p = EnemyPreview::default();
         assert!(p.units.is_empty());
         assert!(p.find(100).is_none());
+    }
+
+    // ── 布阵规则 ──────────────────────────────────────────────
+
+    /// 三张牌，形状各不同：近战坦克 / 近战刺客 / 远程弓手。
+    fn shapes() -> Vec<FormationShape> {
+        vec![
+            // 0 号：坦克，射程 1、防高血厚
+            FormationShape {
+                range: 1,
+                def: 92.0,
+                max_hp: 1560.0,
+            },
+            // 1 号：刺客，射程 1、脆
+            FormationShape {
+                range: 1,
+                def: 38.0,
+                max_hp: 698.0,
+            },
+            // 2 号：弓手，射程 3
+            FormationShape {
+                range: 3,
+                def: 42.0,
+                max_hp: 765.0,
+            },
+        ]
+    }
+
+    /// `state::ENEMY_SEATS` 的真实形状：两个前排夹一个后排，字面顺序前后交错。
+    const SEATS: [(u8, u8); 3] = [(0, 2), (0, 5), (1, 3)];
+
+    /// 远射站后排、近战站前排——需求的第一条，也是唯一一条不能错的。
+    #[test]
+    fn 射程远的排到后排() {
+        let order = formation_order(&shapes(), &SEATS);
+        // 弓手（2 号）必须落在纵深最靠后的那个座位（`(1,3)`，下标 2）。
+        assert_eq!(
+            order[2], 2,
+            "射程 3 的弓手被排到了前排：近战会先贴脸，射程优势等于没有"
+        );
+        // 两个近战占掉剩下两个座位。
+        let mut front_two = [order[0], order[1]];
+        front_two.sort_unstable();
+        assert_eq!(front_two, [0, 1], "前排两个座位应当都是射程 1 的");
+    }
+
+    /// 同射程时，防高、血厚的更靠前。
+    ///
+    /// 两者都是射程 1，坦克（防 92 / 血 1560）必须排在刺客（防 38 / 血 698）前面。
+    #[test]
+    fn 同射程防高血厚的靠前() {
+        let order = formation_order(&shapes(), &SEATS);
+        // 座位按纵深排好后，第一个座位（`(0,2)`）是最前排。
+        assert_eq!(
+            order[0], 0,
+            "最前排应当是坦克而不是刺客——否则开局先掉的是脆皮"
+        );
+        assert_eq!(order[1], 1);
+    }
+
+    /// 同分时保持编成顺序（稳定排序）。
+    ///
+    /// 这条钉的是"零随机"：同样的编成重打，站位必须一模一样，
+    /// 否则玩家在整备期看到的敌人和重打时看到的不是同一批。
+    #[test]
+    fn 形状完全相同时保持编成顺序() {
+        let same = vec![
+            FormationShape {
+                range: 2,
+                def: 50.0,
+                max_hp: 900.0,
+            },
+            FormationShape {
+                range: 2,
+                def: 50.0,
+                max_hp: 900.0,
+            },
+            FormationShape {
+                range: 2,
+                def: 50.0,
+                max_hp: 900.0,
+            },
+        ];
+        let order = formation_order(&same, &SEATS);
+        assert_eq!(order, vec![0, 1, 2], "同分必须按编成顺序落座");
+    }
+
+    /// 座位表本身乱序也不影响结果：席位是按纵深重新排过的。
+    ///
+    /// 若直接用 `seats` 的下标当"第几前"，`(0,2) (0,5) (1,3)` 会让
+    /// 第二尊坦克坐到第二个座位，而两个前排之间看不出区别——
+    /// 症状是"布阵规则改了，画面却没变"。
+    #[test]
+    fn 座位乱序不影响落座结果() {
+        let shuffled = [(1u8, 3u8), (0, 5), (0, 2)];
+        let order = formation_order(&shapes(), &shuffled);
+        // 最靠后的座位是下标 0（`(1,3)`），所以弓手（2 号）落在这里。
+        assert_eq!(order[0], 2);
+        // 最前排 `(0,2)` 是下标 2，应当是坦克。
+        assert_eq!(order[2], 0);
+    }
+
+    /// 站位名按**这一波实际用到的最深一排**算，不是按绝对排号。
+    ///
+    /// 只用了两排时（当前 `ENEMY_SEATS` 就是这样），`row 1` 必须叫"后排"——
+    /// 叫"中排"会让玩家以为后面还有一排没站人。
+    #[test]
+    fn 站位名相对本波最深处() {
+        assert_eq!(line_label(0, 2), "前排", "贴河那排永远是前排");
+        assert_eq!(line_label(1, 2), "中排");
+        assert_eq!(line_label(2, 2), "后排");
+        assert_eq!(line_label(1, 1), "后排", "只站两排时，第二排就是后排");
+        assert_eq!(line_label(0, 0), "前排", "只站一排时没有前后之分");
     }
 }

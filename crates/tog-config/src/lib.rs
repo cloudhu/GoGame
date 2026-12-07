@@ -27,6 +27,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod audio;
 pub mod combat;
 pub mod economy;
 pub mod enemies;
@@ -75,6 +76,8 @@ pub struct Config {
     pub pilot: pilot::PilotFile,
     /// 商店：阶位概率、类别权重、牌池、保底、效果牌。
     pub shop: shop::ShopFile,
+    /// 音效：音量、开关、节流窗口。
+    pub audio: audio::AudioFile,
 }
 
 /// 配置错误。
@@ -128,6 +131,7 @@ impl Config {
             meta: read_ron(dir, "meta.ron")?,
             pilot: read_ron(dir, "pilot.ron")?,
             shop: read_ron(dir, "shop.ron")?,
+            audio: read_ron(dir, "audio.ron")?,
         })
     }
 
@@ -183,6 +187,7 @@ impl Config {
             mitigation: self.combat.mitigation.to_mitigation(),
             def_growth: self.combat.def_growth,
             elements: self.combat.elements.to_elements(),
+            reactions: self.combat.reactions.to_reactions(),
             crushing: Crushing {
                 min_level: crushing_min,
                 level_ratio: self.grades.crushing.level_threshold,
@@ -227,6 +232,7 @@ impl Config {
         self.check_meta()?;
         self.check_pilot()?;
         self.check_shop()?;
+        self.check_audio()?;
         Ok(())
     }
 
@@ -2135,6 +2141,26 @@ impl Config {
     /// - 某格 (类别, 阶位) 空：掷中了却无牌可出，只能回退——
     ///   而回退规则一旦存在，就会有人问"为什么这次刷新出了 1 阶"。
     ///   这里直接把空指针变成加载期错误，回退逻辑就不必存在。
+    ///
+    /// 音频自检：音量必须在 0..=1、节流窗口不能为负。
+    ///
+    /// 越界不会立刻听出问题（`clamp` 会兜住），但"配置写 1.5 实际听 1.0"
+    /// 会让下一次调音量的人以为自己没改上——这类"改了没反应"最难查。
+    fn check_audio(&self) -> Result<(), ConfigError> {
+        if !self.audio.is_valid() {
+            return Err(ConfigError::Validation(format!(
+                "audio.ron 越界：master_volume/ui/battle/reactions 必须在 0..=1，\
+                 min_gap 必须 ≥ 0（当前 {}/{}/{}/{}，gap {}）",
+                self.audio.master_volume,
+                self.audio.ui,
+                self.audio.battle,
+                self.audio.reactions,
+                self.audio.min_gap
+            )));
+        }
+        Ok(())
+    }
+
     fn check_shop(&self) -> Result<(), ConfigError> {
         use crate::shop::{CardKindCfg, GearSourceCfg};
         use std::collections::HashSet;

@@ -758,6 +758,7 @@ mod tests {
             capture_log: true,
             advance_cost: 50.0,
             true_mult: 0.62,
+            reactions: crate::combat::Reactions::default(),
         };
         r.capture_log = true;
         let battle = open_battle(units, r, &rules());
