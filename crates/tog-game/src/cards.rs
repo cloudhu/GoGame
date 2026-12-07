@@ -526,7 +526,7 @@ struct HandRoot;
 /// 带槽位索引：点击要回写"哪一格被选中"，而卡面是按实牌顺序铺的，
 /// 中间可能有空槽，不能用铺排序号当槽位。
 #[derive(Component)]
-pub(crate) struct HandSlot(usize);
+pub(crate) struct HandSlot(pub(crate) usize);
 
 /// 卡牌的"未选中"描边色。
 ///

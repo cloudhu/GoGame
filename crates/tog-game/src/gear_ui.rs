@@ -1,4 +1,4 @@
-//! 装备的鼠标交互：双击卸下、拖拽转移或卸下。
+//! 装备的鼠标交互：双击拆下、拖拽转移或拆下。
 //!
 //! # 为什么单独一个模块
 //!
@@ -11,9 +11,12 @@
 //!
 //! | 手势 | 落点 | 结果 |
 //! |---|---|---|
-//! | 双击装备行 | — | 卸回库存 |
+//! | 双击装备行 | — | **拆回手牌**（一张装备牌，可再拖给任何人） |
 //! | 拖装备行 | 己方另一尊 | 转移（先卸后穿，失败不丢装备） |
-//! | 拖装备行 | 空地 / 手牌 / 商店 | 卸回库存 |
+//! | 拖装备行 | 空地 / 手牌 / 商店 | **拆回手牌** |
+//!
+//! 三条路都收在 [`return_worn_to_hand`] 一个出口：各写一遍的话，
+//! "手牌满了怎么办"迟早只在其中一条上被处理。
 //!
 //! # 为什么"拖回原处"与"未超阈值"都不算操作
 //!
@@ -24,13 +27,14 @@
 use bevy::prelude::*;
 
 use crate::board::Roster;
-use crate::cards::Toast;
+use crate::cards::{GearCard, Hand, HandCard, Toast};
 use crate::data::GameData;
 use crate::deploy::DRAG_SLOP;
 use crate::gear::GearPool;
 use crate::inspect::{Inspectable, Inspector, Target};
 use crate::sale::DropZones;
 use crate::state::AppState;
+use tog_config::equipment::TierCfg;
 
 /// 正在被拖的一件装备。
 #[derive(Resource, Default)]
@@ -101,6 +105,7 @@ pub(crate) fn gear_drag_end(
     zones: DropZones,
     mut drag: ResMut<GearDrag>,
     mut pool: ResMut<GearPool>,
+    mut hand: ResMut<Hand>,
     roster: Res<Roster>,
     data: Res<GameData>,
     mut insp: ResMut<Inspector>,
@@ -134,10 +139,12 @@ pub(crate) fn gear_drag_end(
     };
 
     let Some(to) = target else {
-        // 空地 / 手牌 / 商店 = 卸下。这是玩家说的"拖回手牌"的落点：
-        // 装备本来就不在手里，卸下来等于回到可分配的库存。
-        unequip_to_pool(
+        // 空地 / 手牌 / 商店 = 拆下。三处落点都是"我不想让他穿了"，
+        // 而不是"我要卖掉"——装备没有价格，拆下来唯一的去处就是手牌。
+        unequip_to_hand(
             &mut pool,
+            &mut hand,
+            &data.config.equipment.tiers,
             gear,
             from,
             &from_name,
@@ -176,9 +183,28 @@ pub(crate) fn gear_drag_end(
             println!("▶ 装备转移：{gear_name} {from_name} → {to_name}");
         }
         Err(e) => {
-            toast.warn(format!("{} · {gear_name} 已卸回库存", e.message()));
+            // 穿不回去就退回原主，而不是把装备晾在库存里。
+            //
+            // "晾在库存"在 2026-12-07 之前是说得通的（那时拆卸本来也回库存），
+            // 现在装备要么在身上、要么是一张手牌——多出来的第三种状态会让
+            // 玩家按 `G` 也找不回来那件他明明看见过的东西。
+            // 退回去不会失败：状态与一秒前完全相同，`free_copies` 刚好是 1。
+            let back = pool.equip(gear, from, &roster, slots).is_ok();
+            debug_assert!(back, "退回原主必须成功：状态与拖拽开始时相同");
+            toast.warn(format!(
+                "{} · {gear_name} {}",
+                e.message(),
+                if back {
+                    format!("仍穿在 {from_name} 身上")
+                } else {
+                    "已回库存（G 键重穿）".to_string()
+                }
+            ));
             insp.pin_to(Some(Target::God(from)));
-            println!("▶ 装备转移失败：{}（{gear_name} 回库存）", e.message());
+            println!(
+                "▶ 装备转移失败：{}（{gear_name} 留在 {from_name}）",
+                e.message()
+            );
         }
     }
 }
@@ -189,7 +215,7 @@ pub(crate) fn gear_drag_end(
 /// 自己开计时器会与引擎判定不一致：480ms 内的两下，引擎算双击、
 /// 自制的算两次单击——`cards.rs` 的出牌逻辑踩过同一个坑。
 ///
-/// 参数八个，但每一项都是不同资源，收成结构只会把"谁在改什么"藏起来。
+/// 参数九个，但每一项都是不同资源，收成结构只会把"谁在改什么"藏起来。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gear_double_click(
     event: On<PointerClick>,
@@ -198,6 +224,7 @@ pub(crate) fn gear_double_click(
     data: Res<GameData>,
     roster: Res<Roster>,
     mut pool: ResMut<GearPool>,
+    mut hand: ResMut<Hand>,
     mut insp: ResMut<Inspector>,
     mut toast: ResMut<Toast>,
 ) {
@@ -215,8 +242,10 @@ pub(crate) fn gear_double_click(
     };
     let owner = god_name(&roster, god);
     let gear_name = pool.name_at(gear).unwrap_or_default();
-    unequip_to_pool(
+    unequip_to_hand(
         &mut pool,
+        &mut hand,
+        &data.config.equipment.tiers,
         gear,
         god,
         &owner,
@@ -227,11 +256,85 @@ pub(crate) fn gear_double_click(
     );
 }
 
-/// 卸下一份并给提示。双击与"拖到空地"共用这一条出口：
-/// 两处各写一遍的话，"规则不允许拆卸"这句提示迟早只在其中一处出现。
-#[allow(clippy::too_many_arguments)]
-fn unequip_to_pool(
+/// 拆不下来 / 拆下来也无处放。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReturnErr {
+    /// 这尊身上没有这一件。
+    NotWorn,
+    /// 手牌格满了。带上格数，提示语才是可执行的。
+    HandFull(usize),
+}
+
+impl ReturnErr {
+    pub(crate) fn message(&self) -> String {
+        match self {
+            Self::NotWorn => "这尊身上没有这件装备".to_string(),
+            Self::HandFull(n) => format!("手牌已满（{n} 格）：先打出一张再拆装备"),
+        }
+    }
+}
+
+/// 把一件**已穿**的装备拆回手牌，返回它的淬炼阶。
+///
+/// 双击、拖出面板、`Shift+G` 三条路共用的唯一出口。
+///
+/// # 为什么先问手牌有没有空位
+///
+/// 顺序反了（先 `unequip` 再 `push`）就等于：手牌满时装备已经从英雄身上摘下来，
+/// 却无处可去——玩家看到的正是"装备没了，也没多出一张牌"。
+/// 所以空位检查必须在**任何**记账动作之前。
+///
+/// # 账本：手牌里的装备牌不在库存里
+///
+/// 收回手牌的那一份会从库存里撤掉（[`GearPool::withdraw`]），淬炼阶跟着牌走。
+/// 再穿回去时 `cards::resolve_equip_requests` 会 `grant` 一份回来——
+/// 从商店买来的装备牌走的正是同一条路，所以"手牌里的装备牌一律不入库"
+/// 始终成立，不需要给牌打"从哪来"的标记。多一个标记就多一处可能忘填。
+pub(crate) fn return_worn_to_hand(
     pool: &mut GearPool,
+    hand: &mut Hand,
+    idx: usize,
+    god: u32,
+    tiers: &[TierCfg],
+) -> Result<u8, ReturnErr> {
+    if !hand.has_room() {
+        return Err(ReturnErr::HandFull(hand.slots.len()));
+    }
+    if !pool.worn_on(god).contains(&idx) {
+        return Err(ReturnErr::NotWorn);
+    }
+    // 两个前置都成立了，往下不会失败：`withdraw` 只在 `copies == 0` 时返回 `None`，
+    // 而"穿着 = copies 覆盖了全部穿戴者"是这个池子的不变式。
+    pool.unequip(idx, god);
+    let Some(tier) = pool.withdraw(idx, tiers) else {
+        // 不变式被破坏（理论上到不了）。把这一份穿回去，至少玩家没损失。
+        return Err(ReturnErr::NotWorn);
+    };
+    let entry = &pool.entries()[idx];
+    let card = HandCard::Gear(GearCard {
+        idx,
+        name: entry.cfg.name.clone(),
+        tier,
+        target_proto: entry.cfg.target_proto,
+        pantheon: entry.cfg.pantheon.clone(),
+    });
+    // 空位刚查过，这里失败只可能是这一帧里别人也动了手牌：
+    // 那就把这一份还回库存，装备不丢，玩家再按 `G` 穿。
+    if !hand.push(card) {
+        pool.grant(idx, tier, tiers);
+        return Err(ReturnErr::HandFull(hand.slots.len()));
+    }
+    Ok(tier)
+}
+
+/// 拆下一份并给提示。
+///
+/// 参数多，但每一项都是不同资源/配置：收成结构只会把"谁在改什么"藏起来。
+#[allow(clippy::too_many_arguments)]
+fn unequip_to_hand(
+    pool: &mut GearPool,
+    hand: &mut Hand,
+    tiers: &[TierCfg],
     gear: usize,
     god: u32,
     owner: &str,
@@ -244,15 +347,18 @@ fn unequip_to_pool(
         toast.warn("本局规则不允许拆卸装备");
         return;
     }
-    if pool.unequip(gear, god) {
-        // 后半句是必需的：装备一卸就离开"装备行"这个唯一的抓手，
-        // 提示里不写出下一条路，玩家会认为它被吞了。
-        toast.show(format!("{owner} 卸下 {gear_name} · 已回库存 · G 键重穿"));
-        // 视线留在原处：玩家卸完通常还想看这尊剩下的装备，或者再点下一件。
-        insp.pin_to(Some(Target::God(god)));
-        println!("▶ 装备卸下：{owner} 卸下 {gear_name}");
-    } else {
-        toast.warn(format!("{owner} 身上没有这件装备"));
+    match return_worn_to_hand(pool, hand, gear, god, tiers) {
+        Ok(tier) => {
+            // 后半句是必需的：装备一拆就离开"装备行"这个唯一的抓手，
+            // 提示里不写出下一条路，玩家会认为它被吞了。
+            toast.show(format!(
+                "{owner} 卸下 {gear_name} · 已回手牌 · 拖到英雄身上重穿"
+            ));
+            // 视线留在原处：玩家拆完通常还想看这尊剩下的装备，或者再点下一件。
+            insp.pin_to(Some(Target::God(god)));
+            println!("▶ 装备卸下：{owner} 卸下 {gear_name}（T{tier} → 手牌）");
+        }
+        Err(e) => toast.warn(e.message()),
     }
 }
 

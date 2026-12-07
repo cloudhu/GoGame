@@ -53,10 +53,16 @@ use crate::run::Session;
 /// 每一步执行时才去查当前位置，脚本才不必关心"上一步改了什么布局"。
 #[derive(Clone, Copy, Debug)]
 enum Step {
-    /// 移到最左侧那张手牌的中心。
+    /// 移到最左那张手牌的中心。
     ///
     /// 最左是刻意的：折叠是"后一张压前一张的右缘"，最左那张是唯一整张露在外面的。
     ToCard,
+    /// 移到**某个槽位**上的手牌中心。
+    ///
+    /// `ToCard` 只认最左，而"刚拆下来的装备牌"落在第一个**空槽**上——
+    /// 手里已经有别的牌时它不是最左那张。脚本说的是槽位号，不是"第几张"：
+    /// 空槽不上屏，第几张与槽位号不是一回事。
+    ToHand(usize),
     /// 移到某个己方格的中心（屏幕坐标由相机投影现场算）。
     ToCell(u8, u8),
     /// 移到最左一尊上阵英雄的头顶牌中心（查属性）。
@@ -88,6 +94,7 @@ impl Step {
     fn label(self) -> String {
         match self {
             Step::ToCard => "ToCard".to_string(),
+            Step::ToHand(n) => format!("ToHand({n})"),
             Step::ToCell(r, c) => format!("ToCell({r},{c})"),
             Step::ToPlate => "ToPlate".to_string(),
             Step::ToBattle => "ToBattle".to_string(),
@@ -582,9 +589,31 @@ fn script(mode: &str) -> Vec<Step> {
             ]);
             acts.extend([Step::Release, Step::Wait, Step::Wait]);
             // ② 双击第一行（面板此时钉在接受方身上，列表只剩它的一件）。
+            // 拆下来的是一张**装备牌**，落在第一个空槽（起手那张装备牌还占着 0 号槽）。
             acts.extend([Step::ToGear(0), Step::Wait, Step::Wait]);
             acts.extend(double_click());
             acts.extend([Step::Wait, Step::Wait]);
+            // 静止窗口：牌已经进手、还没被拖回身上。
+            //
+            // 它是给人眼看的（`TOG_SIM_INPUT=gear` 手动跑时能看清"手上多了一张"），
+            // **但截不到图**：`TOG_CAPTURE_DELAY` 是墙钟秒，而脚本按帧推进，
+            // 实测 6.2s / 8.5s / 10.5s 三张图逐字节相同——都还停在上一段静止窗口里。
+            // 于是这一帧的证据改为日志与断言：`ToHand(1)` 能解析出坐标本身就说明
+            // 卡牌节点在屏幕上（它按 `HandSlot(1)` 查 UI 节点），
+            // 而拖到英雄身上打出"穿上"说明这张牌真的被拖到了。
+            acts.extend(std::iter::repeat_n(Step::Wait, 120));
+            // ③ 把那张牌拖回第一尊身上。
+            //
+            // 这一步才是需求的原话（"拆下来变成装备牌，可以重新装备到其他英雄身上"）。
+            // 只验"拆下来"是不够的：牌进了手却穿不回去，是另一种"装备丢了"——
+            // 而它在 toast 里看起来完全正常。
+            acts.extend([Step::ToHand(1), Step::Wait, Step::Press]);
+            acts.extend([
+                Step::ToCell(FIRST_SEAT.0, FIRST_SEAT.1),
+                Step::Wait,
+                Step::Wait,
+            ]);
+            acts.extend([Step::Release, Step::Wait, Step::Wait]);
         }
         other => {
             panic!(
@@ -608,6 +637,9 @@ struct SimRules<'w> {
     toast: Res<'w, Toast>,
     shape: Res<'w, BoardShape>,
     state: Res<'w, State<crate::state::AppState>>,
+    /// 装备账本。结论要断言"拆下来的那张牌真的又穿上去了"——
+    /// 只看手牌空了是不够的：`Hand::take` 在别的路径上也会让它变空。
+    gear: Res<'w, crate::gear::GearPool>,
 }
 
 /// 合成鼠标事件要"看见"的东西：窗口、相机、手牌节点、格子、开战按钮、悬停状态。
@@ -623,7 +655,15 @@ struct SimScreen<'w, 's> {
     /// 渲染目标（判断 UI 摊在哪个窗口上）。
     targets: Query<'w, 's, &'static RenderTarget>,
     /// 手牌节点（点哪一张）。
-    cards: Query<'w, 's, (&'static ComputedNode, &'static UiGlobalTransform), With<HandSlot>>,
+    cards: Query<
+        'w,
+        's,
+        (
+            &'static HandSlot,
+            &'static ComputedNode,
+            &'static UiGlobalTransform,
+        ),
+    >,
     /// 己方格（点哪一格）。
     tiles: Query<'w, 's, Entity, With<crate::board::CellTile>>,
     /// 上阵英雄头顶牌（查属性）。
@@ -735,9 +775,19 @@ fn drive(
             // 由 inspect 模块的 ▶ 日志判定（钉住后移开不应出现"收起"）。
             "inspect" => after == before,
             "inspect_god" => after == before + 1 && seated,
-            // 装备：双击装备行之后，提示必须写着"卸下"。
-            // 只验"人数没变"是不够的——那在"双击完全没生效"时同样成立。
-            "gear" => rules.toast.text.contains("卸下"),
+            // 装备：证"拆下来 → 回手牌 → 再穿回去"整条往返。
+            //
+            // 光看"人还在场"不够（双击完全没生效时也成立）。三条一起成立才算数：
+            // toast 最后一句是"穿上"（说明 `EquipRequest` 真的结算了）、
+            // 手牌回到 1 张（拆下来多一张、穿上又少一张，净变化为 0）、
+            // 总穿戴数回到 3（转移后 2+1、拆一件后 2、再穿上后 3——
+            // 库存在中途不该多出一份，多出来就说明 `withdraw` 漏了）。
+            "gear" => {
+                rules.toast.text.contains("穿上")
+                    && !rules.toast.warn
+                    && rules.hand.len() == 1
+                    && rules.gear.total_worn() == 3
+            }
             // 右键拖到商店：人离场，且不留下"卡在手、人还在场"的双份真相。
             // 还要求 toast 真的写了售出——只看人数会漏掉"按了别处顺手清空"的假阳性。
             "sell" => {
@@ -817,8 +867,12 @@ fn drive(
     let resolved = match act {
         Step::ToCard => cards
             .iter()
-            .map(|(_, transform)| transform.translation)
+            .map(|(_, _, transform)| transform.translation)
             .min_by(|a, b| a.x.total_cmp(&b.x)),
+        Step::ToHand(slot) => cards
+            .iter()
+            .find(|(hand_slot, _, _)| hand_slot.0 == slot)
+            .map(|(_, _, transform)| transform.translation),
         Step::ToCell(row, col) => {
             let seat = rules.shape.seat(tog_core::combat::Side::Player, row, col);
             cameras.iter().next().and_then(|(camera, cam_transform)| {
@@ -850,7 +904,7 @@ fn drive(
     sim.stall = 0;
     sim.cursor += 1;
     match act {
-        Step::ToCard => sim.aim = Aim::Card,
+        Step::ToCard | Step::ToHand(..) => sim.aim = Aim::Card,
         Step::ToCell(..) => sim.aim = Aim::Tile,
         Step::ToPlate => sim.aim = Aim::Plate,
         Step::ToBattle => sim.aim = Aim::Button,
@@ -861,6 +915,7 @@ fn drive(
 
     let action = match act {
         Step::ToCard
+        | Step::ToHand(..)
         | Step::ToCell(..)
         | Step::ToPlate
         | Step::ToBattle
@@ -881,6 +936,7 @@ fn drive(
         && matches!(
             act,
             Step::ToCard
+                | Step::ToHand(..)
                 | Step::ToCell(..)
                 | Step::ToPlate
                 | Step::ToBattle
@@ -893,6 +949,7 @@ fn drive(
     if matches!(
         act,
         Step::ToCard
+            | Step::ToHand(..)
             | Step::ToCell(..)
             | Step::ToPlate
             | Step::ToBattle

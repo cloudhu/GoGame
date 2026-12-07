@@ -318,6 +318,45 @@ impl GearPool {
         true
     }
 
+    /// 把一份装备从库存里撤出，交到玩家手里（手牌）。返回这一份的**淬炼阶**。
+    ///
+    /// # 与 [`Self::revoke`] 差一行，但不是同一件事
+    ///
+    /// `revoke` 是"钱付了、货没出成"的退款，它顺手 `wearers.pop()` 掉一个穿戴者。
+    /// 拆卸是玩家把**已经穿在身上**的那一份收回：调用方已经用 [`Self::unequip`]
+    /// 摘掉了指定的那个穿戴者，这里再 pop 一次会摘掉别人身上的同名份——
+    /// 同名可叠三份、且常常三个人各穿一件时，那份是真的会被静默删掉。
+    ///
+    /// # 为什么返回阶位
+    ///
+    /// 这份装备离开库存之后，手牌上那张 `GearCard` 是它唯一的身份。
+    /// 阶位不跟着牌走，一件 T5 拆下来再穿回去就变成 T1——玩家花掉的淬炼石
+    /// 被静默吞掉，而且任何日志里都不会出现"阶位丢了"这句话。
+    ///
+    /// 库存侧的 `tier` 仍按 `revoke` 的规矩在 `copies == 0` 时归 1，
+    /// 否则"随便铸一件新的 T1"能白捡回 T5。
+    pub fn withdraw(&mut self, idx: usize, tiers: &[TierCfg]) -> Option<u8> {
+        let entry = self.entries.get_mut(idx)?;
+        if entry.copies == 0 {
+            return None;
+        }
+        // 不变式：`copies` 覆盖所有穿戴者。调用方必须先 `unequip`，
+        // 否则这里撤走的是"别人正穿着的那一份"，而结构上看不出来。
+        debug_assert!(
+            usize::from(entry.copies) >= entry.wearers.len(),
+            "撤回前必须先 unequip：copies={} 却还有 {} 个穿戴者",
+            entry.copies,
+            entry.wearers.len()
+        );
+        let tier = entry.tier;
+        entry.copies -= 1;
+        if entry.copies == 0 {
+            entry.tier = 1;
+            entry.derive(tiers);
+        }
+        Some(tier)
+    }
+
     /// 升一阶。返回新阶位；`None` 表示满阶或未拥有。
     ///
     /// 花不花得起由调用方判断——这里只管记账。价格与阶位表在
@@ -813,6 +852,7 @@ fn top_up(pool: &mut GearPool, roster: &Roster, slots: &GearSlotsCfg, n: usize, 
 ///
 /// 所以这一步只做**链路**：`G` 证明"穿得上、战斗里生效"，顺序无所谓——
 /// 顺序甚至故意是配置顺序，让玩家知道这不是推荐顺序。
+#[allow(clippy::too_many_arguments)]
 fn gear_hotkeys(
     keys: Res<ButtonInput<KeyCode>>,
     state: Res<State<crate::state::AppState>>,
@@ -820,6 +860,7 @@ fn gear_hotkeys(
     pilot: Res<crate::pilot::Pilot>,
     roster: Res<Roster>,
     pool: Option<ResMut<GearPool>>,
+    mut hand: ResMut<crate::cards::Hand>,
     mut toast: ResMut<crate::cards::Toast>,
 ) {
     use crate::state::AppState;
@@ -851,8 +892,21 @@ fn gear_hotkeys(
                 return;
             }
             let name = pool.entries()[last].cfg.name.clone();
-            pool.unequip(last, god_id);
-            toast.show(format!("{god_name} 卸下 {name}"));
+            // 与双击、拖出面板走**同一个出口**：拆下来的是一张装备牌。
+            // 在这里自己 `unequip` 一句的话，"手牌满了怎么办"就只有另两条路处理。
+            let returned = crate::gear_ui::return_worn_to_hand(
+                &mut pool,
+                &mut hand,
+                last,
+                god_id,
+                &data.config.equipment.tiers,
+            );
+            match returned {
+                Ok(_) => toast.show(format!(
+                    "{god_name} 卸下 {name} · 已回手牌 · 拖到英雄身上重穿"
+                )),
+                Err(e) => toast.warn(e.message()),
+            }
             return;
         }
 
@@ -1059,6 +1113,128 @@ mod tests {
         assert!(p.equip(w, b, &r, &s).is_ok(), "先卸后穿才是转移");
         assert_eq!(p.worn_on(a).len(), 0);
         assert_eq!(p.worn_on(b), vec![w]);
+    }
+
+    /// 拆下来 = 变成一张**装备牌**，不是"回库存待分配"。
+    ///
+    /// 2026-12-07 改的口径：玩家要的是"拆下来回到手牌，再拖给别人"。
+    /// 这条钉住三件事同时发生——手上多一张牌、身上少一件、库存少一份。
+    #[test]
+    fn 拆下装备变成手牌() {
+        let d = crate::data::GameData::load().expect("配置可加载");
+        let tiers = &d.config.equipment.tiers;
+        let mut p = pool();
+        let r = roster(&[ProtoKeyCfg::Warrior]);
+        let s = slots(3);
+        let w = gear_for(&p, ProtoKeyCfg::Warrior);
+        let a = r.gods[0].id;
+        p.equip(w, a, &r, &s).expect("先穿上");
+
+        let mut hand = crate::cards::Hand {
+            slots: vec![None; 2],
+        };
+        let tier = crate::gear_ui::return_worn_to_hand(&mut p, &mut hand, w, a, tiers)
+            .expect("手牌有空位就能拆");
+
+        assert_eq!(tier, 1, "T1 的件拆下来还是 T1");
+        assert_eq!(p.worn_on(a).len(), 0, "身上不该还穿着");
+        assert_eq!(p.entries()[w].copies, 0, "这一份离开了库存");
+        assert_eq!(hand.len(), 1, "手牌里多了一张");
+        let Some(crate::cards::HandCard::Gear(card)) = hand.cards().next() else {
+            panic!("拆下来的必须是一张装备牌");
+        };
+        assert_eq!(card.idx, w, "牌要指向同一件装备");
+        assert_eq!(card.tier, tier, "阶位要跟着牌走");
+    }
+
+    /// 拆下来的那张牌再穿上，**库存不多出一份**。
+    ///
+    /// `cards::resolve_equip_requests` 穿牌时会 `grant` 一份——所以拆卸那一侧
+    /// 必须先把这份从库里撤走。两侧口径不一致的症状是"同名上限莫名变成 2"，
+    /// 而它在界面上只表现为"某天能穿两件了"。
+    #[test]
+    fn 拆下的牌再穿上不多出一份() {
+        let d = crate::data::GameData::load().expect("配置可加载");
+        let tiers = &d.config.equipment.tiers;
+        let mut p = pool();
+        let r = roster(&[ProtoKeyCfg::Warrior, ProtoKeyCfg::Tank]);
+        let s = slots(3);
+        let w = gear_for(&p, ProtoKeyCfg::Warrior);
+        let (a, b) = (r.gods[0].id, r.gods[1].id);
+        p.equip(w, a, &r, &s).expect("先穿上");
+        let mut hand = crate::cards::Hand {
+            slots: vec![None; 2],
+        };
+        let tier = crate::gear_ui::return_worn_to_hand(&mut p, &mut hand, w, a, tiers).unwrap();
+        assert_eq!(p.entries()[w].copies, 0);
+
+        // 穿回去：与 `resolve_equip_requests` 同两步（先 grant，再 equip）。
+        assert!(p.grant(w, tier, tiers));
+        p.equip(w, b, &r, &s).expect("这一份应当穿得上");
+        assert_eq!(p.entries()[w].copies, 1, "来回一趟仍然只有一份");
+        assert_eq!(p.total_worn(), 1);
+        assert_eq!(p.worn_on(b), vec![w]);
+    }
+
+    /// 手牌满时**拒绝拆卸**，而且什么都不改。
+    ///
+    /// 顺序反了（先 `unequip` 再发现放不下）就等于玩家点一下双击，
+    /// 装备凭空消失——这是最难被原谅的一类 bug。
+    #[test]
+    fn 手牌满时拆不下来且装备还在身上() {
+        let d = crate::data::GameData::load().expect("配置可加载");
+        let tiers = &d.config.equipment.tiers;
+        let mut p = pool();
+        let r = roster(&[ProtoKeyCfg::Warrior]);
+        let s = slots(3);
+        let w = gear_for(&p, ProtoKeyCfg::Warrior);
+        let a = r.gods[0].id;
+        p.equip(w, a, &r, &s).expect("先穿上");
+
+        let mut hand = crate::cards::Hand {
+            slots: vec![Some(crate::cards::HandCard::Trick); 2],
+        };
+        assert_eq!(
+            crate::gear_ui::return_worn_to_hand(&mut p, &mut hand, w, a, tiers),
+            Err(crate::gear_ui::ReturnErr::HandFull(2))
+        );
+        assert_eq!(p.worn_on(a), vec![w], "拒绝时不能把装备摘下来");
+        assert_eq!(p.entries()[w].copies, 1, "库存也不能少一份");
+    }
+
+    /// 撤回只动**指定那一尊**的份，不碰别人身上的同名件。
+    ///
+    /// `revoke` 会 `wearers.pop()`（它是退款路径，一份没到手的装备不该还被穿着）。
+    /// 拆卸若图省事复用 `revoke`，三尊各穿一件同名装备时，会静默摘掉最后一个人。
+    #[test]
+    fn 撤回不动别人身上的同名份() {
+        let d = crate::data::GameData::load().expect("配置可加载");
+        let tiers = &d.config.equipment.tiers;
+        let mut p = pool();
+        let r = roster(&[ProtoKeyCfg::Warrior, ProtoKeyCfg::Tank, ProtoKeyCfg::Mage]);
+        let s = slots(3);
+        // 找一件可叠三份的：撤一份之后另外两份必须还在。
+        let w = p
+            .entries()
+            .iter()
+            .position(|e| e.cfg.stack_limit >= 3)
+            .expect("配置里必然有可叠三份的装备");
+        let (a, b, c) = (r.gods[0].id, r.gods[1].id, r.gods[2].id);
+        for id in [a, b, c] {
+            p.grant(w, 1, tiers);
+            p.equip(w, id, &r, &s).expect("三尊各穿一件");
+        }
+        assert_eq!(p.total_worn(), 3);
+
+        let mut hand = crate::cards::Hand {
+            slots: vec![None; 2],
+        };
+        crate::gear_ui::return_worn_to_hand(&mut p, &mut hand, w, a, tiers).expect("拆得下来");
+        assert_eq!(p.worn_on(a).len(), 0, "拆的那一尊不再穿");
+        assert_eq!(p.worn_on(b).len(), 1, "B 身上的那一份必须还在");
+        assert_eq!(p.worn_on(c).len(), 1, "C 身上的那一份必须还在");
+        assert_eq!(p.total_worn(), 2);
+        assert_eq!(p.entries()[w].copies, 2, "库存撤走一份，剩两份");
     }
 
     /// 每神上限独立生效：`per_god = 1` 时，第二件穿给同一尊必须报"该神满"。
