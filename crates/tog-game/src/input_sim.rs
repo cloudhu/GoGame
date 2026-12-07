@@ -16,8 +16,9 @@
 //! TOG_SIM_INPUT=drag    cargo run   # 拖到手牌到指定格
 //! TOG_SIM_INPUT=merge   cargo run   # 先上阵，再双击同名卡合成
 //! TOG_SIM_INPUT=select  cargo run   # 只单击：选中不重建卡实体
-//! TOG_SIM_INPUT=awake   cargo run   # 预置到 2/3 合成 → 双击触发觉醒
+//! TOG_SIM_INPUT=awake   cargo run   # 预置到 2/3 合成 → 双击触发觉醒回手
 //! TOG_SIM_INPUT=full    cargo run   # 预置满员 → 双击非同名卡 → 验拒绝提示
+//! TOG_SIM_INPUT=sell    cargo run   # 上一尊 → 右键拖到商店 → 验出售链路
 //! ```
 //! 每帧打印一行 `[sim]`，结尾打印一条 `[sim] 结论`。
 //!
@@ -65,10 +66,15 @@ enum Step {
     /// 按钮的位置是布局算出来的，脚本里没法写死——而且它必须由 UI 自己给出，
     /// 模拟器要是自己算一个坐标，验的就成了"我算的对不对"。
     ToBattle,
+    /// 移到右下「商店」按钮的中心（右键拖出售的落点）。
+    ToShop,
     /// 按下左键。
     Press,
     /// 松开左键。
     Release,
+    /// 按下 / 松开右键（上阵单位拖拽）。
+    PressRight,
+    ReleaseRight,
     /// 空过一帧。
     Wait,
 }
@@ -80,8 +86,11 @@ impl Step {
             Step::ToCell(r, c) => format!("ToCell({r},{c})"),
             Step::ToPlate => "ToPlate".to_string(),
             Step::ToBattle => "ToBattle".to_string(),
+            Step::ToShop => "ToShop".to_string(),
             Step::Press => "Press".to_string(),
             Step::Release => "Release".to_string(),
+            Step::PressRight => "PressRight".to_string(),
+            Step::ReleaseRight => "ReleaseRight".to_string(),
             Step::Wait => "Wait".to_string(),
         }
     }
@@ -105,6 +114,8 @@ enum Aim {
     Plate,
     /// 开战按钮。
     Button,
+    /// 商店按钮（出售落点）。
+    Shop,
 }
 
 /// 模拟器状态。
@@ -164,6 +175,9 @@ impl Plugin for InputSimPlugin {
             "full" => {
                 app.add_systems(PostStartup, prime_full);
             }
+            "sell" => {
+                app.add_systems(PostStartup, prime_sell);
+            }
             _ => {}
         }
     }
@@ -198,17 +212,22 @@ fn entry_of(card: &Card, row: u8, col: u8, level: u16) -> GodEntry {
 /// 这不是绕过规则——`record_copy` 就是真实出牌走的那条路，这里只是替玩家
 /// 把"前面三张"点了。前三张本身由 `merge` / `click` 脚本覆盖，
 /// 所以觉醒脚本只需要验最后一段：**合成进度满 → 觉醒 → 金身**。
+///
+/// 起手卡组现在可以是空的（`start_deck: []`），所以英雄牌从卡池直接注入
+/// 槽 0；脚本的 `ToCard` 永远取最左一张，这一格必须是英雄。
 fn prime_awake(
     mut roster: ResMut<Roster>,
     mut hand: ResMut<Hand>,
     session: Res<Session>,
     data: Res<GameData>,
+    pool: Res<crate::cards::CardPool>,
 ) {
-    // 起手卡组第一张就是本体，第二张是同名卡——正好用作"最后一手"。
-    let Some(HandCard::Hero(card)) = hand.take(0) else {
-        println!("[sim] 手牌第一格不是英雄牌，觉醒预置跳过");
+    let Some(card) = pool.cards().first().cloned() else {
+        println!("[sim] 卡池为空，觉醒预置跳过");
         return;
     };
+    // 槽 0 留给最后那一张：它不能被 take，否则双击时手里只剩装备牌。
+    hand.slots[0] = Some(HandCard::Hero(card.clone()));
     let own = tog_core::personal_level(card.rank, 0, session.rank_levels, session.merge_levels);
     let god = entry_of(
         &card,
@@ -237,6 +256,18 @@ fn prime_awake(
         state.merges(),
         session.merge_max
     );
+}
+
+/// 预置：往最左手牌格塞一张英雄牌，供出售脚本打出。
+///
+/// 起手 `start_deck` 可以是空的（只有装备牌），脚本若直接点最左格会打出装备，
+/// "右键拖到商店"就无从谈起。这里只补夹具，不改任何规则。
+fn prime_sell(mut hand: ResMut<Hand>, pool: Res<CardPool>) {
+    let Some(card) = pool.cards().first().cloned() else {
+        println!("[sim] 卡池为空，出售预置跳过");
+        return;
+    };
+    hand.slots[0] = Some(HandCard::Hero(card));
 }
 
 /// 预置：场上站满，手里拿一张**场上没有**的牌。
@@ -412,9 +443,23 @@ fn script(mode: &str) -> Vec<Step> {
             acts.extend([Step::ToCard]);
             acts.extend(double_click());
         }
+        // 出售：上一尊 → 右键从它身上拖到商店按钮。
+        //
+        // 这条脚本验的是 sale.rs 最容易静默失效的一段：observer 必须挂在
+        // CellTile（而不是没有 mesh 的 GodRoot），拖拽事件才会被收到。
+        "sell" => {
+            acts.extend([Step::ToCard]);
+            acts.extend(click());
+            acts.extend([Step::ToCell(FIRST_SEAT.0, FIRST_SEAT.1)]);
+            acts.extend(click());
+            // 按下前留一帧，让 picking 的上一帧 hover 命中格子。
+            acts.extend([Step::Wait]);
+            acts.extend([Step::PressRight, Step::ToShop, Step::Wait]);
+            acts.extend([Step::ReleaseRight, Step::Wait]);
+        }
         other => {
             panic!(
-                "未知的 TOG_SIM_INPUT={other}（deploy/click/drag/merge/select/awake/full/inspect）"
+                "未知的 TOG_SIM_INPUT={other}（deploy/click/drag/merge/select/awake/full/inspect/sell）"
             )
         }
     }
@@ -456,6 +501,13 @@ struct SimScreen<'w, 's> {
     plates: Query<'w, 's, &'static UiGlobalTransform, With<crate::unit_plate::UnitPlate>>,
     /// 开战按钮。
     battle_button: Query<'w, 's, &'static UiGlobalTransform, With<crate::hud::BattleButton>>,
+    /// 商店按钮。
+    shop_button: Query<
+        'w,
+        's,
+        (&'static ComputedNode, &'static UiGlobalTransform),
+        With<crate::cards::ShopButton>,
+    >,
     /// 当前悬停命中（判断"上一次点击是否已经生效"）。
     hover: Query<'w, 's, &'static PointerInteraction>,
 }
@@ -477,6 +529,7 @@ fn drive(
         tiles,
         plates,
         battle_button,
+        shop_button,
         hover,
     } = screen;
     if sim.done {
@@ -521,8 +574,18 @@ fn drive(
             "merge" => after == 1 && rules.roster.gods.first().is_some_and(|g| g.merges == 1),
             // 单击只需证明"选中成立"——它不再重建卡面。
             "select" => rules.deploy.selected.is_some() && after == before,
-            // 觉醒：金身点亮，且**没有多出一尊**（觉醒不改阵位）。
-            "awake" => rules.roster.gods.first().is_some_and(|g| g.awake) && after == before,
+            // 觉醒回手：账本记下金身，场上少一尊（人回手牌待重上），
+            // 手牌里那张同名卡还在——回手不是"再交一张换回来"。
+            "awake" => {
+                rules.roster.book.awake_count() >= 1
+                    && after == before.saturating_sub(1)
+                    && rules
+                        .hand
+                        .slots
+                        .iter()
+                        .flatten()
+                        .any(|c| matches!(c, HandCard::Hero(_)))
+            }
             // 一回合闭环：两张场上（关胜已合成）+ 已经进战斗态。
             // 只看人数会漏掉"点了没反应"——而按钮点不动正是最可能的坏法。
             "battle" => {
@@ -537,6 +600,11 @@ fn drive(
             // 由 inspect 模块的 ▶ 日志判定（钉住后移开不应出现"收起"）。
             "inspect" => after == before,
             "inspect_god" => after == before + 1 && seated,
+            // 右键拖到商店：人离场，且不留下"卡在手、人还在场"的双份真相。
+            // 还要求 toast 真的写了售出——只看人数会漏掉"按了别处顺手清空"的假阳性。
+            "sell" => {
+                after == before && rules.toast.text.contains("售出") && rules.roster.gods.is_empty()
+            }
             _ => false,
         };
         println!(
@@ -590,8 +658,9 @@ fn drive(
         Aim::Tile => hits.iter().any(|e| tiles.contains(*e)),
         Aim::Plate => hits.iter().any(|e| plates.contains(*e)),
         Aim::Button => hits.iter().any(|e| battle_button.contains(*e)),
+        Aim::Shop => hits.iter().any(|e| shop_button.contains(*e)),
     };
-    if matches!(act, Step::Press) && !on_target {
+    if matches!(act, Step::Press | Step::PressRight) && !on_target {
         sim.stall += 1;
         if sim.stall > 600 {
             println!(
@@ -622,7 +691,10 @@ fn drive(
             .map(|t| t.translation)
             .min_by(|a, b| a.x.total_cmp(&b.x)),
         Step::ToBattle => battle_button.iter().next().map(|t| t.translation),
-        Step::Press | Step::Release | Step::Wait => Some(sim.last),
+        Step::ToShop => shop_button.iter().map(|(_, t)| t.translation).next(),
+        Step::Press | Step::Release | Step::PressRight | Step::ReleaseRight | Step::Wait => {
+            Some(sim.last)
+        }
     };
     let Some(position) = resolved else {
         sim.stall += 1;
@@ -639,15 +711,20 @@ fn drive(
         Step::ToCell(..) => sim.aim = Aim::Tile,
         Step::ToPlate => sim.aim = Aim::Plate,
         Step::ToBattle => sim.aim = Aim::Button,
-        Step::Press | Step::Release | Step::Wait => {}
+        Step::ToShop => sim.aim = Aim::Shop,
+        Step::Press | Step::Release | Step::PressRight | Step::ReleaseRight | Step::Wait => {}
     }
 
     let action = match act {
-        Step::ToCard | Step::ToCell(..) | Step::ToPlate | Step::ToBattle => PointerAction::Move {
-            delta: position - sim.last,
-        },
+        Step::ToCard | Step::ToCell(..) | Step::ToPlate | Step::ToBattle | Step::ToShop => {
+            PointerAction::Move {
+                delta: position - sim.last,
+            }
+        }
         Step::Press => PointerAction::Press(PointerButton::Primary),
         Step::Release => PointerAction::Release(PointerButton::Primary),
+        Step::PressRight => PointerAction::Press(PointerButton::Secondary),
+        Step::ReleaseRight => PointerAction::Release(PointerButton::Secondary),
         Step::Wait => PointerAction::Move { delta: Vec2::ZERO },
     };
 
@@ -656,14 +733,14 @@ fn drive(
     if sim.baseline.is_none()
         && matches!(
             act,
-            Step::ToCard | Step::ToCell(..) | Step::ToPlate | Step::ToBattle
+            Step::ToCard | Step::ToCell(..) | Step::ToPlate | Step::ToBattle | Step::ToShop
         )
     {
         sim.baseline = Some(rules.roster.gods.len());
     }
     if matches!(
         act,
-        Step::ToCard | Step::ToCell(..) | Step::ToPlate | Step::ToBattle
+        Step::ToCard | Step::ToCell(..) | Step::ToPlate | Step::ToBattle | Step::ToShop
     ) {
         sim.last = position;
     }

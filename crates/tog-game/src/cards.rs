@@ -503,8 +503,11 @@ enum CardUi {
 struct OfferBg(usize);
 
 /// 商店根节点：只切 `Display`，不重建整棵子树。
+///
+/// `pub(crate)` 是因为 `sale.rs` 要判断"右键拖到商店面板松手"：
+/// 判定读的是这块节点的屏幕矩形，不是重写一份坐标常量。
 #[derive(Component)]
-struct ShopRoot;
+pub(crate) struct ShopRoot;
 
 /// 商店候选行。买完/刷新后整行重建——卡面内容变了，改文本没有意义。
 #[derive(Component)]
@@ -536,9 +539,9 @@ pub(crate) struct HandSlot(usize);
 #[derive(Component)]
 struct CardBorder(Color);
 
-/// 商店按钮。
+/// 商店按钮。也是右键拖拽出售的落点之一（见 `sale.rs`）。
 #[derive(Component)]
-struct ShopButton;
+pub(crate) struct ShopButton;
 
 /// 上一次建卡面时用的内容指纹。变了才重建。
 #[derive(Resource, Default)]

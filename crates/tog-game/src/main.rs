@@ -41,6 +41,7 @@ mod inspect;
 mod menu;
 mod pilot;
 mod run;
+mod sale;
 mod state;
 mod unit_plate;
 
@@ -126,6 +127,7 @@ fn main() -> AppExit {
             inspect::InspectPlugin,
             CardPlugin,
             DeployPlugin,
+            sale::SalePlugin,
             GearPlugin,
             // 铸造台排在装备之后：它写 `GearPool`，而 `GearPlugin` 的
             // `auto_equip` 排在同一帧的 `SimSet::Equip`——顺序由 `SimSet` 决定，

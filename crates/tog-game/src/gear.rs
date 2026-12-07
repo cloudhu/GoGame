@@ -486,6 +486,25 @@ impl GearPool {
         true
     }
 
+    /// 英雄离场（觉醒回手 / 出售）时，把他身上所有装备脱回库存。
+    ///
+    /// 为什么按 id 而不是按阵位：id 才是稳定身份（见 `GodEntry::id` 的注释），
+    /// 阵位会被换位/新上阵复用。漏掉这一条，装备会永远穿在一个已消失的 id 上：
+    /// `free_copies()` 把它算作"已穿出去"，于是库存里那件装备再也给不了任何人，
+    /// 玩家只看到"我有装备，却怎么也分配不出去"。
+    ///
+    /// 同名可叠三份，所以要脱到 `worn_on` 为空为止，而不是只脱一次。
+    pub fn unequip_departed(&mut self, god_id: u32) -> usize {
+        let mut n = 0;
+        while let Some(i) = self.first_worn_on(god_id) {
+            if !self.unequip(i, god_id) {
+                break;
+            }
+            n += 1;
+        }
+        n
+    }
+
     /// 卸下全部装备并清空本局的铸造进度，返回卸下的件数。
     ///
     /// # 这条的语义在 2026-12-03 反了一次
@@ -1442,5 +1461,36 @@ mod tests {
 
         // 满阶之后升不上去，且返回 None 而不是"成功但没变"。
         assert_eq!(p.raise_tier(w, 2, &d.config.equipment.tiers), None);
+    }
+
+    /// 英雄出售/觉醒回手后，穿在他身上的所有份数都要回到库存。
+    /// 只脱一份的话，同名可叠三份的装备会永久少一份可用份数。
+    #[test]
+    fn 离场英雄脱下全部装备() {
+        let mut p = pool();
+        let r = roster(&[ProtoKeyCfg::Warrior]);
+        let s = slots(3);
+        let id = r.gods[0].id;
+        let free_before: u32 = p.entries().iter().map(|e| u32::from(e.free_copies())).sum();
+
+        // 找两件不同装备，各穿一份，验证按 id 全脱。
+        let indices: Vec<usize> = p
+            .entries()
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.free_copies() > 0)
+            .map(|(i, _)| i)
+            .take(2)
+            .collect();
+        assert_eq!(indices.len(), 2, "夹具至少要有两件可穿的装备");
+        for &i in &indices {
+            p.equip(i, id, &r, &s).expect("穿得上");
+        }
+        assert_eq!(p.worn_on(id).len(), 2);
+
+        assert_eq!(p.unequip_departed(id), 2);
+        assert!(p.worn_on(id).is_empty());
+        let free_after: u32 = p.entries().iter().map(|e| u32::from(e.free_copies())).sum();
+        assert_eq!(free_after, free_before, "脱下的份数必须回到库存");
     }
 }

@@ -173,8 +173,19 @@ pub(crate) enum DropAt {
 pub(crate) enum ClickOutcome {
     /// 新上阵了一尊（需要生成模型）。
     Deployed(GodEntry),
-    /// 撤下了一尊（需要按 id 销毁模型）。
-    Undeployed(u32),
+    /// 觉醒回手：觉醒的英雄离场，卡回到手牌（需要按 id 销毁模型）。
+    ///
+    /// 与旧的 `Undeployed` 不同，这一条**只能由四张同名觉醒触发**。
+    /// 普通点格子不再撤人——上阵是承诺，只有"再凑三张同名"才能把
+    /// 这份承诺兑现成一张更强的卡。
+    AwakenedToHand {
+        /// 离场的英雄 id（用于销毁模型）。
+        id: u32,
+        /// 英雄名（提示用）。
+        name: String,
+        /// 面板乘区。
+        mult: f32,
+    },
     /// 同名卡转化：该神加了等级，**没有新增单位**。
     Merged {
         /// 被强化的神。
@@ -199,6 +210,8 @@ pub(crate) enum ClickOutcome {
         /// 面板乘区，提示文案要写出来——玩家有权知道这四张牌换到了什么。
         mult: f32,
     },
+    /// 单击已上阵英雄：把属性面板钉在这尊神上。
+    InspectGod(u32),
     /// 被拒绝，附带要显示给玩家的一句话。
     Rejected(&'static str),
     /// 没事发生（点到了空格且手上没牌）。
@@ -240,7 +253,14 @@ pub(crate) struct DeployCtx {
 ///
 /// 两态语义，不需要"模式切换"按钮：
 /// - 手上有选中的牌 → 放置（同名则转化；格子已占或超编则拒绝）
-/// - 手上没选牌 → 撤下该格的单位
+/// - 手上没选牌 → 点该格的单位只是**查看属性**，不再撤下
+///
+/// # 上阵为什么不能再撤下
+/// 2026-12-06 的规则改为"上阵是承诺"：撤下的代价（免费换位 + 白嫖人口）
+/// 让布阵退化成每回合的反复横跳。英雄离场只剩两条路——
+/// ① 四张同名觉醒后自动回手（见 [`play_card`] 的 `AwakenedToHand`）；
+/// ② 选中后 `S` / 拖到商店出售（见 `sale.rs`）。
+/// 右键拖拽只改站位，不动编队。
 ///
 /// # 同名卡为什么在"放置"里处理
 /// 玩家点的还是那个空格、手上还是那张牌，**唯一的差别是场上已有同名**。
@@ -254,7 +274,7 @@ pub(crate) struct DeployCtx {
 pub(crate) fn click_cell(
     roster: &mut Roster,
     hand: &mut Hand,
-    pool: &CardPool,
+    _pool: &CardPool,
     deploy: &mut Deploy,
     row: u8,
     col: u8,
@@ -262,7 +282,10 @@ pub(crate) fn click_cell(
 ) -> ClickOutcome {
     match deploy.selected {
         Some(slot) => play_card(roster, hand, deploy, slot, (row, col), ctx),
-        None => withdraw_at(roster, hand, pool, row, col),
+        // 上阵不再直接撤下；点单位等价于"我要看它"。
+        None => roster
+            .occupant(row, col)
+            .map_or(ClickOutcome::Idle, |g| ClickOutcome::InspectGod(g.id)),
     }
 }
 
@@ -309,12 +332,61 @@ fn play_card(
             return ClickOutcome::Rejected("同名但不是同一形态，不能合成");
         }
         let key = Roster::merge_key(target);
-        let state = roster.book.state(&key);
-        if state.merges() >= ctx.merge_max {
+        let before = roster.book.state(&key);
+        if before.merges() >= ctx.merge_max {
             // 叠满即觉醒，也不会再有第 5 张（持有上限 = 1 + max）。
             // 这个分支实际进不来，但它是"上限写错"时唯一不会静默的地方。
             return ClickOutcome::Rejected("已觉醒：这张同名卡不再生效");
         }
+        // 觉醒点只由"这一张记完账之后是否叠满"决定。
+        // **记录只做一次**：曾经在这里记一次、普通合成分支再记一次，
+        // 于是第 2 张同名就拿到 2 次合成的等级，第 3 张就觉醒——
+        // 症状是"觉醒提前一张"，而单元测试是唯一能稳定抓到它的地方。
+        let will_awake = before.merges().saturating_add(1) >= ctx.merge_max;
+
+        // ── 觉醒：英雄带账本回手，牌**不消耗** ──
+        // 第 4 张同名打出的瞬间，英雄从棋盘撤下回到手牌区，账本记着 merges=3 /
+        // awake=true。玩家重新打出它时走的是下面的"上阵"分支（场上已无同名），
+        // 于是觉醒英雄重新上阵，带金身与觉醒后的等级。
+        //
+        // 为什么牌不消耗：这是"回手"而不是"再交一张换回原来的卡"。牌本就
+        // 还在手里（take 之前就 clone 出来了），这一下只动账本与场上单位。
+        // 手牌满时锦囊可能发不出来，但英雄卡绝不丢——它从未离开手牌。
+        if will_awake {
+            let state = roster.book.record_copy(key, ctx.merge_max);
+            let id = roster.gods[idx].id;
+            let name = roster.gods[idx].name.clone();
+            let rank = roster.gods[idx].rank;
+            // 觉醒这一下同样算一次合成：锦囊照常结算。
+            roster.book.bump_pact();
+            if roster.book.take_pact(ctx.pact_need) {
+                hand.push(HandCard::Trick);
+                println!("▶ 锦囊：累计 {} 次合成 → 得一张锦囊牌", ctx.pact_need);
+            }
+            let own =
+                tog_core::personal_level(rank, state.merges(), ctx.rank_levels, ctx.merge_levels);
+            println!(
+                "▶ 觉醒回手：{name} 第 {} 张 → 个人 Lv{own}（阶位 {}+{} · 合成 {}+{}）+ 香火 {} = Lv{} · 面板 ×{:.2}",
+                state.merges(),
+                rank,
+                u16::from(rank).saturating_mul(ctx.rank_levels),
+                state.merges(),
+                u16::from(state.merges()).saturating_mul(ctx.merge_levels),
+                ctx.faith_bonus,
+                own.saturating_add(ctx.faith_bonus),
+                ctx.awake_mult,
+            );
+            // 这里只管把人从阵容拿掉；装备与面板的收尾在 `apply_outcome`
+            // 统一做——纯函数不碰 ECS，也不依赖装备池。
+            let _ = roster.undeploy(id);
+            deploy.selected = None;
+            return ClickOutcome::AwakenedToHand {
+                id,
+                name,
+                mult: ctx.awake_mult,
+            };
+        }
+
         if hand.take(slot).is_none() {
             deploy.selected = None;
             return ClickOutcome::Rejected("这张牌已经打出去了");
@@ -358,19 +430,12 @@ fn play_card(
             god.level,
             name = god.name
         );
-        let out = if state.awake {
-            ClickOutcome::Awakened {
-                god: god.clone(),
-                mult: ctx.awake_mult,
-            }
-        } else {
-            ClickOutcome::Merged {
-                id: god.id,
-                name: god.name.clone(),
-                level: god.level,
-                stacks: god.merges,
-                max: ctx.merge_max,
-            }
+        let out = ClickOutcome::Merged {
+            id: god.id,
+            name: god.name.clone(),
+            level: god.level,
+            stacks: god.merges,
+            max: ctx.merge_max,
         };
         deploy.selected = None;
         return out;
@@ -382,9 +447,11 @@ fn play_card(
     if !roster.has_room() {
         // 提示必须带**下一步动作**。Lv1 的人口上限是 3，而开局正好站着 3 尊——
         // 也就是说这张牌在开局必然打不出去，玩家会遇到的第一件事就是被拒绝。
-        // 只说"已满"他会以为按钮坏了；说出两条出路（撤一尊 / 按 E 升棋手）
-        // 他才知道这是一个规则，不是一次故障。
-        return ClickOutcome::Rejected("上阵已满：点场上单位可撤下，或按 E 升棋手涨人口");
+        // 只说"已满"他会以为按钮坏了；说出三条出路（凑四张同名觉醒回手 /
+        // 选中后按 S 卖一尊 / 按 E 升棋手）他才知道这是规则，不是故障。
+        return ClickOutcome::Rejected(
+            "上阵已满：凑四张同名觉醒回手，或按 S 出售，或按 E 升棋手涨人口",
+        );
     }
     let Some(taken) = hand.take(slot) else {
         // 选中的槽位被别处清空了：状态自愈，不要让玩家卡在"手上没牌却说要放置"
@@ -628,30 +695,6 @@ fn next_rand(state: &mut u64) -> u64 {
     *state >> 33
 }
 
-/// 撤下某格的单位，牌回手牌。
-fn withdraw_at(
-    roster: &mut Roster,
-    hand: &mut Hand,
-    pool: &CardPool,
-    row: u8,
-    col: u8,
-) -> ClickOutcome {
-    let Some((id, name)) = roster.occupant(row, col).map(|g| (g.id, g.name.clone())) else {
-        return ClickOutcome::Idle;
-    };
-    let Some(card) = pool.by_name(&name).cloned() else {
-        return ClickOutcome::Rejected("卡池里找不到这张牌");
-    };
-    // 先回手牌、再删单位：反过来的话，手牌满时会出现"人没了、牌也没了"。
-    if !hand.push(HandCard::Hero(card)) {
-        return ClickOutcome::Rejected("手牌已满，无法回收");
-    }
-    if roster.undeploy(id).is_none() {
-        return ClickOutcome::Rejected("下阵失败");
-    }
-    ClickOutcome::Undeployed(id)
-}
-
 /// 一次出牌请求。
 ///
 /// 手牌侧（`cards.rs`）只负责认出**手势**——双击还是拖拽，拖到哪个屏幕坐标；
@@ -695,8 +738,8 @@ fn apply_outcome(outcome: ClickOutcome, ex: &mut Deployer, shape: &BoardShape) {
                 .show(format!("{name} 同名转化：Lv{level}（{stacks}/{max}）"));
         }
         ClickOutcome::Awakened { god, mult } => {
-            // 两种来历都要覆盖：原地叠满（已在场）与"这一张既是上阵又叠满"（不在场）。
-            // 按 id 查模型，缺了才建——无条件 `spawn_god` 会让原地觉醒的英雄多出一尊。
+            // 只在"这一张既是上阵又叠满"时到达（原地叠满已改走回手）。
+            // 按 id 查模型，缺了才建——无条件 `spawn_god` 会让同一尊多出一尊。
             if !ex.roots.iter().any(|(_, root)| root.id == god.id) {
                 spawn_god(&mut ex.commands, &ex.assets, &mut ex.materials, shape, &god);
             }
@@ -704,11 +747,24 @@ fn apply_outcome(outcome: ClickOutcome, ex: &mut Deployer, shape: &BoardShape) {
             ex.toast
                 .awake(format!("{} 觉醒！面板 ×{mult:.2}，金冠加身", god.name));
         }
-        ClickOutcome::Undeployed(id) => {
+        ClickOutcome::AwakenedToHand { id, name, mult } => {
+            // 四张同名的终点：金身英雄离场，卡留在手牌区。
+            // 必须销毁模型——留着它就成了"卡在手、人还在场"的两份真相。
             if let Some((entity, _)) = ex.roots.iter().find(|(_, root)| root.id == id) {
                 ex.commands.entity(entity).despawn();
             }
-            ex.toast.show("已撤下，回到手牌");
+            // 离场三件套：模型销毁 + 装备归还 + 面板清钉。
+            // 少任何一件都会留下"人已走、状态还在他身上"的脏账。
+            let n = ex.gear.unequip_departed(id);
+            if ex.insp.selected_target() == Some(crate::inspect::Target::God(id)) {
+                ex.insp.clear_target();
+            }
+            println!("▶ 觉醒回手：{name} 面板 ×{mult:.2}，脱下 {n} 件装备，重新打出即可上阵");
+            ex.toast
+                .awake(format!("{name} 觉醒回手！面板 ×{mult:.2}，重新打出上阵"));
+        }
+        ClickOutcome::InspectGod(_) => {
+            // 面板由 `click_tile` 的 observer 直接钉住；这里只负责不落到 Rejected。
         }
         ClickOutcome::Rejected(reason) => ex.toast.warn(reason),
         ClickOutcome::Idle => {}
@@ -1107,7 +1163,8 @@ fn click_tile(
     pool: Res<CardPool>,
     mut ex: Deployer,
 ) {
-    if *state.get() != AppState::Ready {
+    // 右键交给布阵拖拽（sale.rs），这里只认左键。
+    if event.button != PointerButton::Primary || *state.get() != AppState::Ready {
         return;
     }
     let Ok(tile) = tiles.get(event.entity) else {
@@ -1130,6 +1187,16 @@ fn click_tile(
         ctx,
     );
     trace(format!("tile ({row},{col}) → {outcome:?}"));
+    // 单击场上英雄 = 钉住属性面板。走 Inspector 的同一条 toggle 通路，
+    // 与点头顶牌一致：第二次点同一尊收起，点别人换目标。
+    if let ClickOutcome::InspectGod(id) = outcome {
+        let target = crate::inspect::Target::God(id);
+        ex.insp.toggle(target);
+        if let Some(i) = ex.roster.find(id) {
+            ex.roster.selected = i;
+        }
+        return;
+    }
     apply_outcome(outcome, &mut ex, &shape);
 }
 
@@ -1372,7 +1439,9 @@ mod tests {
         let full = click_cell(&mut roster, &mut hand, &pool, &mut deploy, 1, 1, ctx());
         assert_eq!(
             full,
-            ClickOutcome::Rejected("上阵已满：点场上单位可撤下，或按 E 升棋手涨人口")
+            ClickOutcome::Rejected(
+                "上阵已满：凑四张同名觉醒回手，或按 S 出售，或按 E 升棋手涨人口",
+            )
         );
         assert!(hand.slots[1].is_some(), "被拒绝时牌必须留在手里");
 
@@ -1388,32 +1457,36 @@ mod tests {
         assert_eq!(taken, ClickOutcome::Rejected("该格已有单位"));
     }
 
+    /// 上阵是承诺：没选牌时点自己人只查看属性，绝不撤下。
+    /// 这条断言钉的是新规则最容易回退的一处——旧的撤下分支删掉后，
+    /// 很容易有人为了让"点错了想反悔"而把它悄悄加回来。
     #[test]
-    fn 没选牌时点单位等于撤下() {
+    fn 没选牌时点单位只查看不撤下() {
         let (mut roster, mut hand, pool) = fixture(6, 2);
         let mut deploy = Deploy {
             selected: Some(0),
             ..Deploy::default()
         };
-        click_cell(&mut roster, &mut hand, &pool, &mut deploy, 2, 4, ctx());
-        assert_eq!(roster.gods.len(), 1);
+        place(&mut roster, &mut hand, &pool, &mut deploy, 0, 2, 4);
+        let id = roster.gods[0].id;
+        let hand_len = hand.len();
 
-        // 手上没牌 → 这一下是撤下
+        // 手上没牌 → 这一下是查看
         deploy.selected = None;
         let outcome = click_cell(&mut roster, &mut hand, &pool, &mut deploy, 2, 4, ctx());
-        assert!(matches!(outcome, ClickOutcome::Undeployed(_)));
-        assert!(roster.gods.is_empty());
-        assert!(hand.slots.iter().flatten().any(|c| c.name() == "神0"));
+        assert_eq!(outcome, ClickOutcome::InspectGod(id));
+        assert_eq!(roster.gods.len(), 1, "点单位绝不能把它撤下来");
+        assert_eq!(hand.len(), hand_len, "点单位也不能凭空多出一张牌");
     }
 
     #[test]
-    fn 手牌满时撤不下来() {
+    fn 手牌满时点单位也不能撤下() {
         let (mut roster, mut hand, pool) = fixture(6, 2);
         let mut deploy = Deploy {
             selected: Some(0),
             ..Deploy::default()
         };
-        click_cell(&mut roster, &mut hand, &pool, &mut deploy, 1, 1, ctx());
+        place(&mut roster, &mut hand, &pool, &mut deploy, 0, 1, 1);
         // 把手牌全部填满
         for (i, slot) in hand.slots.iter_mut().enumerate() {
             if slot.is_none() {
@@ -1421,8 +1494,8 @@ mod tests {
             }
         }
         let outcome = click_cell(&mut roster, &mut hand, &pool, &mut deploy, 1, 1, ctx());
-        assert_eq!(outcome, ClickOutcome::Rejected("手牌已满，无法回收"));
-        assert_eq!(roster.gods.len(), 1, "被拒绝时单位不能凭空消失");
+        assert!(matches!(outcome, ClickOutcome::InspectGod(_)));
+        assert_eq!(roster.gods.len(), 1, "任何情况下都不能普通撤下");
     }
 
     /// 点空格且手上没牌：什么也不该发生，更不能误判成"撤下"。
@@ -1492,12 +1565,14 @@ mod tests {
         assert_eq!(roster.gods[0].merges, 1);
     }
 
-    /// 三次合成 = 觉醒。这是万象棋"4 张同名（1 本体 + 3 合成）"的对应实现。
+    /// 三次合成 = 觉醒，而且觉醒的英雄**离场回手**。
+    /// 这是万象棋"4 张同名（1 本体 + 3 合成）"的对应实现。
     #[test]
-    fn 第三次合成触发觉醒() {
+    fn 第三次合成觉醒并回手() {
         let (mut roster, mut hand, pool) = fixture(6, 1);
         let mut deploy = Deploy::default();
         place(&mut roster, &mut hand, &pool, &mut deploy, 0, 0, 3);
+        let id = roster.gods[0].id;
 
         for i in 0..2 {
             hand.slots[0] = Some(HandCard::Hero(card("神0")));
@@ -1513,36 +1588,45 @@ mod tests {
 
         hand.slots[0] = Some(HandCard::Hero(card("神0")));
         let third = place(&mut roster, &mut hand, &pool, &mut deploy, 0, 0, 0);
-        let ClickOutcome::Awakened { god, mult } = third else {
-            panic!("第三次合成应当觉醒，实际 {third:?}");
+        let ClickOutcome::AwakenedToHand {
+            id: gone,
+            name,
+            mult,
+        } = third
+        else {
+            panic!("第三次合成应当觉醒回手，实际 {third:?}");
         };
-        assert!(god.awake);
-        assert_eq!(god.merges, 3);
+        assert_eq!(gone, id);
+        assert_eq!(name, "神0");
+        assert!((mult - 1.2).abs() < 1e-6, "乘区来自 ctx，不是写死的");
+        assert!(roster.gods.is_empty(), "觉醒英雄必须离场，不能站在原地");
+        assert_eq!(roster.book.awake_count(), 1, "账本要记住这尊已觉醒");
+        let c = card("神0");
+        let state = roster.book.state(&MergeKey::of(&c.name, c.rank, c.proto));
+        assert_eq!(state.merges(), 3);
+        assert!(state.awake);
         assert_eq!(
-            god.level,
-            100 + 5 * 2 + 3 * 8,
+            tog_core::personal_level(5, 3, 2, 8),
+            5 * 2 + 3 * 8,
             "香火加成 + 阶位底子 + 3×8：觉醒这一张同样 +8 级"
         );
-        assert!((mult - 1.2).abs() < 1e-6, "乘区来自 ctx，不是写死的");
-        // 第 3 次合成同时兑现「攒 3 次合成 → 一张锦囊」，锦囊落在
-        // 刚被 `take` 空出来的那一格上。所以这里不再是"槽位空"，
-        // 而是"打出去的那张牌换成了锦囊"——这正是新机制可见的样子。
+        // 觉醒这一下同样算合成，锦囊照发；英雄卡本身**没有**被消耗。
         assert!(
-            matches!(hand.slots[0], Some(HandCard::Trick)),
-            "第 3 次合成应发一张锦囊，实际 {:?}",
-            hand.slots[0]
+            hand.slots
+                .iter()
+                .flatten()
+                .any(|c| matches!(c, HandCard::Trick)),
+            "第 3 次合成应发一张锦囊"
         );
-        assert_eq!(roster.gods.len(), 1, "觉醒不新增单位");
-        assert!(roster.book.awake_count() == 1, "账本要记住这尊已觉醒");
+        assert!(
+            hand.slots.iter().flatten().any(|c| c.name() == "神0"),
+            "回手的英雄卡必须还在手牌区"
+        );
     }
 
-    /// 觉醒之后再打同名卡：牌留在手上，进度不动。
-    ///
-    /// 正常流程走不到（持有上限 = 1 + max，凑不出第 5 张），但它是"上限写错"
-    /// 时唯一不会静默的地方——没有这条，上限被误调成 5 就会变成"继续叠级"，
-    /// 而玩家会以为觉醒只是个特效。
+    /// 觉醒回手后重新上阵：金身与账本进度一起带回来。
     #[test]
-    fn 觉醒后同名卡不再生效且牌留在手上() {
+    fn 觉醒回手后重新上阵保留觉醒状态() {
         let (mut roster, mut hand, pool) = fixture(6, 1);
         let mut deploy = Deploy::default();
         place(&mut roster, &mut hand, &pool, &mut deploy, 0, 0, 3);
@@ -1550,64 +1634,55 @@ mod tests {
             hand.slots[0] = Some(HandCard::Hero(card("神0")));
             place(&mut roster, &mut hand, &pool, &mut deploy, 0, 0, 0);
         }
-        assert!(roster.gods[0].awake);
+        assert!(roster.gods.is_empty(), "夹具本身要处于觉醒回手状态");
 
+        // 打出的还是那张留在手里的同名卡（这里取回同一槽位）。
         hand.slots[0] = Some(HandCard::Hero(card("神0")));
-        let out = place(&mut roster, &mut hand, &pool, &mut deploy, 0, 0, 0);
-        assert!(
-            matches!(out, ClickOutcome::Rejected(_)),
-            "觉醒后不该再转化，实际 {out:?}"
-        );
-        assert!(
-            hand.slots[0].is_some(),
-            "被拒绝时牌不能消失——玩家会以为它被吞了"
-        );
-        assert_eq!(roster.gods[0].merges, 3);
+        let out = place(&mut roster, &mut hand, &pool, &mut deploy, 0, 2, 1);
+        // 账本里已有觉醒标记，重新上阵走的是"既是上阵又叠满"那条：
+        // 返回 `Awakened`（生成金身模型）而不是普通 `Deployed`。
+        let ClickOutcome::Awakened { god, .. } = out else {
+            panic!("觉醒后重新上阵应当成功，实际 {out:?}");
+        };
+        assert!(god.awake, "金身必须跟着英雄，而不是随离场丢失");
+        assert_eq!(god.merges, 3);
+        assert_eq!(god.level, 100 + 5 * 2 + 3 * 8);
+        assert_eq!((god.row, god.col), (2, 1));
     }
 
     /// 合成进度跟着**英雄**走，不跟着阵位走。
     ///
-    /// 这条守的是一个真实存在过的缺陷：撤下时单位被还原成原始卡放回手牌，
-    /// 而进度存在单位上，于是"换个前排位置"等于把攒下的合成白送回去。
-    /// 觉醒要三次合成，这条缺陷会把整条成长线吃掉。
+    /// 右键换位只改 `row/col`（`sale::move_unit`），不动账本。
+    /// 于是"换个前排位置"不该把攒下的合成白送回去。
     #[test]
-    fn 撤下再上阵合成了的进度不丢() {
+    fn 换位后合成了的进度不丢() {
         let (mut roster, mut hand, pool) = fixture(6, 1);
         let mut deploy = Deploy::default();
 
         place(&mut roster, &mut hand, &pool, &mut deploy, 0, 0, 0);
         hand.slots[0] = Some(HandCard::Hero(card("神0")));
         place(&mut roster, &mut hand, &pool, &mut deploy, 0, 0, 0);
+        assert_eq!(roster.gods[0].merges, 1);
+
+        let id = roster.gods[0].id;
         assert_eq!(
-            roster.gods[0].merges, 1,
-            "第 1 张是本体，第 2 张才是第 1 次合成"
+            crate::sale::move_unit(&mut roster, id, (2, 4)),
+            crate::sale::MoveOutcome::Moved {
+                id,
+                from: (0, 0),
+                to: (2, 4),
+                swapped: None
+            }
         );
 
-        // 撤下：**必须先把选中清掉**。`place` 总是带选中，
-        // 带着选中点自己人走的是"把这张牌打给这一格"，会被"该格已有单位"挡住。
-        deploy.selected = None;
-        let out = click_cell(&mut roster, &mut hand, &pool, &mut deploy, 0, 0, ctx());
+        hand.slots[0] = Some(HandCard::Hero(card("神0")));
+        let out = place(&mut roster, &mut hand, &pool, &mut deploy, 0, 0, 0);
         assert!(
-            matches!(out, ClickOutcome::Undeployed(_)),
-            "点自己人应当撤下，实际 {out:?}"
+            matches!(out, ClickOutcome::Merged { .. }),
+            "换位后同名卡仍应合成，实际 {out:?}"
         );
-        assert!(roster.gods.is_empty());
-        assert!(hand.len() == 1, "撤下的牌要回到手里");
-
-        // 换个格子重新上阵：等级与进度都该跟着回来。
-        let out = place(&mut roster, &mut hand, &pool, &mut deploy, 0, 1, 0);
-        let ClickOutcome::Deployed(god) = out else {
-            panic!("应当重新上阵，实际 {out:?}");
-        };
-        // 撤下时攒了 1 次合成；重新打出的这一张继续推进，所以现在是 2 次。
-        // **这是有意的**：那一张牌不能白交，否则"换位置"等于扣一次合成。
-        assert_eq!(god.merges, 2, "账本里的进度必须跟着英雄，且新牌继续推进");
-        assert_eq!(
-            god.level,
-            100 + 5 * 2 + 2 * 8,
-            "上阵等级要点算已攒的合成，否则换位置等于白交牌"
-        );
-        assert!(!god.awake, "2 次合成还没到觉醒点");
+        assert_eq!(roster.gods[0].merges, 2, "账本进度不随阵位改变");
+        assert!(!roster.gods[0].awake, "2 次合成还没到觉醒点");
     }
 
     /// 同名但原型不同（"形态不一致"）不能合成。
@@ -1814,6 +1889,10 @@ mod tests {
             .insert_resource(hand)
             .insert_resource(Deploy::default())
             .insert_resource(Toast::default())
+            // `Deployer` 还带着装备池与属性面板：觉醒回手要脱装、清钉住，
+            // 夹具漏插任何一个都会让整个系统因 Resource 校验失败而静默不跑。
+            .insert_resource(crate::gear::GearPool::from_config(&c))
+            .insert_resource(crate::inspect::Inspector::default())
             // `handle_play_requests` 读棋手来判断"天赋三选一是否还没选完"，
             // 所以夹具里必须有一个棋手——没有它，系统参数校验就会失败，
             // 而那堆报错里不会出现"Pilot"三个字（Bevy 的 Resource 校验只说"不存在"）。

@@ -44,6 +44,7 @@ use crate::data::GameData;
 use crate::deploy::Deploy;
 use crate::forge::Forge;
 use crate::gear::GearPool;
+use crate::inspect::Inspector;
 use crate::pilot::Pilot;
 use crate::run::Session;
 use crate::state::{AppState, BattleLog, BattleSession, TurnPhase};
@@ -131,13 +132,18 @@ pub struct Deployer<'w, 's> {
     pub hand: ResMut<'w, Hand>,
     /// 待放置的槽位。
     pub deploy: ResMut<'w, Deploy>,
+    /// 装备穿戴状态。觉醒回手时英雄离场，穿在他身上的装备必须同时归还。
+    pub gear: ResMut<'w, GearPool>,
+    /// 属性面板。觉醒回手要把钉在这尊神上的面板清掉，
+    /// 否则玩家看着"已离场"的面板按 S，卖的是一个不存在的人。
+    pub insp: ResMut<'w, Inspector>,
     /// 操作反馈。
     pub toast: ResMut<'w, Toast>,
 }
 
 // 为什么 `CardPool` 不在这里（即使撤回手牌要用它）：
 //
-// 上面八样是四个入口**共同**要的。牌池只有 `click_tile` 一条路径需要
+// 上面这十样是四个入口**共同**要的。牌池只有 `click_tile` 一条路径需要
 // （撤下时要按它反查卡面）。放进来的代价不是多一个字段，而是
 // `handle_play_requests` / `auto_deploy` / `hotkey_deploy` 三个系统
 // 凭空多一条"牌池必须存在"的依赖——一处夹具少插资源，这三个系统就静默不跑。

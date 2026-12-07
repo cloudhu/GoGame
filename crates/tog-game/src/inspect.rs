@@ -94,7 +94,10 @@ impl Inspector {
     }
 
     /// 单击：同一目标再点一次取消钉住；不同目标改钉新目标。
-    fn toggle(&mut self, target: Target) {
+    ///
+    /// `pub(crate)` 是因为"点棋盘上的英雄"与"点头顶牌"必须走同一条路：
+    /// 两条各自写一遍的话，面板导通/收起的时机迟早分叉。
+    pub(crate) fn toggle(&mut self, target: Target) {
         if self.pinned == Some(target) {
             // 第二次点同一目标 = 收起。连 hover 一起清：
             // 指针还停在卡上，但玩家已经明确表示"不想看了"。
@@ -109,6 +112,18 @@ impl Inspector {
     /// 面板是否被钉住（标题上打标记用）。
     fn is_pinned(&self) -> bool {
         self.pinned.is_some()
+    }
+
+    /// 当前钉住的目标。出售快捷键读它来决定卖谁——
+    /// 玩家点头顶牌钉住的是同一份数据，不会出现"面板显示 A、S 卖掉 B"。
+    pub(crate) fn selected_target(&self) -> Option<Target> {
+        self.pinned
+    }
+
+    /// 目标离场后清空钉住，避免面板停在一尊"已经不在场上"的英雄上。
+    pub(crate) fn clear_target(&mut self) {
+        self.pinned = None;
+        self.hover = None;
     }
 }
 
