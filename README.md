@@ -364,6 +364,7 @@ TOG_DEBUG_INPUT=1                # 叠加输入层诊断：每次点击的 count
 `menu_main`（首页四项，`读取存档` 明确灰掉，底部两行说明键位）、
 `menu_settings`（设置页：音效 开 · 主音量 60% · 战斗倍速 4× · 显示模式 窗口）、
 `battle_elements`（木系角色打出绿色叶片粒子 + 伤害飘字）、
+`reaction_battle`（实战中段：木系叶片粒子落在都头巡骑身上、三个飘字 `-48.7 / -34.8 / -30.2` 分属三次命中，顶栏右侧进度条同时可见）、
 `roadmap`（顶栏右侧 `第 2/15 站 · 幕一 · 位次 2/5` + 三幕 15 节点）。
 `settle_reward` / `settle_map` 用 `run.bat 3 → a / b` 一键重拍，
 `menu_main` / `menu_settings` 用 `run.bat 3 → e / f`。
