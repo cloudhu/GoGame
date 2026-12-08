@@ -36,6 +36,7 @@ pub mod equipment;
 pub mod factions;
 pub mod grades;
 pub mod meta;
+pub mod narrative;
 pub mod party;
 pub mod pilot;
 pub mod rooms;
@@ -78,6 +79,8 @@ pub struct Config {
     pub shop: shop::ShopFile,
     /// 音效：音量、开关、节流窗口。
     pub audio: audio::AudioFile,
+    /// 序章逐字字幕：文案与节奏。
+    pub narrative: narrative::NarrativeFile,
 }
 
 /// 配置错误。
@@ -132,6 +135,7 @@ impl Config {
             pilot: read_ron(dir, "pilot.ron")?,
             shop: read_ron(dir, "shop.ron")?,
             audio: read_ron(dir, "audio.ron")?,
+            narrative: read_ron(dir, "narrative.ron")?,
         })
     }
 
@@ -233,6 +237,7 @@ impl Config {
         self.check_pilot()?;
         self.check_shop()?;
         self.check_audio()?;
+        self.check_narrative()?;
         Ok(())
     }
 
@@ -2146,6 +2151,22 @@ impl Config {
     ///
     /// 越界不会立刻听出问题（`clamp` 会兜住），但"配置写 1.5 实际听 1.0"
     /// 会让下一次调音量的人以为自己没改上——这类"改了没反应"最难查。
+    /// 序章自检：卡表不能空、节奏参数不能为 0 或负。
+    ///
+    /// 空卡表在没有加载期断言时会变成"黑屏等按键"——玩家以为游戏卡住，
+    /// 而日志里什么都不会写。这类失效比崩溃更难查，所以挡在加载期。
+    fn check_narrative(&self) -> Result<(), ConfigError> {
+        if !self.narrative.is_valid() {
+            return Err(ConfigError::Validation(format!(
+                "narrative.ron 非法：需要 schema_version=1、char_interval>0、\
+                 card_hold/end_hold≥0、至少一张非空卡（当前 {} 张，间隔 {}）",
+                self.narrative.cards.len(),
+                self.narrative.char_interval
+            )));
+        }
+        Ok(())
+    }
+
     fn check_audio(&self) -> Result<(), ConfigError> {
         if !self.audio.is_valid() {
             return Err(ConfigError::Validation(format!(

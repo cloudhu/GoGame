@@ -280,6 +280,14 @@ fn skip_menu_for_script(mut next: ResMut<NextState<AppState>>) {
     if route_now() == MenuRoute::Skip {
         println!("▶ TOG_SIM_INPUT：跳过主菜单（脚本按帧推进，等不了）");
         next.set(AppState::Ready);
+        return;
+    }
+    // 截图用：直接落在序章，且**不**走自动跳过。
+    // `TOG_CAPTURE` 只能拍一张，靠"启动后第 2 秒正好点过新游戏"去撞帧
+    // 等于没验——序章的字幕到底逐不逐字，只有稳定停在第 N 秒才能回答。
+    if std::env::var("TOG_INTRO").is_ok() {
+        println!("▶ TOG_INTRO：跳过主菜单，停在序章打字");
+        next.set(AppState::Intro);
     }
 }
 
@@ -770,11 +778,16 @@ fn arrow_button() -> (Node, BackgroundColor, BorderColor, Pickable) {
     )
 }
 
-/// 点「新游戏」。
+/// 点「新游戏」→ 进序章，不再直接开局。
 ///
-/// 重置走 `start_first_room`——与结束态的 `R` 是**同一个函数**。
-/// 两个入口各自实现一份"清空清单"的话，迟早出现"点新游戏"和"按 R"
-/// 起手不一样，而玩家只会觉得其中一个坏了。
+/// 初始化（`start_first_room`）挪到序章的"任一 eligible 键"之后：
+/// 玩家在片头按 ESC 退回主页时，不该已经有一局被初始化过——
+/// 虽然退回主页再点一次会重来，但那意味着"看一眼片头"和"开了两局"
+/// 在同一段操作里发生，日志会分不清。
+///
+/// 自动路径例外：`TOG_AUTOPLAY` / `TOG_SIM_INPUT` 按帧推进，停在片头等
+/// 按键会立刻超时。这两条路径直接落到整备，与它们在 `skip_menu_for_script`
+/// 里跳过主菜单是同一个理由。
 fn click_new_game(
     _: On<PointerClick>,
     mut commands: Commands,
@@ -785,12 +798,33 @@ fn click_new_game(
     mut sfx: ResMut<SfxQueue>,
 ) {
     sfx.push(Sfx::Click);
-    start_first_room(&mut table, &data, &mut commands, &roots, &mut next);
-    println!(
-        "▶ 新游戏：从第一局初始默认值开始（棋手 {} · 起手 Lv{}）",
-        table.pilot.name(&data.config),
-        table.session.run.level()
-    );
+    request_new_game(&data, &mut table, &roots, &mut commands, &mut next, "按钮");
+}
+
+/// 「开始一局」的唯一去向，供按钮 / 键盘 / 自动三条入口共用。
+///
+/// 三条入口各写一遍分支的话，"自动路径跳过片头"这条规则迟早只改到其中一处——
+/// 症状是脚本跑得好好的，人工按空格却卡在片头。判据只有一份，写在这里。
+fn request_new_game(
+    data: &GameData,
+    table: &mut Table,
+    roots: &Query<Entity, With<GodRoot>>,
+    commands: &mut Commands,
+    next: &mut NextState<AppState>,
+    via: &str,
+) {
+    // 自动路径按帧推进，停在片头等按键必然超时；这两条直接开局。
+    if route_now() == MenuRoute::Skip || crate::flags::get().autoplay {
+        start_first_room(table, data, commands, roots, next);
+        println!(
+            "▶ 新游戏（{via} · 自动跳过序章）：棋手 {} · 起手 Lv{}",
+            table.pilot.name(&data.config),
+            table.session.run.level()
+        );
+        return;
+    }
+    next.set(AppState::Intro);
+    println!("▶ 新游戏（{via}）：先放序章，播完按任意键开局");
 }
 
 /// 点「读取存档」：说清为什么不行。
@@ -904,8 +938,7 @@ fn menu_keys(
     if !keys.just_pressed(KeyCode::Space) && !keys.just_pressed(KeyCode::Enter) {
         return;
     }
-    start_first_room(&mut table, &data, &mut commands, &roots, &mut next);
-    println!("▶ 新游戏（键盘）：从第一局初始默认值开始");
+    request_new_game(&data, &mut table, &roots, &mut commands, &mut next, "键盘");
 }
 
 /// `TOG_AUTOPLAY`：在菜单上停 1 秒，然后**按下那个按钮**。
@@ -933,8 +966,14 @@ fn auto_press_new_game(
     if !timer.0.tick(time.delta()).just_finished() {
         return;
     }
-    start_first_room(&mut table, &data, &mut commands, &roots, &mut next);
-    println!("▶ TOG_AUTOPLAY：在主菜单上自动按下「新游戏」");
+    request_new_game(
+        &data,
+        &mut table,
+        &roots,
+        &mut commands,
+        &mut next,
+        "TOG_AUTOPLAY",
+    );
 }
 
 /// 按状态与页同步菜单显隐。

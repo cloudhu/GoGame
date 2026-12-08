@@ -14,7 +14,7 @@ fn config() -> Config {
 }
 
 #[test]
-fn 全部十个文件都能加载() {
+fn 全部配置文件都能加载() {
     let c = config();
     assert_eq!(c.grades.schema_version, 1);
     // v2：新增 prototypes（六原型向量 + 伤害类型）。旧配置读不进新代码，
@@ -41,6 +41,10 @@ fn 全部十个文件都能加载() {
     assert_eq!(c.meta.schema_version, 1);
     assert_eq!(c.pilot.schema_version, 1);
     assert_eq!(c.shop.schema_version, 1);
+    assert_eq!(c.audio.schema_version, 1);
+    assert_eq!(c.narrative.schema_version, 1);
+    // 序章卡表不能空：空表在运行时是"黑屏等按键"，不是"跳过片头"。
+    assert_eq!(c.narrative.cards.len(), 5);
 }
 
 #[test]

@@ -955,6 +955,7 @@ fn refresh_hud(
         // 菜单全屏盖住 HUD，玩家看不到这几行——但 `probe_ui` 与截图会读，
         // 所以给一个诚实的值，而不是让它显示上一帧的"整备"。
         AppState::Menu => "未开局",
+        AppState::Intro => "序章",
         AppState::Ready => "整备",
         AppState::Battle => match phase.as_ref().map(|p| *p.get()) {
             Some(TurnPhase::Intro) => "交战 · 布阵",
@@ -1067,6 +1068,9 @@ fn refresh_hud(
     let hint = match state.get() {
         // 空串而不是"点新游戏"：那句话说在菜单上，菜单自己有按钮。
         AppState::Menu => String::new(),
+        // 序章自己的面板会写"按任意键"：这里重复一遍就变成两处真值，
+        // 改一处漏一处。HUD 在片头期间被全屏面板盖住，本来也看不见。
+        AppState::Intro => String::new(),
         // 空棋盘是第一分钟唯一会卡住人的状态，提示必须回答"下一步点哪里"，
         // 而不是先罗列全部按键。
         AppState::Ready if roster.gods.is_empty() => format!(
@@ -1180,6 +1184,7 @@ fn refresh_hud(
     //    空阵容的提示在点击时给（那时玩家才需要被教），按钮上只保留事实。
     let battle = match state.get() {
         AppState::Menu => "未开局".to_string(),
+        AppState::Intro => "序章".to_string(),
         AppState::Ready if roster.gods.is_empty() => "开战 · 空阵容".to_string(),
         AppState::Ready => format!("开战 · {}/{}", roster.gods.len(), roster.capacity),
         AppState::Battle => "交战中…".to_string(),

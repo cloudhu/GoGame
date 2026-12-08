@@ -43,6 +43,7 @@ mod gear_ui;
 mod hud;
 mod input_sim;
 mod inspect;
+mod intro;
 mod menu;
 mod pilot;
 mod route;
@@ -142,6 +143,9 @@ fn main() -> AppExit {
             // 顺序反了的话，读的是一个还不存在的资源（Bevy 会跳过整个系统，
             // 于是菜单永远不显示——而它不会报错）。
             menu::MenuPlugin,
+            // 序章：夹在主菜单与整备之间。排在 menu 之后是因为两者都可能
+            // 在同一帧写 NextState，而 menu 的按钮 observer 要先决定去哪。
+            intro::IntroPlugin,
             HudPlugin,
             inspect::InspectPlugin,
             CardPlugin,
@@ -151,13 +155,13 @@ fn main() -> AppExit {
             // 装备的鼠标交互排在 `GearPlugin` 之后：它只读写 `GearPool` 与
             // `GearDrag`，不参与装配；注册顺序在这里只影响可读性。
             gear_ui::GearUiPlugin,
+        ))
+        // 插件元组上限 16 个，多出来的单独挂一批。顺序仍是运行期注册顺序。
+        .add_plugins((
             // 铸造台排在装备之后：它写 `GearPool`，而 `GearPlugin` 的
             // `auto_equip` 排在同一帧的 `SimSet::Equip`——顺序由 `SimSet` 决定，
             // 插件注册先后不影响。放在这里只是为了读起来"先有装备、再谈铸造"。
             ForgePlugin,
-        ))
-        // 插件元组上限 16 个，多出来的单独挂一批。顺序仍是运行期注册顺序。
-        .add_plugins((
             // 单位牌与特效都只画"场上有什么"，不参与任何推进判定，
             // 所以挪到这批不影响别的插件。两者的先后仍然固定：
             // 它们都在 Update 末尾写 UI / 3D 变换，顺序不定的话

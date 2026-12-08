@@ -22,6 +22,7 @@
 //! | 现在在哪 | ESC 去哪 |
 //! |---|---|
 //! | 主菜单 · 设置页 | 主菜单主页 |
+//! | 序章 | 主菜单（片头还没开局，退回去不丢东西） |
 //! | 整备期 · 商店面板开着 | 关掉面板（局不变） |
 //! | 结束态 | 主菜单（这一局已经完了） |
 //! | 其余 | 根，无动作 |
@@ -42,6 +43,8 @@ pub(crate) enum BackLayer {
     Shop,
     /// 结束态 → 主菜单。
     RunOver,
+    /// 序章 → 主菜单（尚未开局，退回去没有损失）。
+    Intro,
     /// 已经在根上，无动作。
     Root,
 }
@@ -61,6 +64,7 @@ pub(crate) fn back_layer(state: AppState, page: MenuPage, shop_open: bool) -> Ba
             MenuPage::Settings => BackLayer::MenuSettings,
             MenuPage::Main => BackLayer::Root,
         },
+        AppState::Intro => BackLayer::Intro,
         AppState::Ready if shop_open => BackLayer::Shop,
         AppState::RunOver => BackLayer::RunOver,
         _ => BackLayer::Root,
@@ -107,6 +111,12 @@ fn esc_back(
         }
         BackLayer::RunOver => {
             println!("▶ 返回主菜单（ESC · 本局已结束）");
+            next.set(AppState::Menu);
+            sfx.push(Sfx::Click);
+        }
+        BackLayer::Intro => {
+            // 片头按 ESC 不会与 intro_input 的"任意键"抢：那边排除了 ESC。
+            println!("▶ 返回主菜单（ESC · 序章）");
             next.set(AppState::Menu);
             sfx.push(Sfx::Click);
         }
@@ -160,6 +170,15 @@ mod tests {
                 "{state:?} 的上一级是根"
             );
         }
+    }
+
+    /// 序章还没开局，ESC 退出去没有损失，所以允许退。
+    #[test]
+    fn 序章退回主菜单() {
+        assert_eq!(
+            back_layer(AppState::Intro, MenuPage::Main, false),
+            BackLayer::Intro
+        );
     }
 
     /// 战斗里即使 `shop.open` 还是真（`OnEnter` 的清理没跑到），也不认它。
