@@ -282,14 +282,15 @@ pub fn check_curve(curve: &[u32]) -> Result<(), PilotError> {
 mod tests {
     use super::*;
 
-    /// `docs/16 §1.2` 的需求表。单测用它，不读配置——
+    /// 策划案 §3.1 的需求表（`docs/29 §1`）。单测用它，不读配置——
     /// 读配置的单测会在配置改坏时"一起坏"，失去独立对照的意义。
-    const CURVE: [u32; 6] = [4, 6, 9, 13, 18, 0];
+    const CURVE: [u32; 6] = [7, 13, 17, 23, 27, 0];
 
+    /// 每回合 1 点自然经验的纯推进（忽略拍卖回合的 +3）。
     fn progress_after_waves(waves: u32) -> PilotProgress {
         let mut p = PilotProgress::new();
         for _ in 0..waves {
-            p.add_xp(2, &CURVE);
+            p.add_xp(1, &CURVE);
         }
         p
     }
@@ -297,49 +298,51 @@ mod tests {
     #[test]
     fn 曲线自检接受设计表并拒绝三处坏值() {
         assert_eq!(check_curve(&CURVE), Ok(()));
-        assert_eq!(check_curve(&[4, 6, 9]), Err(PilotError::ShortCurve(3)));
+        assert_eq!(check_curve(&[7, 13, 17]), Err(PilotError::ShortCurve(3)));
         assert_eq!(
-            check_curve(&[4, 0, 9, 13, 18, 0]),
+            check_curve(&[7, 0, 17, 23, 27, 0]),
             Err(PilotError::BadCurve { level: 2 })
         );
         // 需求下坡：后期比前期便宜，等于"越升越快"
         assert_eq!(
-            check_curve(&[4, 6, 5, 13, 18, 0]),
+            check_curve(&[7, 13, 11, 23, 27, 0]),
             Err(PilotError::BadCurve { level: 3 })
         );
         // 满级还留着需求：会出现"Lv6 之后还能升"的鬼故事
         assert_eq!(
-            check_curve(&[4, 6, 9, 13, 18, 5]),
+            check_curve(&[7, 13, 17, 23, 27, 5]),
             Err(PilotError::BadCurve { level: 6 })
         );
     }
 
     #[test]
-    fn 纯推进到满级需要二十五波() {
-        // 累计需求 50，每波 +2 → 25 波。这是"Lv6 纯推进不可达"的全部依据：
-        // 18 波的下限局只有 36 经验，差 14 点，必须花钱。
-        assert_eq!(progress_after_waves(24).level(), 5);
-        assert_eq!(progress_after_waves(25).level(), 6);
-        assert_eq!(progress_after_waves(24).xp_total(&CURVE), 48);
+    fn 纯自然经验到满级要八十七回合() {
+        // 累计需求 87，每回合 +1 → 87 回合。这是"自然经验只是保底"的全部依据：
+        // 一局只有 22 波，纯自然连 Lv4（37）都够不到，剩下的必须靠体力买。
+        assert_eq!(progress_after_waves(86).level(), 5);
+        assert_eq!(progress_after_waves(87).level(), 6);
+        assert_eq!(progress_after_waves(86).xp_total(&CURVE), 86);
     }
 
     #[test]
     fn 各阶段到达波次与设计表一致() {
-        // docs/16 §1.2 的"纯推进到达"列：2 / 5 / 10 / 16 / 25
+        // 累计 7 / 20 / 37 / 60 / 87，每回合 +1 → 7 / 20 / 37 / 60 / 87 回合。
         for (waves, want) in [
-            (2, 2),
-            (4, 2),
-            (5, 3),
-            (9, 3),
-            (10, 4),
-            (15, 4),
-            (16, 5),
-            (25, 6),
+            (6, 1),
+            (7, 2),
+            (19, 2),
+            (20, 3),
+            (36, 3),
+            (37, 4),
+            (59, 4),
+            (60, 5),
+            (86, 5),
+            (87, 6),
         ] {
             assert_eq!(
                 progress_after_waves(waves).level(),
                 want,
-                "{waves} 波时应到 Lv{want}"
+                "{waves} 回合时应到 Lv{want}"
             );
         }
     }
@@ -347,14 +350,14 @@ mod tests {
     #[test]
     fn 一次加满经验会连升并逐级报事件() {
         let mut p = PilotProgress::new();
-        let ups = p.add_xp(10, &CURVE);
-        // 4 → Lv2 余 6；6 → Lv3 余 0
+        // 7 + 13 = 20，恰好两级
+        let ups = p.add_xp(20, &CURVE);
         assert_eq!(
             ups,
             vec![
                 LevelUp {
                     level: 2,
-                    overflow: 6
+                    overflow: 13
                 },
                 LevelUp {
                     level: 3,
@@ -363,12 +366,36 @@ mod tests {
             ]
         );
         assert_eq!(p.level(), 3);
-        assert_eq!(p.remaining(&CURVE), Some(9));
+        assert_eq!(p.remaining(&CURVE), Some(17));
+    }
+
+    /// 升级后**保留**溢出，不把它扔掉。
+    ///
+    /// # 这条与策划案的 §5.2 有一处刻意的差异
+    ///
+    /// 策划案 §5.2 的伪代码里写了 `XPcarry = 0`（升级后清零），
+    /// 但同一份文档的 E8 又要求"一次大额经验按 `while` 连锁升两级"——
+    /// 清零之后连升就不可能发生，两条自相矛盾。
+    ///
+    /// 这里选"保留"，因为它是补齐制能成立的前提：自然经验白送的那几点
+    /// 会攒进当前等级，于是"还差 1 点"时升级只要 1 点体力。
+    /// 若升级时把溢出丢掉，玩家会看到"多出来的经验凭空消失"，
+    /// 而 §7.2 那条"拍卖白送的 3 点产生真实的省能量价值"也就没了。
+    /// 溢出作废只适用于**购买**（补齐制不会多付），不适用于自然结算。
+    #[test]
+    fn 升级后溢出结转到下一级而不是被丢掉() {
+        let mut p = PilotProgress::new();
+        // 10 点：7 点升到 Lv2，剩 3 点进下一级的进度条
+        let ups = p.add_xp(10, &CURVE);
+        assert_eq!(ups.len(), 1);
+        assert_eq!(p.level(), 2);
+        assert_eq!(p.xp(), 3, "溢出应结转，而不是清零");
+        assert_eq!(p.remaining(&CURVE), Some(10), "Lv2→3 还差 13-3=10");
     }
 
     #[test]
     fn 满级后经验被丢弃且不再升级() {
-        let mut p = progress_after_waves(25);
+        let mut p = progress_after_waves(87);
         assert!(p.is_max());
         assert_eq!(p.remaining(&CURVE), None);
         let ups = p.add_xp(999, &CURVE);

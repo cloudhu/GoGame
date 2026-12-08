@@ -39,7 +39,11 @@ fn 全部配置文件都能加载() {
     //     任何按"30 尊 / 每行 6 尊 / 全表 (原型,战技) 唯一"写死的数字全部失效。
     assert_eq!(c.factions.schema_version, 4);
     assert_eq!(c.meta.schema_version, 1);
-    assert_eq!(c.pilot.schema_version, 1);
+    // v2（2026-12-08）：`xp_per_wave` 换成 `natural` 四元组（第 1 回合 / 战斗 /
+    //     拍卖 / 拍卖时点表）。破坏性变更：旧配置缺 `natural`，读不进新代码。
+    //     同时 economy 的 `xp_cost`/`xp_per_buy` 换成 `xp_per_energy`
+    //     （补齐制，没有固定档）——但那仍是 economy 的 v2，字段集变了而已。
+    assert_eq!(c.pilot.schema_version, 2);
     assert_eq!(c.shop.schema_version, 1);
     assert_eq!(c.audio.schema_version, 1);
     assert_eq!(c.narrative.schema_version, 1);
@@ -446,7 +450,13 @@ fn 整备动作单价与体力段一致() {
 
     assert_eq!(cost("buy"), st.card_cost as u8, "买牌价不一致");
     assert_eq!(cost("reroll"), st.reroll_cost as u8, "刷新价不一致");
-    assert_eq!(cost("buy_xp"), st.xp_cost as u8, "买经验价不一致");
+    // 买棋手经验**刻意不在这张表里**：补齐制下它没有固定单价，
+    // 价格 = 本级缺口 × xp_per_energy。列一条 `cost: 2` 就是第二份真值，
+    // 而症状是"动作表写 2、按钮写 13"。见 docs/29 §3。
+    assert!(
+        !c.rooms.prep.actions.iter().any(|a| a.id == "buy_xp"),
+        "买经验不该有固定单价：它是补齐制，价格由等级缺口决定"
+    );
 
     // 一回合的恢复量必须是**整数张牌**。
     //
@@ -733,42 +743,75 @@ fn 每个原型的输出腿为正且没有装饰属性() {
     }
 }
 
-/// 纯推进的到达波次必须与 `docs/16 §1.2` 一致。
+/// 自然经验的三条规则必须与策划案一致，且**纯自然到不了满级**。
 ///
 /// 这条与 `tog-sim pilot` 的对账段是同一件事，但作用不同：
-/// 模拟器要人记得去跑，CI 每次都跑。若有人把 `xp_to_next` 或 `xp_per_wave`
-/// 改了一位，那张"到达波次"表会集体失效——而那张表是
-/// "Lv6 纯推进不可达"这条设计的**全部**证据。
+/// 模拟器要人记得去跑，CI 每次都跑。若有人把 `xp_to_next` 或 `natural`
+/// 改了一位，整条节奏会集体失效——而"自然经验只是保底、其余必须靠体力"
+/// 是这套系统唯一的**证据链**。
+///
+/// 老版本这条钉的是"27 波纯推进刚好够 Lv6"。现在反过来：纯自然
+/// **必须到不了**，否则"买等级还是买牌"这个决策就不存在了。
 #[test]
-fn 棋手纯推进的到达波次与设计表一致() {
+fn 自然经验按回合规则发放且到不了满级() {
     use std::collections::BTreeMap;
     use tog_core::pilot::PilotProgress;
 
     let c = config();
+    let n = &c.pilot.natural;
     let curve: Vec<u32> = c.pilot.levels.iter().map(|l| l.xp_to_next).collect();
+
+    // ── 规则本身 ──
+    assert_eq!(n.for_round(0), 0, "漏传回合号时按第 1 回合处理：宁可少发");
+    assert_eq!(
+        n.for_round(1),
+        0,
+        "第 1 回合不发经验：开局必须是 Lv1 / 0 经验"
+    );
+    assert_eq!(n.for_round(2), n.battle, "普通回合发战斗经验");
+    for &r in &n.auction_rounds {
+        assert_eq!(
+            n.for_round(r),
+            n.auction,
+            "第 {r} 回合是拍卖回合，应只发 {}（不是 {}+{}）",
+            n.auction,
+            n.battle,
+            n.auction
+        );
+    }
+    // 拍卖回合与普通回合的差必须真的存在，否则"拍卖前别乱升级"这句运营
+    // 知识就没有依据。取一个肯定不在表里的回合来对照。
+    assert!(n.for_round(3) < n.for_round(4), "拍卖回合必须比普通回合多");
+
+    // ── 纯自然的到达波次（策划案附录 A：拍卖 4/8/12）──
     let mut p = PilotProgress::new();
     let mut reached: BTreeMap<u8, u32> = BTreeMap::new();
-    for wave in 1..=30u32 {
-        for up in p.add_xp(c.pilot.xp_per_wave, &curve) {
+    for wave in 1..=40u32 {
+        let round = u8::try_from(wave).unwrap_or(u8::MAX);
+        for up in p.add_xp(n.for_round(round), &curve) {
             reached.entry(up.level).or_insert(wave);
         }
     }
-    assert_eq!(reached.get(&2), Some(&2), "Lv2 应落在第 2 波");
-    assert_eq!(reached.get(&3), Some(&5), "Lv3 应落在第 5 波");
-    assert_eq!(reached.get(&4), Some(&10), "Lv4 应落在第 10 波");
-    assert_eq!(reached.get(&5), Some(&16), "Lv5 应落在第 16 波");
-    assert_eq!(reached.get(&6), Some(&25), "Lv6 应落在第 25 波");
+    assert_eq!(reached.get(&2), Some(&6), "Lv2 应落在第 6 波（附录 A）");
+    assert_eq!(reached.get(&3), Some(&15), "Lv3 应落在第 15 波（附录 A）");
+    // Lv4 起附录按三次拍卖算，本作配了五次，实测必然更早——
+    // 所以这里不钉具体波次，只钉"到得了、而且比附录早"。
+    assert!(
+        reached.get(&4).is_some_and(|w| *w < 32),
+        "本作五次拍卖，Lv4 应早于附录的 R32，实际 {:?}",
+        reached.get(&4)
+    );
 
-    // 三档局长的分界：22 波差 6 点（3 次购买 = 2 张牌），27 波白送。
-    assert_eq!(c.pilot.xp_cumulative_to(6), 50);
+    // ── 累计 87，且纯自然填不满 ──
+    assert_eq!(c.pilot.xp_cumulative_to(6), 87, "曲线合计应为 87");
+    let natural_22: u32 = (1..=22).map(|w| n.for_round(w)).sum();
     assert!(
-        c.pilot.xp_per_wave * 22 < 50,
-        "22 波纯推进若已够满级，'中位局要花 2 张牌'这个标价就不成立了"
+        natural_22 < 87,
+        "22 波纯自然就有 {natural_22} 点，已够满级：买等级这条决策不存在了"
     );
-    assert!(
-        c.pilot.xp_per_wave * 27 >= 50,
-        "27 波纯推进若到不了满级，上限局也失去了'刚好够'的含义"
-    );
+    // 反过来也要成立：自然经验不能少到"连 Lv2 都到不了"，
+    // 否则整条轨变成装饰品。
+    assert!(natural_22 >= 20, "22 波纯自然只有 {natural_22} 点，太少");
 }
 
 /// 四个主动技的次数必须与 `docs/16 §3` 逐条一致。
@@ -2264,7 +2307,11 @@ fn 天赋实装盘点是可对账的常数() {
             .filter(|t| t.tier == tier && t.status == TalentStatus::Live)
             .count()
     };
-    assert_eq!(live(TalentTier::Silver), 10, "银档 10 条应全部实装");
+    assert_eq!(
+        live(TalentTier::Silver),
+        11,
+        "银档 11 条应全部实装（2026-12-08 新增「勤学」，见 docs/29 §7）"
+    );
     assert_eq!(
         live(TalentTier::Gold),
         2,

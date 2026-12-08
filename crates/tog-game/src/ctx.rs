@@ -104,6 +104,12 @@ pub struct Table<'w> {
     pub forge: ResMut<'w, Forge>,
     /// 棋手等级与天赋。
     pub pilot: ResMut<'w, Pilot>,
+    /// 敌方棋手的经验账本（等级 / 同名卡 / 已觉醒）。
+    ///
+    /// 与 `pilot` 并列而不是塞进它：两者走同一条曲线，但一个是玩家的
+    /// **投资**（花体力买、选天赋），一个是对手的**过程**（自动攒、自动抽）。
+    /// 合成一个结构会让"重开时清哪一半"变成一个要读代码才能回答的问题。
+    pub enemy_pilot: ResMut<'w, crate::enemy_pilot::EnemyPilot>,
     /// 待放置的手牌槽位。
     pub deploy: ResMut<'w, Deploy>,
     /// 牌池。只读，但它是"重开时要按它重建起手"的一部分，

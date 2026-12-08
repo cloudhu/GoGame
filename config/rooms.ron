@@ -156,7 +156,10 @@
         actions: [
             (id: "buy",        cost: 3, note: "买 1 张牌"),
             (id: "reroll",     cost: 1, note: "刷新商店"),
-            (id: "buy_xp",     cost: 2, note: "买 2 点棋手经验"),
+            // 买棋手经验**没有固定单价**：它是补齐制（一次付清本级缺口，
+            // 价格 = 缺口 × economy.stamina.xp_per_energy）。所以这里不列条目——
+            // 列一个 `cost: 2` 就是在同一个价格上写第二份真值，
+            // 而症状是"动作表写 2、按钮写 13"。见 docs/29 §3。
             (id: "move",       cost: 1, note: "移动 1 个单位（待 P1）"),
             (id: "forge_dir",  cost: 1, note: "指定淬炼方向，无备战词条则不可选"),
             (id: "tier_up",    cost: 1, note: "装备升阶 T→T+1，另花淬炼石"),

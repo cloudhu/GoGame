@@ -79,6 +79,12 @@ impl Plugin for HudPlugin {
                     refresh_talent_panel
                         .after(refresh_hud)
                         .run_if(resource_changed::<crate::pilot::Pilot>),
+                    // 三选一挂起时，商店与天赋册都必须收起：三块面板都在
+                    // 屏幕中央，叠在一起谁都读不全（商店货架压天赋标题）。
+                    // 排在上面那条之后：升级那一刻面板先摆出来，再收别人。
+                    close_panels_for_talent
+                        .after(refresh_talent_panel)
+                        .run_if(resource_changed::<crate::pilot::Pilot>),
                     pick_talent_keys
                         .after(refresh_talent_panel)
                         .in_set(crate::state::SimSet::Input),
@@ -292,6 +298,36 @@ fn setup_talent_panel(mut commands: Commands) {
                 }
             });
         });
+}
+
+/// 三选一挂起时收起商店与天赋册。
+///
+/// # 为什么必须互斥，而不是把面板挪开
+///
+/// 三选一面板在屏幕正中（540 宽）、商店在屏幕上方（`top: 9%`）、天赋册
+/// 在正中（560 宽）——三块抢的是同一片区域。把其中一块往下挪，它仍然
+/// 会与另一块相交，而"哪块在上面"取决于 spawn 顺序，那是玩家读不出来、
+/// 我们也说不清的一件事。
+///
+/// 规则简单到可以一句话说完：**同一时刻只开一块**。
+fn close_panels_for_talent(
+    pilot: Res<crate::pilot::Pilot>,
+    mut shop: ResMut<crate::cards::Shop>,
+    mut book: Query<&mut Node, With<crate::cards::PilotBookRoot>>,
+) {
+    if !pilot.has_pending_talent() {
+        return;
+    }
+    if shop.open {
+        shop.open = false;
+        println!("▶ 商店：收起（天赋三选一挂起）");
+    }
+    for mut node in &mut book {
+        if node.display != Display::None {
+            node.display = Display::None;
+            println!("▶ 天赋册：收起（天赋三选一挂起）");
+        }
+    }
 }
 
 /// 有待选天赋就显示面板，选完就收起。
@@ -1110,7 +1146,7 @@ fn refresh_hud(
         |g| {
             (
                 format!("{}（{}系）", g.name, g.pantheon.name),
-                god_card(g, rules, &gear),
+                god_card(g, rules),
             )
         },
     );
@@ -1227,15 +1263,44 @@ fn refresh_hud(
                     }
                     // 具名阵容：这三个名字就是棋盘上悬浮可查的三尊。
                     // 不写"敌兵 1/2/3"——玩家要能对着名字规划站位与相克。
+                    //
+                    // `★` 只标**合成觉醒**（`awake_from_merge`），不标 BOSS：
+                    // BOSS 的金身是这一房的身份，不影响属性；合成来的金身
+                    // 真的乘了 `awake_pv_mult`。两者混成一个星号，玩家会以为
+                    // "打 BOSS 那一波敌人更硬"，而它其实只是换了个名字。
                     if !enemy_preview.units.is_empty() {
                         let lineup = enemy_preview
                             .units
                             .iter()
-                            .map(|u| format!("{} Lv{}", u.name, u.level))
+                            .map(|u| {
+                                let star = if u.awake_from_merge { "★" } else { "" };
+                                let merge = if u.merges > 0 {
+                                    format!(" 合{}", u.merges)
+                                } else {
+                                    String::new()
+                                };
+                                format!("{}{star} Lv{}{merge}", u.name, u.level)
+                            })
                             .collect::<Vec<_>>()
                             .join(" · ");
                         t.push('\n');
                         t.push_str(&lineup);
+                    }
+                    // 敌方棋手必须露脸：只报"敌 300"而不报他几级、出了什么牌，
+                    // 玩家会把 AI 的成长读成"关卡暗改数值"。这两行是明账。
+                    //
+                    // 摘要里带"已买 N 体力 · 合成 N 次"：对面和玩家用的是
+                    // 同一套经验系统，玩家该能看见它也在攒、也在合。
+                    t.push('\n');
+                    t.push_str(&format!(
+                        "敌棋手 {} +{}% · {}",
+                        enemy_preview.ai_summary,
+                        enemy_preview.ai_power_pct,
+                        crate::enemy_ai::situation_name(enemy_preview.ai_situation)
+                    ));
+                    if !enemy_preview.ai_cards.is_empty() {
+                        t.push('\n');
+                        t.push_str(&format!("敌牌 {}", enemy_preview.ai_cards.join("·")));
                     }
                     t
                 })
@@ -1274,11 +1339,16 @@ fn pad_display(s: &str, width: usize) -> String {
 
 /// 选中神祇的详情卡。数字与档位名全部来自配置，这里只排版。
 ///
-/// `gear` 是 `&GearPool` 而不是 `Option<&GearPool>`：装备池在 `Startup` 里
-/// 无条件插入（`gear.rs::init_pool`），`refresh_hud` 只可能在它之后跑。
-/// 原来写成 `Option` 是为了"没有装备池也能显示"，代价是**装配真的漏了**
-/// 的时候症状变成"面板上少一块"，而不是启动就失败——那不是容错，是把错误藏起来。
-fn god_card(g: &GodEntry, rules: &Rules, gear: &GearPool) -> String {
+/// # 装备那一块搬走了（2026-12-08）
+///
+/// 这张卡原来有一行「装备 2 / 破军（战士件·适配）/ …」。现在装备槽是
+/// 紧挨着这张卡右边的一块浮层（`inspect::GearDockRoot`）：那里能点、能拖、
+/// 能双击卸下，而这里只能读。同一份信息写两遍，读的那份会让人以为
+/// 它也能点。
+///
+/// 顺带把这张卡压矮了约 50px——它和战报在同一列里，卡片一高，
+/// 战报就被顶到棋盘下缘。
+fn god_card(g: &GodEntry, rules: &Rules) -> String {
     let next = rules
         .grades
         .tiers()
@@ -1289,37 +1359,8 @@ fn god_card(g: &GodEntry, rules: &Rules, gear: &GearPool) -> String {
         || "已至上限".to_string(),
         |lv| format!("距下一质变还差 {} 级", lv - g.level),
     );
-    // 装备块：列出了几件、分别是什么、以及"这件本来是给谁的"。
-    //
-    // 最后一项是这一版最要紧的提示。装备穿错原型不会报错——白值里不相关的
-    // 那一半只是安静地归零（`gear.rs` 的「物理件给法师不涨法强」）——
-    // 而"安静地没用"正是玩家最难自己发现的那类错误。
-    let gear_block = {
-        let worn = gear.worn_on(g.id);
-        if worn.is_empty() {
-            "装备    —（G 穿一件）".to_string()
-        } else {
-            let lines: Vec<String> = worn
-                .iter()
-                .map(|&i| {
-                    let e = &gear.entries()[i];
-                    let fit = if e.cfg.target_proto == g.proto {
-                        "适配"
-                    } else {
-                        "不适配"
-                    };
-                    format!(
-                        "\n        {}（{}件·{fit}）",
-                        e.cfg.name,
-                        e.cfg.target_proto.name()
-                    )
-                })
-                .collect();
-            format!("装备    {}{}", worn.len(), lines.concat())
-        }
-    };
     format!(
-        "等级    {}\n原型    {}\n质变    {}\n倍率    ×{:.2}\n词条槽  {}\n阵位    {} 排 {} 列\n{}\n\n{}",
+        "等级    {}\n原型    {}\n质变    {}\n倍率    ×{:.2}\n词条槽  {}\n阵位    {} 排 {} 列\n\n{}",
         g.level,
         g.proto.name(),
         rules.grades.name(g.level),
@@ -1327,7 +1368,6 @@ fn god_card(g: &GodEntry, rules: &Rules, gear: &GearPool) -> String {
         rules.grades.tag_slots(g.level),
         g.row + 1,
         g.col + 1,
-        gear_block,
         to_next
     )
 }

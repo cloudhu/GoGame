@@ -2040,8 +2040,10 @@ struct PilotRun {
     reached: [Option<u32>; 7],
     /// 买了几张牌。
     cards: u32,
-    /// 买了几次经验。
+    /// 买了几次经验（补齐制下"一次"= 一次升级）。
     buys: u32,
+    /// 花在经验上的体力总额。
+    spent_xp: i32,
     /// 结束时剩余体力。
     left: i32,
     /// 结束时等级。
@@ -2055,7 +2057,7 @@ fn run_pilot(waves: u32, policy: PilotPolicy) -> PilotRun {
     let curve: Vec<u32> = pf.levels.iter().map(|l| l.xp_to_next).collect();
 
     let card_cost = i32::try_from(st.card_cost).unwrap_or(3);
-    let xp_cost = i32::try_from(st.xp_cost).unwrap_or(2);
+    let rate = i32::try_from(st.xp_per_energy).unwrap_or(1).max(1);
     let per_turn = i32::try_from(st.per_turn).unwrap_or(3);
     let cap = i32::try_from(st.max).unwrap_or(12);
 
@@ -2064,42 +2066,70 @@ fn run_pilot(waves: u32, policy: PilotPolicy) -> PilotRun {
     reached[1] = Some(0);
     let mut stamina = i32::try_from(st.start).unwrap_or(8);
     let (mut cards, mut buys) = (0u32, 0u32);
+    let mut spent_xp = 0i32;
 
     for wave in 1..=waves {
         // ① 每回合理财：+per_turn，受上限约束（超出的部分是真的丢了，
         //    不是"存到上限后再存"——上限存在的意义就是让囤积有代价）。
         stamina = (stamina + per_turn).min(cap);
 
-        // ② 保底经验（每波 +2），可能连升
-        for u in prog.add_xp(pf.xp_per_wave, &curve) {
+        // ② 自然经验：第 1 回合 0、拍卖回合只发 3（**不叠加**战斗的 1）、其余 1。
+        //    口径全部来自 `pilot.ron` 的 `natural`，这里不写第二个加法点。
+        let round = u8::try_from(wave).unwrap_or(u8::MAX);
+        for u in prog.add_xp(pf.natural.for_round(round), &curve) {
             reached[usize::from(u.level)] = Some(wave);
         }
 
-        // ③ 策略决定的经验投入
+        // ③ 策略决定的经验投入。**补齐制**：一次付清本级缺口，没有"买 2 点"。
+        //
+        // 这一条把老模型整个改掉了：以前是"2 体力买 2 经验"，可以攒碎片；
+        // 现在一次点击的价格就是 `缺口 × 汇率`，所以"还差 1 点"时那 1 点
+        // 只值 1 体力，"还差 6 点"时值 6 点——自然经验白送的那几点，
+        // 第一次有了真实的省体力价值。
+        let buy_once = |prog: &mut PilotProgress,
+                        stamina: &mut i32,
+                        buys: &mut u32,
+                        spent: &mut i32,
+                        wave: u32,
+                        reached: &mut [Option<u32>; 7]| {
+            let Some(gap) = prog.remaining(&curve) else {
+                return false;
+            };
+            let cost = i32::try_from(gap).unwrap_or(i32::MAX).saturating_mul(rate);
+            if *stamina < cost {
+                return false;
+            }
+            *stamina -= cost;
+            *spent += cost;
+            *buys += 1;
+            for u in prog.add_xp(gap, &curve) {
+                reached[usize::from(u.level)] = Some(wave);
+            }
+            true
+        };
         match policy {
             PilotPolicy::Rush => {}
             PilotPolicy::XpFirst => {
                 // 每波最多 1 次：这就是文档里「买满」列的隐含假设。
-                // 它不设等级上限——一旦"买到 Lv5 就停"，Lv5→Lv6 会退回纯波次，
-                // 那条路要 9 波，与"买满"这个词给人的预期差了整整一倍。
-                if !prog.is_max() && stamina >= xp_cost {
-                    stamina -= xp_cost;
-                    buys += 1;
-                    for u in prog.add_xp(st.xp_per_buy, &curve) {
-                        reached[usize::from(u.level)] = Some(wave);
-                    }
-                }
+                let _ = buy_once(
+                    &mut prog,
+                    &mut stamina,
+                    &mut buys,
+                    &mut spent_xp,
+                    wave,
+                    &mut reached,
+                );
             }
             PilotPolicy::Max => {
-                // 连买到买不动或满级。体力上限 12 允许一波花 6 次，
-                // 所以这一档能在一波之内连升两级——这正是它与上一档的差别。
-                while !prog.is_max() && stamina >= xp_cost {
-                    stamina -= xp_cost;
-                    buys += 1;
-                    for u in prog.add_xp(st.xp_per_buy, &curve) {
-                        reached[usize::from(u.level)] = Some(wave);
-                    }
-                }
+                // 连买到买不动或满级。
+                while buy_once(
+                    &mut prog,
+                    &mut stamina,
+                    &mut buys,
+                    &mut spent_xp,
+                    wave,
+                    &mut reached,
+                ) {}
             }
         }
 
@@ -2114,25 +2144,27 @@ fn run_pilot(waves: u32, policy: PilotPolicy) -> PilotRun {
         reached,
         cards,
         buys,
+        spent_xp,
         left: stamina,
         level: prog.level(),
     }
 }
 
-/// `docs/16 §1.2` 的手算表：`(等级, 纯推进波次, 买满波次)`。
+/// 策划案附录 A 的手算表：`(等级, 纯自然经验达成回合, 买满回合)`。
 ///
 /// 硬编码是刻意的。它是**外部对照**，不是从代码里推出来的——
 /// 若改成从同一份配置算，那就成了"自己和自己对账"，永远一致，永远没用。
 ///
-/// 纯推进列是纯算术（累计需求 ÷ 每波经验），必须逐格相同；
-/// 买满列是**估算**（原文按"每波约 4 经验"手推），与精确模拟的差
-/// 正是这一节要暴露的东西，所以只显示不判定。
+/// 附录 A 的前提是"拍卖回合 = 4/8/12，共三次"。本作配了 4/8/12/16/20 五次，
+/// 所以在 R12 之后两套口径必然分开：多出来的两次拍卖各多给 2 点。
+/// 因此**只有 R≤12 能达成的那两级（Lv2 R6、Lv3 R15 的 Lv2 部分）可以逐格比对**，
+/// 其余只显示不判定——把它们判成红，等于在惩罚一条自己选择的口径。
 const DOCS_ARRIVAL: [(usize, Option<u32>, Option<u32>); 5] = [
-    (2, Some(2), Some(1)),
-    (3, Some(5), Some(3)),
-    (4, Some(10), Some(6)),
-    (5, Some(16), Some(10)),
-    (6, Some(25), Some(14)),
+    (2, Some(6), Some(1)),
+    (3, Some(15), Some(3)),
+    (4, Some(32), Some(6)),
+    (5, Some(55), Some(10)),
+    (6, Some(82), Some(14)),
 ];
 
 fn fmt_wave(v: Option<u32>) -> String {
@@ -2150,14 +2182,21 @@ fn run_pilot_scan() {
     println!("\n{}", "═".repeat(96));
     println!("棋手层 · 体力分配扫描");
     println!(
-        "  每波 +{} 体力（上限 {}）、+{} 经验；买牌 {} 体力、买经验 {} 体力 → {} 经验",
-        st.per_turn, st.max, pf.xp_per_wave, st.card_cost, st.xp_cost, st.xp_per_buy
+        "  每波 +{} 体力（上限 {}）、自然经验 第1回合{} / 普通{} / 拍卖{}（第 {:?} 回合）；\
+         买牌 {} 体力、买经验 1 体力 = {} 经验（补齐制）",
+        st.per_turn,
+        st.max,
+        pf.natural.first_round,
+        pf.natural.battle,
+        pf.natural.auction,
+        pf.natural.auction_rounds,
+        st.card_cost,
+        st.xp_per_energy
     );
     println!(
-        "  起手 {} 体力。累计升级需求 {} 经验（= {} 波纯推进）",
+        "  起手 {} 体力。累计升级需求 {} 经验（策划案 §3.1 的基础曲线）",
         st.start,
-        pf.xp_cumulative_to(pf.max_level()),
-        pf.xp_cumulative_to(pf.max_level()) / pf.xp_per_wave.max(1)
+        pf.xp_cumulative_to(pf.max_level())
     );
     println!("  注意：本模型不含刷新。docs/16 §1.3 的 8 次刷新从「余额」列里扣。");
     println!("{}", "═".repeat(96));
@@ -2190,14 +2229,15 @@ fn run_pilot_scan() {
         println!();
     }
 
-    // ── ② 与 docs/16 §1.2 的手算表对账 ────────────────────
+    // ── ② 与策划案附录 A 的手算表对账 ──────────────────────
     //
-    // 27 波是"上限局"，`docs/16 §1.2` 说纯推进在这一档刚好够 Lv6（需 25 波）。
-    // 22 波是"中位局"，18 波是"下限局"。用 27 波验纯推进、22 波验投入策略。
-    println!("  与 docs/16 §1.2 手算表对账（纯推进用 27 波上限局，投入用 22 波中位局）");
+    // 附录 A 的前提是"拍卖 4/8/12 三次"。本作配了 4/8/12/16/20 五次，
+    // 两套口径在 R12 之后必然分开，所以只判 R≤12 就能达成的 Lv2 / Lv3，
+    // 其余把差值报出来当资料看。
+    println!("  与策划案附录 A 对账（纯自然经验，27 波上限局；附录按拍卖 4/8/12 三次算）");
     println!(
         "  {:<6} {:>10} {:>10} {:>10} {:>10}  判定",
-        "等级", "文档·推进", "实测·推进", "文档·买满", "实测·投入"
+        "等级", "附录·自然", "实测·自然", "附录·买满", "实测·投入"
     );
     let rush27 = &runs
         .iter()
@@ -2213,17 +2253,16 @@ fn run_pilot_scan() {
     for (lv, doc_rush, doc_buy) in DOCS_ARRIVAL {
         let got_rush = rush27.reached[lv];
         let got_buy = xp22.reached[lv];
-        // 纯推进必须逐格相同：它是纯算术，没有策略成分。
-        let ok = got_rush == doc_rush;
+        // 只有"附录说 R≤12 就能到"的那几级可以逐格判：那一段两套拍卖口径相同。
+        let comparable = doc_rush.is_some_and(|r| r <= 12);
+        let ok = !comparable || got_rush == doc_rush;
         if !ok {
             mismatch += 1;
         }
-        // 买满列只报差值：文档那列是"每波约 4 经验"的估算，
-        // 与精确模拟必然有差；差多少才是要记录的信息。
         let drift = match (doc_buy, got_buy) {
             (Some(a), Some(b)) => format!("差 {} 波", i64::from(b) - i64::from(a)),
             (Some(_), None) => "到不了".to_string(),
-            (None, Some(_)) => "文档说不可达".to_string(),
+            (None, Some(_)) => "附录说不可达".to_string(),
             (None, None) => String::new(),
         };
         println!(
@@ -2234,17 +2273,21 @@ fn run_pilot_scan() {
             fmt_wave(doc_buy),
             fmt_wave(got_buy),
             if ok {
-                format!("✔ {drift}")
+                if comparable {
+                    format!("✔ {drift}")
+                } else {
+                    format!("— 超出 27 波，不判（{drift}）")
+                }
             } else {
-                "✖ 纯推进不符".to_string()
+                "✖ 纯自然不符".to_string()
             }
         );
     }
     if mismatch == 0 {
-        println!("\n  ✔ 纯推进五格全部一致：升级需求与每波 +2 的口径没漂。");
-        println!("    买满列的偏差是手算与精确模拟的差，已按实测改写 docs/16 §1.2。");
+        println!("\n  ✔ 可判的两格一致：曲线 7/13/17/23/27 与自然经验 +1/+3 的口径没漂。");
+        println!("    Lv4 起附录按三次拍卖算，本作五次，实测必然更早——那是口径差，不是 bug。");
     } else {
-        println!("\n  ✖ 有 {mismatch} 格与文档不符——文档或配置至少一处该改。");
+        println!("\n  ✖ 有 {mismatch} 格与附录不符——配置或规则至少一处该改。");
     }
 
     // ── ③ 「买满」的两个口径 ──────────────────────────────
@@ -2275,7 +2318,7 @@ fn run_pilot_scan() {
         i32::try_from(st.start).unwrap_or(8) + i32::try_from(st.per_turn).unwrap_or(3) * 22;
     let spend_cards =
         i32::try_from(xp22.cards).unwrap_or(0) * i32::try_from(st.card_cost).unwrap_or(3);
-    let spend_xp = i32::try_from(xp22.buys).unwrap_or(0) * i32::try_from(st.xp_cost).unwrap_or(2);
+    let spend_xp = xp22.spent_xp;
     println!("\n  体力账（22 波中位局，经验优先策略）：");
     println!(
         "    入账  {budget:>3}  = 起手 {} + {} × 22",
@@ -2286,8 +2329,8 @@ fn run_pilot_scan() {
         xp22.cards, st.card_cost
     );
     println!(
-        "    经验  {spend_xp:>3}  = {} 次 × {}",
-        xp22.buys, st.xp_cost
+        "    经验  {spend_xp:>3}  = {} 次升级（补齐制，1 体力 = {} 经验）",
+        xp22.buys, st.xp_per_energy
     );
     let after_reroll = xp22.left - 8;
     println!(

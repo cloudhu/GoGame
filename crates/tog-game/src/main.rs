@@ -34,6 +34,8 @@ mod cards;
 mod ctx;
 mod data;
 mod deploy;
+mod enemy_ai;
+mod enemy_pilot;
 mod enemy_preview;
 mod esc;
 mod flags;
@@ -181,6 +183,10 @@ fn main() -> AppExit {
             // 反了的话读的是一个还不存在的资源（Bevy 会跳过整个系统，
             // 于是 ESC 全线失效——而它不会报错）。
             esc::EscPlugin,
+            // 敌方棋手的经验账本。它的回合结算读 `Session::round_no`，
+            // 而那个字段由 `FlowPlugin` 的结算写——两者都在 `Update`/状态
+            // 切换上，注册先后不影响，放在这一批只是因为上一个元组满了。
+            enemy_pilot::EnemyPilotPlugin,
             // 开发期指针模拟：只在 `TOG_SIM_INPUT` 存在时生效，
             // 用来把"双击 / 拖拽出牌"跑成一条可复现的日志。
             input_sim::InputSimPlugin,

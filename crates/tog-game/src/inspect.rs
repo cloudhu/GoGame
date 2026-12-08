@@ -38,7 +38,7 @@ use crate::board::{BoardShape, GodEntry, Roster};
 use crate::cards::{CardPool, GearCard, Hand, HandCard, Shop};
 use crate::data::GameData;
 use crate::gear::GearPool;
-use crate::hud::{INK, INK_HOT, text_style};
+use crate::hud::{INK, INK_DIM, INK_HOT, text_style};
 use crate::pilot::Pilot;
 use crate::run::Session;
 use crate::state::{AppState, SimSet};
@@ -165,7 +165,7 @@ pub(crate) struct InspectPlugin;
 impl Plugin for InspectPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Inspector>()
-            .add_systems(Startup, setup_panel)
+            .add_systems(Startup, (setup_panel, setup_gear_dock))
             .add_systems(Update, (refresh_panel.in_set(SimSet::Input), log_changes))
             // 局间重置：钉住上一局的天赋 / 手牌槽会指向新局不存在的东西。
             .add_systems(
@@ -181,6 +181,14 @@ impl Plugin for InspectPlugin {
 #[derive(Component)]
 struct PanelRoot;
 
+/// 装备槽浮层的根节点。只切 `Display`。
+#[derive(Component)]
+pub(crate) struct GearDockRoot;
+
+/// 浮层标题（`装备 2/3`）。
+#[derive(Component)]
+struct GearDockTitle;
+
 /// 面板标题（"卡牌档案" / "[钉住]"）。
 #[derive(Component, Clone, Copy, PartialEq, Eq, Debug)]
 enum PanelText {
@@ -194,25 +202,44 @@ enum PanelText {
 /// 一起——而那个位置正是玩家布阵时要对着看的"敌方 115 · 我 125"。
 pub(crate) const PANEL_W: f32 = 236.0;
 
-/// 面板顶边。全队面板从 66 起，六尊 + 装备行最多约 210px；
+/// 面板顶边。全队面板从 66 起。
 ///
-/// 250 是 2026-12-07 下调后的值（原 286）。下调的原因很具体：
-/// 装备行插到标题与正文之间后，17 行正文 + 3 行装备把面板底缘推到了
-/// 开战按钮（top≈554）上——截图里「开战 · 2/3」直接压在正文最后一行的右上角。
-/// 只降 `MAX_LINES` 的话，装备少的英雄又会比装备多的英雄矮一截；
-/// 把顶边一起上移，两种情况的底缘都留出余量。
+/// 250 是 2026-12-07 下调后的值（原 286）。2026-12-08 装备行搬去
+/// [`GearDockRoot`] 之后，这里的高度不再被它挤占，但**没有调回去**：
+/// 顶边一动，`docs/28` 里的截图对账就全部作废，而它换来的只是
+/// "正文能早 40px 开始读"——不值得。真正被浪费的那段空白在下面
+/// （见 `setup_panel` 的说明），改的是它。
 const PANEL_TOP: f32 = 250.0;
 
 /// 正文最多写几行。超出时截断并加一行"…（详见战报）"——
 /// 让面板高度有上界，否则一段长词条会把面板顶到开战按钮上。
 ///
-/// 17 → 14（2026-12-07）：装备行固定占掉标题下的位置（最多 `per_god` 行，
-/// 当前 3 行）。正文不减的话，装了装备的英雄一定把面板撑出屏幕。
-const MAX_LINES: usize = 14;
+/// 14 → 17（2026-12-08）：装备行搬出面板之后，标题与正文之间不再有
+/// 那三行空位，同样的面板高度能装下三行正文。17 是搬出之前的原值。
+const MAX_LINES: usize = 17;
 
-fn setup_panel(mut commands: Commands, data: Res<GameData>) {
-    // 槽数来自配置（`slots.per_god`，2026-12-04 起它是唯一的件数上限）。
-    let rows = usize::from(data.config.equipment.slots.per_god);
+/// 装备槽浮层的位置：**左侧角色卡的右边**。
+///
+/// # 为什么从属性面板里搬出来
+///
+/// 它原先排在属性面板的标题与正文之间，用 `Visibility::Hidden` 隐藏空槽。
+/// `Visibility` 只影响渲染，**不影响布局**——于是没穿装备的英雄，面板上
+/// 标题与正文之间永远空着三行的位置。截图里那块空白有 48px 高，
+/// 面板一打开就是"标题、一大片黑、正文"。
+///
+/// 换成 `Display::None` 也能修掉空白，但那是把一个操作入口藏在
+/// "玩家不一定会打开的第二个面板"里：装备要卸、要拖给别的英雄，
+/// 而玩家点开一尊神时看的是**左边那张角色卡**。所以槽位搬到它右边，
+/// 就在视线落点上。
+pub(crate) const DOCK_LEFT: f32 = 12.0 + PANEL_W + 12.0;
+
+/// 装备槽浮层的顶边。与左侧角色卡对齐（`hud.rs` 的左侧列从 66 起）。
+const DOCK_TOP: f32 = 66.0;
+
+/// 浮层宽度。够写「破军 · 战士件」，再宽就压到棋盘中央的敌人身上了。
+const DOCK_W: f32 = 132.0;
+
+fn setup_panel(mut commands: Commands) {
     commands
         .spawn((
             Node {
@@ -231,28 +258,63 @@ fn setup_panel(mut commands: Commands, data: Res<GameData>) {
             BackgroundColor(Color::srgba(0.03, 0.05, 0.09, 0.94)),
             BorderColor::all(INK_HOT),
             // 面板只是展示：它压在棋盘上方，可拾取会吃掉格子点击。
-            // 装备行是例外——它们要接悬停、单击、双击与拖拽，所以那几行
-            // 自己带 `Pickable`，父节点的 `IGNORE` 不向下继承。
             Pickable::IGNORE,
             PanelRoot,
         ))
         .with_children(|p| {
             p.spawn((Text::new(""), text_style(11.0, INK_HOT), PanelText::Title));
-            // 装备行排在**属性之前**。两个理由：
-            //
-            // ① 玩家点开一尊英雄，第一件想知道的事是"他穿了什么"——
-            //    属性数字在下面的正文里，滚不滚得下去都不影响这一眼。
-            // ② 正文最多 17 行（`MAX_LINES`），装备行排在它后面会被推到
-            //    面板底缘、甚至压到开战按钮上（`PANEL_TOP` 286，正文 17 行
-            //    约 204px，按钮 top 约 554）。排在前面，这个碰撞就不存在。
-            //
+            // 这里**只有**标题与正文。装备槽在 [`setup_gear_dock`] 那一块，
+            // 因为它要能点、能拖，而属性面板整块是 `Pickable::IGNORE` 的
+            // （它盖在棋盘上，可拾取会吃掉格子点击）。
+            p.spawn((Text::new(""), text_style(10.0, INK), PanelText::Body));
+        });
+}
+
+/// 装备槽浮层：钉住一尊英雄时，出现在**左侧角色卡的右边**。
+///
+/// # 三个槽**永远都在**，空格也画出来
+///
+/// 空槽用 `Pickable::IGNORE` 且文字压暗，但仍然占一行。藏掉空格的话，
+/// "这尊还能不能再穿一件"就只能靠玩家记住 `per_god` 是多少——
+/// 而那正是装备系统的第一道门槛。三行小字比一句教程便宜。
+fn setup_gear_dock(mut commands: Commands, data: Res<GameData>) {
+    // 槽数来自配置（`slots.per_god`，2026-12-04 起它是唯一的件数上限）。
+    let rows = usize::from(data.config.equipment.slots.per_god);
+    commands
+        .spawn((
+            GearDockRoot,
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(DOCK_LEFT),
+                top: Val::Px(DOCK_TOP),
+                width: Val::Px(DOCK_W),
+                padding: UiRect::all(Val::Px(6.0)),
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(3.0),
+                border: UiRect::all(Val::Px(1.0)),
+                border_radius: BorderRadius::all(Val::Px(6.0)),
+                display: Display::None,
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.03, 0.05, 0.09, 0.92)),
+            BorderColor::all(INK_HOT),
+            // 根节点不挡点击：它只比棋盘高一点点，挡了就变成"这几格点不动"。
+            Pickable::IGNORE,
+        ))
+        .with_children(|dock| {
+            dock.spawn((
+                Text::new("装备 0/3"),
+                text_style(10.5, INK_HOT),
+                Pickable::IGNORE,
+                GearDockTitle,
+            ));
             // 启动时按配置建满，之后只改内容与 `Inspectable` 的 target。
             //
             // 不在 `refresh_panel` 里动态 spawn：那会在鼠标正悬停于某一行时
             // 销毁并重建它，指针事件落在已经消失的实体上——表现是"点了一下，
             // 面板闪一下又弹回去"，而代码里没有任何一处报错。
             for slot in 0..rows {
-                let mut row = p.spawn((
+                let mut row = dock.spawn((
                     GearRow(slot),
                     Node {
                         width: Val::Percent(100.0),
@@ -261,9 +323,8 @@ fn setup_panel(mut commands: Commands, data: Res<GameData>) {
                         ..default()
                     },
                     BackgroundColor(Color::srgba(0.10, 0.15, 0.22, 0.90)),
-                    Visibility::Hidden,
-                    // 可拾取且挡住下层：点装备行不该同时点到它下面的棋盘格子。
-                    Pickable::default(),
+                    // 空槽不可拾取（由 `refresh_panel` 逐帧改）。
+                    Pickable::IGNORE,
                 ));
                 attach(&mut row, Target::Gear { gear: 0, god: 0 });
                 // 装备行自己的一套手势。挂在 `attach` 之后：
@@ -275,10 +336,14 @@ fn setup_panel(mut commands: Commands, data: Res<GameData>) {
                     .observe(crate::gear_ui::gear_drag_end)
                     .observe(crate::gear_ui::gear_double_click);
                 row.with_children(|r| {
-                    r.spawn((Text::new(""), text_style(10.0, INK), GearRowText(slot)));
+                    r.spawn((
+                        Text::new(""),
+                        text_style(10.0, INK),
+                        Pickable::IGNORE,
+                        GearRowText(slot),
+                    ));
                 });
             }
-            p.spawn((Text::new(""), text_style(10.0, INK), PanelText::Body));
         });
 }
 
@@ -355,23 +420,54 @@ fn clear_on_restart(mut insp: ResMut<Inspector>) {
 
 // ── 面板刷新 ────────────────────────────────────────────────────────────
 
+// 两个查询的过滤器都长着一串 `Without`，但每一个都不是装饰：
+// 缺一个就是运行期 `B0001`（两块根节点、正文与装备行、标题与正文各是
+// 一组 `&mut Node` / `&mut Text`）。收成类型别名只会让"为什么要有这个
+// `Without`"离它要解释的那行更远，所以这里允许类型看起来复杂。
+#[allow(clippy::type_complexity)]
 #[derive(SystemParam)]
 struct PanelNodes<'w, 's> {
-    roots: Query<'w, 's, &'static mut Node, With<PanelRoot>>,
+    // 两块根节点的 `&mut Node` 必须互相声明互斥：它们都只是"一个 Node"，
+    // 调度器无法证明同一实体不会同时带 `PanelRoot` 与 `GearDockRoot`。
+    roots: Query<'w, 's, &'static mut Node, (With<PanelRoot>, Without<GearDockRoot>)>,
+    dock: Query<'w, 's, &'static mut Node, (With<GearDockRoot>, Without<PanelRoot>)>,
     // `Without` 是给调度器看的：正文文本与装备行文本各是一个 `&mut Text`
     // 查询，不声明互斥的话 Bevy 会在运行期报"两个查询重叠"，
     // 而这在编译期是合法的——最容易拖到实机才发现。
     texts: Query<'w, 's, (&'static PanelText, &'static mut Text), Without<GearRowText>>,
+    // 装备行：显隐用 `Display` 而不是 `Visibility`（见 `GearRow` 的说明），
+    // 拾取开关也逐帧跟着改——空槽不该吃掉下面那一格的点击。
     gear_rows: Query<
         'w,
         's,
         (
             &'static GearRow,
-            &'static mut Visibility,
+            &'static mut Node,
             &'static mut Inspectable,
+            &'static mut Pickable,
+        ),
+        (Without<PanelRoot>, Without<GearDockRoot>),
+    >,
+    gear_texts: Query<
+        'w,
+        's,
+        (
+            &'static GearRowText,
+            &'static mut Text,
+            &'static mut TextColor,
+        ),
+        Without<PanelText>,
+    >,
+    dock_title: Query<
+        'w,
+        's,
+        &'static mut Text,
+        (
+            With<GearDockTitle>,
+            Without<PanelText>,
+            Without<GearRowText>,
         ),
     >,
-    gear_texts: Query<'w, 's, (&'static GearRowText, &'static mut Text), Without<PanelText>>,
 }
 
 #[derive(SystemParam)]
@@ -455,15 +551,49 @@ fn refresh_panel(world: World, mut cache: Local<(Option<Target>, bool, String, V
         }
     }
 
-    // 装备行：按 `worn_on` 的顺序铺，空槽隐藏。
+    // ── 装备槽浮层 ──
+    //
+    // 只在**钉住/悬停的是一尊上阵英雄（或它身上的一件装备）**时出现。
+    // 目标换成手牌、货架、敌人时整块收起：那是别的角色的东西，
+    // 摆在这里会让玩家以为"这张手牌也能穿装备"。
+    let dock_want = if owner.is_some() {
+        Display::Flex
+    } else {
+        Display::None
+    };
+    for mut node in &mut nodes.dock {
+        if node.display != dock_want {
+            node.display = dock_want;
+        }
+    }
+
+    // 标题写 `装备 2/3`：份数比"三行里亮着两行"更早被读出来，
+    // 而它恰好是"还能不能再穿一件"的直接答案。
+    let cap = usize::from(data.config.equipment.slots.per_god);
+    for mut t in &mut nodes.dock_title {
+        let want = format!("装备 {}/{}", worn.len(), cap);
+        if t.0 != want {
+            t.0 = want;
+        }
+    }
+
+    // 装备行：按 `worn_on` 的顺序铺，空槽压暗且**不可拾取**。
     //
     // 顺序必须与 `worn_on` 一致：点击那一行的 `Target::Gear{gear}` 要指向
     // 玩家看到的那一件。自己再排一次（比如按名字）会让"点第三行，
     // 拆下来的是第一件"——而这件事只会在同名多件时发生，极难复现。
-    for (row, mut vis, mut mark) in &mut nodes.gear_rows {
+    //
+    // # 空槽为什么不再用 `Visibility::Hidden`
+    //
+    // 它只影响渲染，不影响布局：三行空槽照样占掉 48px，于是属性面板的
+    // 标题与正文之间永远横着一块黑。而且隐藏的节点在 picking 里是"不存在"
+    // 的，那正是我们要的——所以换成 `Pickable::IGNORE` + 压暗文字，
+    // 让它**看得见、点不着**，而不是看不见。
+    for (row, mut node, mut mark, mut pick) in &mut nodes.gear_rows {
         match (owner, worn.get(row.0).copied()) {
             (Some(god_id), Some(g)) => {
-                *vis = Visibility::Visible;
+                node.display = Display::Flex;
+                *pick = Pickable::default();
                 let want = Target::Gear {
                     gear: g,
                     god: god_id,
@@ -472,17 +602,33 @@ fn refresh_panel(world: World, mut cache: Local<(Option<Target>, bool, String, V
                     mark.0 = want;
                 }
             }
-            _ => {
-                *vis = Visibility::Hidden;
+            (Some(_), None) => {
+                // 有主但这一槽空着：留着行（告诉玩家还有空位），但不吃点击。
+                node.display = Display::Flex;
+                *pick = Pickable::IGNORE;
+            }
+            (None, _) => {
+                node.display = Display::None;
+                *pick = Pickable::IGNORE;
             }
         }
     }
-    for (row, mut t) in &mut nodes.gear_texts {
-        let want = worn
-            .get(row.0)
-            .map_or_else(String::new, |&g| gear_row_label(&gear, g));
-        if t.0 != want {
-            *t = Text::new(want);
+    for (row, mut t, mut color) in &mut nodes.gear_texts {
+        match worn.get(row.0).copied() {
+            Some(g) => {
+                let want = gear_row_label(&gear, g);
+                if t.0 != want {
+                    t.0 = want;
+                }
+                color.0 = INK;
+            }
+            None => {
+                // 「空槽」而不是空串：空串会让这一行看起来像"装备名字丢了"。
+                if t.0 != "空槽" {
+                    t.0 = "空槽".to_string();
+                }
+                color.0 = INK_DIM;
+            }
         }
     }
 }
@@ -673,9 +819,16 @@ fn enemy_text(
     ));
     out.push(format!("战力  {:.0} / 全波 {:.0}", u.pv, preview.total_pv));
     // 觉醒状态与头顶牌用同一套符号：★ 金身 / ☆ 未觉醒。
-    // 敌方没有合成进度（它不是靠叠同名卡长大的），所以只给二态，不给 ●●○。
-    out.push(if u.awake {
-        "觉醒  ★ 已觉醒（金身标识；属性仍按战力摊分）".to_string()
+    // 敌方没有合成进度条（它不是靠玩家那种三格叠卡长大的），所以只给二态。
+    //
+    // 但"★"有两个来源，属性含义完全不同，必须分开说：
+    // BOSS 的 ★ 只是标识（属性仍按本波战力摊分），合成来的 ★ 真的乘了
+    // `awake_pv_mult`。写成同一句会让玩家拿"有星但没变强"去解释另一尊
+    // "有星且真的变强"的单位——两种事实长得一样，是最难纠正的一类误读。
+    out.push(if u.awake_from_merge {
+        "觉醒  ★ 合成觉醒（属性已乘觉醒乘区）".to_string()
+    } else if u.awake {
+        "觉醒  ★ 本房 BOSS 标识（不额外加成）".to_string()
     } else {
         "觉醒  ☆ 未觉醒".to_string()
     });
@@ -861,7 +1014,9 @@ fn god_text(
 
     // ── 决策信息在前，数值在后 ──
     //
-    // 面板有行数上限（`MAX_LINES`，装备行还占掉标题下几行），超出会截断。
+    // 面板有行数上限（`MAX_LINES`），超出会截断。
+    // 装备行已经不在这里了（2026-12-08 搬到角色卡右边的 `GearDockRoot`），
+    // 所以上限从 14 放到 17——省下来的三行还给正文。
     // 截断必须落在"属性数值"这一段的尾巴上，不能落在词条/觉醒上：
     // 数值回答"它为什么强"，词条与觉醒回答"我要不要用它、还要不要合它"。
     // 反过来排过一次，结果是面板最后一行写着"…（详见战报）"，
@@ -882,9 +1037,10 @@ fn god_text(
         data.rules.grades.tag_slots(god.level)
     ));
     out.push(format!("战技    {}", god.art.label()));
-    // 装备不再写进正文：标题下那几行**可点击的装备栏**就是它，
-    // 而且那里能拆、能拖、能看详细属性。同一份信息写两遍的代价不是多一行字，
-    // 是玩家会以为"面板上这行是操作入口"，点了却没反应。
+    // 装备不再写进正文：钉住这尊神时，**左侧角色卡右边**那块浮层就是它
+    // （`GearDockRoot`），而且那里能拆、能拖、能看详细属性。同一份信息
+    // 写两遍的代价不是多一行字，是玩家会以为"面板上这行是操作入口"，
+    // 点了却没反应。
     if god.awake {
         out.push(format!("已觉醒 · 面板 ×{:.2}", session.awake_mult));
     } else {

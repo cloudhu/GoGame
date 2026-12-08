@@ -61,6 +61,12 @@ pub struct Flags {
     pub auto_talent: bool,
     /// `TOG_UI_DEBUG`：打印每个文字块的盒子高与文字高。
     pub ui_debug: bool,
+    /// `TOG_TALENT_BOOK`：进入整备页时自动打开「棋手天赋」面板，只用于截图。
+    ///
+    /// 与 `TOG_INTRO` 同一条理由：面板默认收起，`TOG_CAPTURE` 只能撞到
+    /// 一张空棋盘。要验的是"已解锁列表与解锁路径排得对不对"，
+    /// 而那个画面只能由这条开关稳定地摆出来。
+    pub talent_book: bool,
     /// `TOG_VFX_HOLD`：把闪光与粒子的停留时间拉长 8 倍，只用于截图。
     ///
     /// # 为什么需要它
@@ -148,6 +154,7 @@ static FLAGS: LazyLock<Flags> = LazyLock::new(|| {
         // `pick_talent_keys` 不选完，`flow_hotkeys` 就一直被锁着。
         auto_talent: on("TOG_AUTO_TALENT") || autoplay || on("TOG_SIM_INPUT"),
         ui_debug: on("TOG_UI_DEBUG"),
+        talent_book: on("TOG_TALENT_BOOK"),
         vfx_hold: on("TOG_VFX_HOLD"),
         auto_deploy: on("TOG_AUTO_DEPLOY"),
         // 解析失败按"不设上限"处理，与原来的 `unwrap_or(usize::MAX)` 等价。

@@ -1240,6 +1240,7 @@ mod tests {
             cost: 3,
             is_neutral: false,
             is_core: true,
+            xp_on_level_up: 0,
         }
     }
 
@@ -1887,6 +1888,8 @@ mod tests {
             awake_mult: c.shop.pools.awake_pv_mult,
             pact_need: 3,
             rallied: false,
+            round_no: None,
+            xp_round: 0,
         };
 
         let (roster, mut hand, _pool) = fixture(6, 2);

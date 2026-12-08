@@ -30,6 +30,9 @@ use tog_config::pilot::{PilotId, TalentBonus, TalentCfg, TalentEffect, TalentTie
 use tog_core::pilot::{Draft, LevelUp, MAX_LEVEL, PilotProgress};
 use tog_core::run::Run;
 
+use crate::board::Roster;
+use crate::cards::Card;
+
 /// 棋手资源。
 #[derive(Resource)]
 pub struct Pilot {
@@ -56,6 +59,57 @@ pub struct Pilot {
     /// 而界面一次只显示三张。用一个字段会让第二次升级**覆盖**第一次，
     /// 症状是"连升两级只给了一次天赋"，且没有任何东西会报。
     pub offers: Vec<TalentOffer>,
+    /// 每升一级额外返还的经验，按来源拆开（`docs/29 §7`）。
+    ///
+    /// 这是一个**派生缓存**，不是独立状态：真源在
+    /// 「在场英雄的 `xp_on_level_up`」与「已拿天赋的 `TalentBonus`」。
+    /// 缓存它的唯一原因是 `add_xp` 拿不到 `Roster`，而每次升级都去遍历
+    /// 一遍阵容又太脏。刷新点收敛在 [`Pilot::sync_xp_bonus`]，
+    /// 由 [`Pilot::gain_xp`] 在加经验前**强制**调一次——三个入口都走它，
+    /// 于是"上阵朱武之后这一手买经验该不该便宜"不需要额外约定。
+    pub xp_bonus: XpBonus,
+}
+
+/// 每升一级额外返还的经验，按来源拆开。
+///
+/// # 为什么不合成一个数
+///
+/// 日志要能说清"这 2 点是朱武给的，还是勤学天赋给的"。合成之后
+/// 排查时只能回去数配置，而配置会变。拆开的成本是两个 `u32`。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct XpBonus {
+    /// 在场英雄被动（朱武的「神机」）。
+    pub hero: u32,
+    /// 已拿天赋（银档「勤学」）。
+    pub talent: u32,
+}
+
+impl XpBonus {
+    /// 合计返还量。
+    #[must_use]
+    pub fn total(self) -> u32 {
+        self.hero.saturating_add(self.talent)
+    }
+}
+
+/// 一次加经验的结果。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct XpGain {
+    /// 升级事件，按发生顺序（含连锁返还引起的那些）。
+    pub ups: Vec<LevelUp>,
+    /// 因升级而额外返还的经验总量。
+    ///
+    /// 它已经加进进度里了，这个数只是给日志与界面用的账：
+    /// "这一手买经验，升级本身又还了我 4 点"。
+    pub refunded: u32,
+}
+
+impl XpGain {
+    /// 最终停在哪一级（没有升级时为 `None`）。
+    #[must_use]
+    pub fn last_level(&self) -> Option<u8> {
+        self.ups.last().map(|u| u.level)
+    }
 }
 
 /// 一次天赋三选一。
@@ -98,6 +152,7 @@ impl Pilot {
             capacity_mods: Vec::new(),
             taken: Vec::new(),
             offers: Vec::new(),
+            xp_bonus: XpBonus::default(),
         };
         // 棋手自带的代价与收益在装配时就落进修正表。
         //
@@ -278,23 +333,158 @@ impl Pilot {
         self.progress.remaining(&curve)
     }
 
+    /// **补齐制**下升到下一级要花多少体力。满级返回 `None`。
+    ///
+    /// # 为什么 UI 不许自己算
+    ///
+    /// "缺口 × 汇率"看起来是一行算术，但它有四个输入（当前经验、等级曲线、
+    /// 汇率、以及将来的折扣天赋）。任何一处被写进界面，就会出现
+    /// "按钮上写 12、扣的是 17"——这类缺陷不会崩，只会让玩家失去信任。
+    /// 所以价格只有这一个出口，按钮、toast、日志、量具都读它。
+    ///
+    /// 缺口为 0 时返回 `Some(0)`：那一帧刚好够升级、只是还没结算。
+    /// 调用方按 `>= 1` 判断"这一笔值不值得点"，不要在这里替它编一个最小值。
+    #[must_use]
+    pub fn energy_to_next(&self, config: &Config) -> Option<u32> {
+        let gap = self.to_next(config)?;
+        let rate = config.economy.stamina.xp_per_energy.max(1);
+        Some(gap.saturating_mul(rate))
+    }
+
+    /// 结算一个回合的**自然经验**，返回升级事件。
+    ///
+    /// `round` 从 1 起；`None` = 这一回合不结算（背水重打同一波）。
+    ///
+    /// # 为什么"重打"要显式传 `None`，而不是靠调用方自己判断
+    ///
+    /// 输了烧神火重打会**再走一遍** `start_round`。若这里无条件发经验，
+    /// "故意输"就变成刷经验的最优解——输一波少一波香火，但那一波本来
+    /// 也打不赢，于是刷经验永远划算。而症状是"某些局升级特别快"，
+    /// 归因不到任何一处。所以"发不发"是调用方的显式决定，不是默认行为。
+    ///
+    /// 三条规则本身在 `tog_config::pilot::NaturalXp::for_round` 里，
+    /// 这里只负责把它接到进度上——**规则与接线分开**，
+    /// 于是"拍卖回合只发 3"这条能被单测直接钉住，不需要跑一局。
+    ///
+    /// # 为什么它要 `roster` 与 `pool`
+    ///
+    /// 自然经验也会触发升级，而升级会触发返还（朱武 / 勤学）。
+    /// 返还量必须在这一刻按**当前阵容**算——所以这个入口不能只收 `round`。
+    /// 走 [`Pilot::gain_xp`] 统一同步加成，避免"每波的经验不享受返还、
+    /// 只有花钱买的才享受"这种只在实机才看得出来的差异。
+    pub fn gain_natural_xp(
+        &mut self,
+        round: Option<u8>,
+        roster: &Roster,
+        pool: &[Card],
+        config: &Config,
+    ) -> XpGain {
+        let Some(round) = round else {
+            return XpGain::default();
+        };
+        let amount = config.pilot.natural.for_round(round);
+        self.gain_xp(amount, roster, pool, config)
+    }
+
+    /// 按当前阵容与已拿天赋刷新 [`Pilot::xp_bonus`]。
+    ///
+    /// # 同名只算一次（取最大，不叠加）
+    ///
+    /// 上阵两张朱武占两个格子，但被动**不翻倍**。理由与
+    /// [`Pilot::set_capacity_mod`] 的"同来源覆盖"同一条：允许叠加的话，
+    /// "复制同名"会变成刷经验的最优解，而合成系统本来就在防这件事
+    /// （`MergeBook` 的 `same_name_max_stacks`）。占位成本翻倍、
+    /// 收益不翻倍，玩家就没有动机去钻这个洞。
+    pub fn sync_xp_bonus(&mut self, roster: &Roster, pool: &[Card], config: &Config) {
+        let hero = roster
+            .gods
+            .iter()
+            .filter_map(|g| pool.iter().find(|c| c.name == g.name))
+            .map(|c| c.xp_on_level_up)
+            .max()
+            .unwrap_or(0);
+        let talent = self.talent_bonus(config).xp_on_level_up;
+        self.xp_bonus = XpBonus { hero, talent };
+    }
+
+    /// 加经验，**先按当前阵容刷新返还加成**，再结算。
+    ///
+    /// # 这是唯一的对外入口
+    ///
+    /// 三条来源（回合自然经验、花体力买、效果牌「研读会」）都走它。
+    /// 直接调 [`Pilot::add_xp`] 会漏掉 `sync_xp_bonus`——那不会崩，
+    /// 只会让"上阵朱武之后买的经验没有返还"，而症状是"我明明上了朱武，
+    /// 怎么没见它返还"。所以对外一律用这个，`add_xp` 留给夹具。
+    pub fn gain_xp(
+        &mut self,
+        amount: u32,
+        roster: &Roster,
+        pool: &[Card],
+        config: &Config,
+    ) -> XpGain {
+        self.sync_xp_bonus(roster, pool, config);
+        self.add_xp(amount, config)
+    }
+
     /// 加经验，返回升级事件。每次升级顺手把三选一排进队列。
     ///
     /// # 为什么排队写在这里，而不是各个调用点
     ///
     /// 「加经验」有三个入口：每波保底（`start_round`）、花体力买（`buy_pilot_xp`）、
-    /// 将来的事件牌。任何一个入口漏掉排队，那一级的天赋就静默消失——
+    /// 效果牌「研读会」。任何一个入口漏掉排队，那一级的天赋就静默消失——
     /// 玩家只会觉得"这次升级没给我东西"，而日志里看不出任何异常。
     /// 收敛到这一个函数之后，新增入口**不可能**漏。
-    pub fn add_xp(&mut self, amount: u32, config: &Config) -> Vec<LevelUp> {
+    ///
+    /// # 连锁返还（`docs/29 §7`）
+    ///
+    /// 升级会触发"每级返还 N 经验"（朱武在场 / 勤学天赋）。返还的经验
+    /// 可能又够升一级，于是要再来一轮。这是**正反馈**，必须证明它收敛：
+    /// 返还 2 点、最小需求 7 点，每轮最多把进度推进 2/7，不可能自举。
+    /// 但配置写错（`xp_on_level_up ≥ 每级需求`）会真的挂死，所以有一道
+    /// `MAX_CHAIN` 硬闸——宁可少升一级并打一行日志，也不要卡住整个进程。
+    ///
+    /// 加成在循环**外**快照一次：本次升级**拿到**的「勤学」不该在这次
+    /// 升级里生效。否则"选牌 → 返还 → 再升级 → 再选牌"会在一次点击里雪崩，
+    /// 而玩家看到的是等级连跳三四级、天赋面板叠成一摞。
+    pub fn add_xp(&mut self, amount: u32, config: &Config) -> XpGain {
         let curve = xp_curve(config);
-        let ups = self.progress.add_xp(amount, &curve);
-        for up in &ups {
-            if let Some(offer) = self.make_offer(config, up.level) {
-                self.offers.push(offer);
+        let bonus = self.xp_bonus.total();
+        let mut ups: Vec<LevelUp> = Vec::new();
+        let mut refunded = 0u32;
+        let mut to_add = amount;
+        // 正常最多 2–3 轮；32 是"配置被改坏"的硬闸，不是设计参数。
+        const MAX_CHAIN: u32 = 32;
+        let mut chains = 0u32;
+
+        loop {
+            let step = self.progress.add_xp(to_add, &curve);
+            let levels = u32::try_from(step.len()).unwrap_or(u32::MAX);
+            for up in &step {
+                if let Some(offer) = self.make_offer(config, up.level) {
+                    self.offers.push(offer);
+                }
+            }
+            ups.extend(step);
+
+            // 没升级 = 这一笔经验只是进了进度，连锁到此为止。
+            if levels == 0 || bonus == 0 {
+                break;
+            }
+            let refund = levels.saturating_mul(bonus);
+            refunded = refunded.saturating_add(refund);
+            to_add = refund;
+
+            chains += 1;
+            if chains >= MAX_CHAIN {
+                println!(
+                    "! 升级返还在 {MAX_CHAIN} 轮后仍未收敛（每级返还 {bonus}）：\
+                     检查 xp_on_level_up 是否 ≥ 该级需求"
+                );
+                break;
             }
         }
-        ups
+
+        XpGain { ups, refunded }
     }
 
     /// 本局已拿天赋的聚合账。
@@ -533,6 +723,148 @@ mod tests {
         Config::load_dir(&Config::default_dir()).expect("配置应能加载")
     }
 
+    /// 造一张只关心经验被动的卡。其余字段与"谁在场上"无关，给占位值。
+    fn xp_card(name: &str, xp_on_level_up: u32) -> Card {
+        Card {
+            name: name.to_string(),
+            pantheon_id: "Earth".to_string(),
+            pantheon: "土".to_string(),
+            pantheon_full: "山河·土德".to_string(),
+            role: "战术".to_string(),
+            proto: tog_config::combat::ProtoKeyCfg::Mage,
+            proto_label: "法师 · 法术".to_string(),
+            tag: "阵图".to_string(),
+            note: String::new(),
+            resonance: String::new(),
+            color: Color::WHITE,
+            art: tog_core::Art::Bulwark,
+            rank: 4,
+            cost: 3,
+            is_neutral: false,
+            is_core: false,
+            xp_on_level_up,
+        }
+    }
+
+    /// 造一个上阵单位。名字是唯一被读的字段（在场判定按名字）。
+    fn god(name: &str, id: u32) -> crate::board::GodEntry {
+        crate::board::GodEntry {
+            id,
+            name: name.to_string(),
+            pantheon: crate::board::PantheonView {
+                id: "Earth".to_string(),
+                name: "土".to_string(),
+                color: Color::WHITE,
+                is_neutral: false,
+            },
+            proto: tog_config::combat::ProtoKeyCfg::Mage,
+            level: 1,
+            merges: 0,
+            awake: false,
+            rank: 4,
+            art: tog_core::Art::Bulwark,
+            row: 0,
+            col: 0,
+            is_core: false,
+        }
+    }
+
+    /// 只有朱武在场才给返还；同名上两张**不叠加**。
+    ///
+    /// # 为什么钉"不叠加"
+    ///
+    /// 允许叠加的话，"复制同名"会成为刷经验的最优解，而合成系统
+    /// （`MergeBook` 的 `same_name_max_stacks`）本来就在防这件事。
+    /// 占位成本翻倍、收益不翻倍，玩家才没有动机去钻这个洞。
+    #[test]
+    fn 只有朱武在场才给返还且同名不叠加() {
+        let c = config();
+        let pool = vec![xp_card("朱武", 2), xp_card("林冲", 0)];
+        let mut me = Pilot::for_pilot(&c, PilotId::Ascetic);
+
+        let mut none = crate::board::Roster::empty(6);
+        none.deploy(god("林冲", 1));
+        me.sync_xp_bonus(&none, &pool, &c);
+        assert_eq!(me.xp_bonus.hero, 0, "林冲没有经验被动");
+
+        let mut one = crate::board::Roster::empty(6);
+        one.deploy(god("朱武", 1));
+        me.sync_xp_bonus(&one, &pool, &c);
+        assert_eq!(me.xp_bonus.hero, 2, "朱武在场，每级返还 2");
+
+        let mut two = crate::board::Roster::empty(6);
+        two.deploy(god("朱武", 1));
+        two.deploy(god("朱武", 2));
+        me.sync_xp_bonus(&two, &pool, &c);
+        assert_eq!(me.xp_bonus.hero, 2, "同名两张不叠加：取最大，不求和");
+    }
+
+    /// 天赋的「勤学」也进同一个账，且与英雄被动**相加**。
+    #[test]
+    fn 勤学天赋与英雄被动相加() {
+        let c = config();
+        let pool = vec![xp_card("朱武", 2)];
+        let mut me = Pilot::for_pilot(&c, PilotId::Ascetic);
+        me.taken.push("silver_study".to_string());
+
+        let mut roster = crate::board::Roster::empty(6);
+        roster.deploy(god("朱武", 1));
+        me.sync_xp_bonus(&roster, &pool, &c);
+        assert_eq!(me.xp_bonus.hero, 2);
+        assert_eq!(me.xp_bonus.talent, 2, "银档勤学 = 每级 +2");
+        assert_eq!(me.xp_bonus.total(), 4, "两个来源相加，不是取最大");
+    }
+
+    /// 升一级只返还一次，返还量进**下一级**的进度。
+    #[test]
+    fn 升级返还一次且进下一级进度() {
+        let c = config();
+        let need = c.pilot.level(1).xp_to_next;
+        let mut me = Pilot::for_pilot(&c, PilotId::Ascetic);
+        me.xp_bonus = XpBonus { hero: 2, talent: 0 };
+
+        // 恰好够一级：升级后返还 2 点，落在 Lv2 的进度里。
+        let gain = me.add_xp(need, &c);
+        assert_eq!(gain.ups.len(), 1, "刚好一级，不该连锁");
+        assert_eq!(me.level(), 2);
+        assert_eq!(gain.refunded, 2, "一级返还 2 点");
+        assert_eq!(me.progress.xp(), 2, "返还要真的进 Lv2 的进度，不能只记账");
+    }
+
+    /// 返还可以连锁，但**不会自举**：2 点换不来一级（最小需求 7）。
+    ///
+    /// 这条钉的是"正反馈必须收敛"。若哪天有人把返还调到 ≥ 每级需求，
+    /// 这里会从"多升一级"变成挂死——`MAX_CHAIN` 是兜底，这条测试是预警。
+    #[test]
+    fn 返还可以连锁但不会自举() {
+        let c = config();
+        let mut me = Pilot::for_pilot(&c, PilotId::Ascetic);
+        me.xp_bonus = XpBonus { hero: 2, talent: 2 };
+        // 给足"Lv1 + Lv2"两级再多一点：Lv1→2 后返还 4，Lv2→3 后返还 4，
+        // 之后 4 点不足以撑起 Lv3→4（17），连锁停在这里。
+        let two = c.pilot.level(1).xp_to_next + c.pilot.level(2).xp_to_next;
+        let gain = me.add_xp(two + 1, &c);
+        assert_eq!(me.level(), 3, "两级本金 + 返还不足以进 Lv4");
+        assert_eq!(gain.refunded, 8, "升两级 × 每级 4 点返还");
+        assert!(
+            gain.ups.len() <= 3,
+            "连锁次数应很少，实际 {} 次",
+            gain.ups.len()
+        );
+    }
+
+    /// 满级之后返还立刻停：不能出现"经验一直涨、等级不动"的假账。
+    #[test]
+    fn 满级后不再返还() {
+        let c = config();
+        let mut me = Pilot::for_pilot(&c, PilotId::Ascetic);
+        me.progress = PilotProgress::at_level(MAX_LEVEL);
+        me.xp_bonus = XpBonus { hero: 2, talent: 2 };
+        let gain = me.add_xp(100, &c);
+        assert!(gain.ups.is_empty(), "满级不该再有升级事件");
+        assert_eq!(gain.refunded, 0, "没升级就没有返还");
+    }
+
     #[test]
     fn 一级棋手只能上三个人满级才能铺满() {
         let c = config();
@@ -542,10 +874,13 @@ mod tests {
             capacity_mods: Vec::new(),
             taken: Vec::new(),
             offers: Vec::new(),
+            xp_bonus: XpBonus::default(),
         };
         assert_eq!(me.deploy_cap(&c), 3, "Lv1 人口上限应与 pilot.ron 一致");
         assert_eq!(me.rank_cap(&c), 2, "Lv1 只出 1–2 阶");
-        assert_eq!(me.to_next(&c), Some(4));
+        // 需求从配置读，不写死 7：曲线本身由 `config_contract` 钉，
+        // 这里钉的是"Lv1 的上限与需求接得上"。
+        assert_eq!(me.to_next(&c), Some(c.pilot.level(1).xp_to_next));
 
         let max = Pilot {
             id: PilotId::Ascetic,
@@ -553,6 +888,7 @@ mod tests {
             capacity_mods: Vec::new(),
             taken: Vec::new(),
             offers: Vec::new(),
+            xp_bonus: XpBonus::default(),
         };
         assert_eq!(max.deploy_cap(&c), 6, "满级应能铺满 6 格");
         assert_eq!(max.to_next(&c), None);
@@ -567,10 +903,11 @@ mod tests {
             capacity_mods: Vec::new(),
             taken: Vec::new(),
             offers: Vec::new(),
+            xp_bonus: XpBonus::default(),
         };
-        // 4 经验 = Lv1→Lv2（曲线首项），刚好一级
-        let ups = me.add_xp(4, &c);
-        assert_eq!(ups.len(), 1);
+        // 恰好一级：需求量从配置读，不写死
+        let gain = me.add_xp(c.pilot.level(1).xp_to_next, &c);
+        assert_eq!(gain.ups.len(), 1);
         assert_eq!(me.level(), 2);
         assert_eq!(me.deploy_cap(&c), 4, "Lv2 人口 4");
         assert_eq!(me.rank_cap(&c), 3, "Lv2 起能刷 3 阶");
@@ -618,8 +955,8 @@ mod tests {
         let mut me = Pilot::for_pilot(&c, PilotId::Ascetic);
         assert!(me.offers.is_empty(), "Lv1 不该有待选");
 
-        let ups = me.add_xp(4, &c); // Lv1→Lv2
-        assert_eq!(ups.len(), 1);
+        let gain = me.add_xp(c.pilot.level(1).xp_to_next, &c); // Lv1→Lv2
+        assert_eq!(gain.ups.len(), 1);
         assert_eq!(me.offers.len(), 1, "升一级应排一次");
         let offer = me.pending_talent().expect("应有一次待选");
         assert_eq!(offer.tier, TalentTier::Silver, "Lv2 给银档");
@@ -635,9 +972,10 @@ mod tests {
     fn 连升两级排两次且两组候选不重叠() {
         let c = config();
         let mut me = Pilot::for_pilot(&c, PilotId::Ascetic);
-        // Lv1→Lv2 需 4，Lv2→Lv3 需 6
-        let ups = me.add_xp(10, &c);
-        assert_eq!(ups.len(), 2, "10 点经验应连升两级");
+        // 一次给够两级：Lv1→2 与 Lv2→3 的需求之和。
+        let two = c.pilot.level(1).xp_to_next + c.pilot.level(2).xp_to_next;
+        let gain = me.add_xp(two, &c);
+        assert_eq!(gain.ups.len(), 2, "{two} 点经验应连升两级");
         assert_eq!(me.offers.len(), 2, "两级应排两次，不许互相覆盖");
 
         let a = &me.offers[0].ids;
@@ -651,7 +989,7 @@ mod tests {
     fn 选一张会记账并出队() {
         let c = config();
         let mut me = Pilot::for_pilot(&c, PilotId::Ascetic);
-        me.add_xp(4, &c);
+        me.add_xp(c.pilot.level(1).xp_to_next, &c);
 
         let before = me.offers.len();
         let (picked, tier) = me.pick_talent(0, &c).expect("应能选中");
@@ -679,7 +1017,7 @@ mod tests {
     fn 同档不会重复给已拿的() {
         let c = config();
         let mut me = Pilot::for_pilot(&c, PilotId::Ascetic);
-        me.add_xp(4, &c);
+        me.add_xp(c.pilot.level(1).xp_to_next, &c);
         let taken = me.pick_talent(0, &c).expect("应能选中").0.id.clone();
 
         // 越过金档直接再要一组银档候选：它不该包含已经拿过的那张。
@@ -751,7 +1089,7 @@ mod tests {
     fn 重开一局会清掉等级与天赋() {
         let c = config();
         let mut me = Pilot::for_pilot(&c, PilotId::Ascetic);
-        me.add_xp(10, &c);
+        me.add_xp(c.pilot.level(1).xp_to_next, &c);
         let _ = me.pick_talent(0, &c);
         assert!(me.level() > 1 && !me.taken.is_empty());
 

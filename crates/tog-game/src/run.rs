@@ -53,6 +53,31 @@ pub struct Session {
     /// 放进 `Run` 会让规则层多一个只影响 UI 的字段，而规则层的每个字段
     /// 都得在单测里被证明"改了会怎样"。
     pub rallied: bool,
+    /// 刚打完的那一波推进到的**回合号**（1 起）。`None` = 还没打过 / 正在重打。
+    ///
+    /// # 为什么要存一份，而不是到用的时候再算
+    ///
+    /// 发自然经验的地方在 `OnExit(Reward)`，那时战斗会话（`BattleSession`）
+    /// 已经被 `cleanup_battle` 删掉了，而 `Run::wave_no()` 在"房已清空、
+    /// 下一房还没装进来"的那一刻会**钳在最后一波**上（`min(len)`）——
+    /// 于是过地图的那一回合会静默丢掉一次经验，而症状只是"等级比表慢"。
+    ///
+    /// 所以回合号在**结算那一刻**（战斗会话还在、游标刚推进）记下来，
+    /// 存在这里。这是"开战那一刻记死"那条原则的延续：真源取一次，
+    /// 之后所有消费者读同一个数。
+    pub round_no: Option<u8>,
+    /// 已经发过自然经验的**最高回合号**（0 = 还没发过）。
+    ///
+    /// # 为什么需要它
+    ///
+    /// 输一波会退回本房第一波重打（`Run::settle_loss`）。重打那一场本身不发经验
+    /// （`RoundOpen::Retry`），但**重打赢了之后**会照常结算下一回合——
+    /// 于是"输 → 重打 → 再赢"可以让同一回合的经验发两次。
+    ///
+    /// 这跟"故意输换体力"是同一类漏洞：输的代价（神火、血）有限，
+    /// 而收益是白拿经验。加一道"回合号只增不减"的闸之后，
+    /// 重打期间经验不再增长，推进过上一次的最远点才恢复。
+    pub xp_round: u8,
 }
 
 impl Session {
@@ -73,6 +98,23 @@ impl Session {
     #[must_use]
     pub fn wave(&self) -> Option<&WaveSpec> {
         self.run.current()
+    }
+
+    /// 认领这一回合的自然经验：只有**推进过上一次最远点**才发。
+    ///
+    /// # 为什么不是"有回合号就发"
+    ///
+    /// 输一波会退回本房第一波重打。重打那一场本身不发（`RoundOpen::Retry`），
+    /// 但重打赢了之后会照常结算下一回合——于是"输 → 重打 → 再赢"能把同一回合的
+    /// 经验领两次。这跟"故意输换体力"是同一类漏洞：代价有限，收益白拿。
+    ///
+    /// 抽成方法而不是写在系统里，是因为它是**规则**，而系统里那一份没法单测
+    /// （`grant_stamina` 要整套 Bevy 资源）。规则错在这里的症状是"某些局升级特别快"，
+    /// 归因不到任何一处。
+    pub fn claim_round(&mut self) -> Option<u8> {
+        let round = self.round_no.filter(|&r| r > self.xp_round)?;
+        self.xp_round = round;
+        Some(round)
     }
 
     /// 整备阶段能看到的"下一波敌情"。
@@ -331,6 +373,35 @@ pub fn team_pv(roster: &Roster, rules: &Rules, config: &Config) -> f32 {
     god_pv(roster, rules, config).iter().sum()
 }
 
+/// 由「整队战力」反查等价的棋手等级。这是 [`team_pv`] 的逆函数。
+///
+/// ```text
+/// team_pv = base.atk × margin × mult(Lv) × 共鸣
+/// ⇒ mult  = pv / (base.atk × margin)
+/// ⇒ Lv    = level_for_mult(mult)
+/// ```
+///
+/// # 敌方等级为什么必须走这里（2026-12-08 用户报的 bug）
+///
+/// 敌方等级原来按「**单兵**战力 ÷ 基准攻击」反查，而玩家侧的等级是按
+/// **整队**战力定的（`god_pv` 会把整队 PV 摊到 n 尊身上）。两个口径差一个 n：
+/// 房 1 的敌人整队 110、单兵 37，反查出来 `0.37 < 1.0`，被夹成 **Lv1**；
+/// 而玩家那尊写着 Lv18。玩家读到的是「Lv1 弓手打赢我 Lv18」——
+/// 等级是玩家唯一能横向比较的数，两侧不是同一把尺子，它就只是一串噪声。
+///
+/// 换成整队口径之后，同一波敌人写 Lv3、玩家写 Lv3，输赢与数字同向。
+///
+/// # 为什么不含共鸣
+/// 共鸣是玩家阵容挣来的加成（`resonance_mult`）。把它折进敌人的等级，
+/// 会让同一个敌人随玩家的阵容换一个 Lv——那是第二个真源。
+/// 敌人写的是「不考虑你凑了几行，这一队的战力相当于几级」。
+#[must_use]
+pub fn level_of_team_pv(pv: f32, rules: &Rules, config: &Config) -> u16 {
+    let margin = config.enemies.curve.player_headroom as f32;
+    let anchor = (rules.base_stats.atk * margin).max(f32::EPSILON);
+    rules.level.level_for_mult((pv / anchor).max(0.0))
+}
+
 /// 一尊神带进战斗的词条。
 ///
 /// # 两条来源
@@ -529,6 +600,8 @@ fn init_session(
         awake_mult: pools.awake_pv_mult,
         pact_need: pools.pact_need,
         rallied: false,
+        round_no: None,
+        xp_round: 0,
     };
     // 建局之后**当场**把等级写进阵容。
     //
@@ -623,6 +696,66 @@ mod tests {
 
     fn config() -> Config {
         Config::load_dir(&Config::default_dir()).expect("配置应能加载")
+    }
+
+    /// 造一个"刚开一局"的 [`Session`]，供只关心回合号/经验闸门的测试用。
+    ///
+    /// 不复用 `init_session`：它是 Bevy 系统，要 `Commands` 与整套资源。
+    /// 这里只要一个结构体，装配细节（波次、地图第一站）都不影响被测的那两个字段。
+    fn session_of(c: &Config) -> crate::run::Session {
+        let plan = c.full_run().expect("波次装配应成功");
+        let rules = c.rules().expect("grades.ron 应能折成规则包");
+        let run = crate::route::blank_run(&plan, c, &rules);
+        let pools = &c.shop.pools;
+        crate::run::Session {
+            run,
+            plan,
+            rank_levels: pools.rank_levels,
+            merge_levels: pools.same_name_levels,
+            merge_max: pools.same_name_max_stacks,
+            awake_mult: pools.awake_pv_mult,
+            pact_need: pools.pact_need,
+            rallied: false,
+            round_no: None,
+            xp_round: 0,
+        }
+    }
+
+    /// 同一回合只发一次经验：重打期间冻结，推进过最远点才恢复。
+    ///
+    /// 这条钉的是"输 → 重打 → 再赢"不能刷经验。它不是假想漏洞：
+    /// 实机日志里出现过同一回合号连续两次 +1，才加的这道闸。
+    #[test]
+    fn 回合经验只发一次且重打期间冻结() {
+        let c = config();
+        let mut s = session_of(&c);
+
+        // 还没打过任何一波：没有回合号可领。
+        assert_eq!(s.claim_round(), None, "开局不该发经验");
+        assert_eq!(s.xp_round, 0);
+
+        // 打完第 1 波，推进到第 2 回合。
+        s.round_no = Some(2);
+        assert_eq!(s.claim_round(), Some(2), "第一次推进照常发");
+        assert_eq!(s.claim_round(), None, "同一回合号不许领第二次");
+
+        // 打完第 2 波推进到第 3 回合。
+        s.round_no = Some(3);
+        assert_eq!(s.claim_round(), Some(3));
+
+        // 输掉第 3 波：`settle_battle` 写 `None`，不领。
+        s.round_no = None;
+        assert_eq!(s.claim_round(), None, "重打那一场不发");
+
+        // 重打赢了，又回到第 4 回合？不——重打的是同一波，推进后仍是 4。
+        // 这里造的是"赢回上一次已领过的回合号"，必须被挡住。
+        s.round_no = Some(3);
+        assert_eq!(s.claim_round(), None, "回头重打已领过的回合不许再发");
+
+        // 真推进过最远点才恢复。
+        s.round_no = Some(4);
+        assert_eq!(s.claim_round(), Some(4), "推进过最远点之后恢复发放");
+        assert_eq!(s.xp_round, 4);
     }
 
     /// 造一尊用于测试的单位。等级会在 `apply_levels` 里被覆盖，这里填 1 即可。
@@ -854,6 +987,8 @@ mod tests {
             awake_mult: c.shop.pools.awake_pv_mult,
             pact_need: 3,
             rallied: false,
+            round_no: None,
+            xp_round: 0,
         };
         let mut roster = Roster::empty(6);
         roster.deploy(god("关胜", 0, 2));
@@ -888,6 +1023,8 @@ mod tests {
             awake_mult: c.shop.pools.awake_pv_mult,
             pact_need: 3,
             rallied: false,
+            round_no: None,
+            xp_round: 0,
         };
         let base = session.run.level();
 
@@ -1139,5 +1276,58 @@ mod tests {
         let roster = Roster::empty(3);
         assert_eq!(team_pv(&roster, &rules, &c), 0.0);
         assert_eq!(Verdict::of(0.0, 100.0), Verdict::Thin);
+    }
+
+    /// 敌方等级必须跟着**整队战力**走，不能被夹成 Lv1。
+    ///
+    /// 这条钉的是 2026-12-08 用户报的「Lv1 弓手打赢我 Lv18」：
+    /// 旧口径按「单兵战力 ÷ 基准攻击」反查，110 那一队算出 0.37，
+    /// 低于 1.0 一律夹成 Lv1；而棋手打出一张装备牌之后整队涨到 162，
+    /// 卡面还是 Lv1。输赢与数字完全反向，玩家只能判定"数值坏了"。
+    #[test]
+    fn 敌方等级跟着整队战力走而不是被夹成一级() {
+        let c = config();
+        let rules = c.rules().expect("grades.ron 应能折成规则包");
+
+        assert_eq!(
+            level_of_team_pv(110.0, &rules, &c),
+            1,
+            "110 就是起手那一队的水平，写 Lv1 是对的"
+        );
+        let grown = level_of_team_pv(162.0, &rules, &c);
+        assert!(
+            grown > 1,
+            "162 比 110 强 47%，等级不能还是 Lv1（实得 Lv{grown}）"
+        );
+
+        // 单调：战力涨了，等级不能跌。
+        let mut last = 0;
+        for pv in [80.0f32, 110.0, 137.0, 162.0, 228.0, 347.0, 644.0, 1937.0] {
+            let lv = level_of_team_pv(pv, &rules, &c);
+            assert!(
+                lv >= last,
+                "战力涨了等级反而跌：{pv} → Lv{lv}，上一个 Lv{last}"
+            );
+            last = lv;
+        }
+    }
+
+    /// 反查是 `team_pv` 的逆函数：按某个等级造出一队战力，反查必须回到那一级。
+    #[test]
+    fn 等级与整队战力互逆() {
+        let c = config();
+        let rules = c.rules().expect("grades.ron 应能折成规则包");
+        let anchor = rules.base_stats.atk * c.enemies.curve.player_headroom as f32;
+        for lv in [1u16, 2, 18, 100, 300, 999] {
+            let pv = anchor * rules.level.mult(lv);
+            let got = level_of_team_pv(pv, &rules, &c);
+            // 允许差一级：`anchor × m / anchor` 在浮点下可能比 `m` 小一个 ulp，
+            // 而 `level_for_mult` 取的是"第一个 ≥ mult 的格子"，一个 ulp 就掉一级。
+            // 这里要钉的不是浮点精度，是"不要偏出几十级"——旧口径偏了 30 级。
+            assert!(
+                got <= lv && got + 1 >= lv,
+                "Lv{lv} 的整队战力反查偏了：实得 Lv{got}"
+            );
+        }
     }
 }

@@ -30,7 +30,7 @@ use std::collections::VecDeque;
 use tog_core::combat::{BattleEvent, Side};
 
 use crate::board::{BoardShape, GodRoot, March, Roster};
-use crate::enemy_preview::EnemyMarker;
+use crate::enemy_preview::{EnemyMarker, EnemyPreview};
 use crate::hud::text_style;
 use crate::state::{AppState, BattleSession};
 
@@ -395,6 +395,19 @@ struct Lunge {
     dur: f32,
 }
 
+/// 取消一条还在播的攻击前冲。
+///
+/// # 为什么战斗结束必须调它
+///
+/// `Lunge` 每一帧都直接写 `Transform.translation`，而收兵走的是 `March` 的
+/// `move_towards`。两者并存时，`tick_lunges` 会把刚扶回阵位的模型又拉回
+/// 战斗中的位置；而它结束时还会 `insert(March(lunge.home))`，把那条**过期的**
+/// 行军目标重新挂上。战斗已经结束，模型却停在河对岸——没有任何日志，
+/// 只有玩家看见"回合都换了，人还没回来"。
+pub(crate) fn cancel_motion(commands: &mut Commands, entity: Entity) {
+    commands.entity(entity).remove::<Lunge>();
+}
+
 /// 受击闪光球。独立实体，不改任何共享材质。
 #[derive(Component)]
 struct Flash {
@@ -432,6 +445,51 @@ struct Dissolve {
     base: f32,
 }
 
+/// 一枚在飞的远程弹道。
+///
+/// # 它只负责"看起来怎么飞"，不负责"打没打中"
+///
+/// 伤害在规则层已经结算完了；这条飞行物是**回放**，不是延迟结算。
+/// 若让它决定命中时机，就得让规则层等表现层，而 `combat` 是零依赖纯函数——
+/// 那会把整条确定性链路换成"看帧率"。所以飞行时间刻意压得很短（0.10–0.22s），
+/// 让"看见箭"与"看见伤害"落在同一个知觉瞬间里。
+#[derive(Component)]
+struct Projectile {
+    from: Vec3,
+    to: Vec3,
+    /// 中段抬升高度（弓手最大，直射最小）。
+    arc: f32,
+    /// 侧向弯曲幅度（法师专用）。
+    lateral: f32,
+    age: f32,
+    dur: f32,
+    /// 尾迹落点的间隔（秒）。
+    gap: f32,
+    /// 距上一次落点过了多久。
+    since_dot: f32,
+    /// 尾迹光点的网格与材质。整条弹道共用一份，
+    /// 不是每颗光点各建一份——一枚箭 0.2 秒要落十几颗，
+    /// 逐颗新建网格等于每场战斗往 `Assets` 里塞几百个只用一次的资源。
+    dot: Handle<Mesh>,
+    dot_mat: Handle<StandardMaterial>,
+}
+
+/// 弹道尾迹上的一颗光点。
+///
+/// # 为什么不复用 `Spark`
+///
+/// 那颗粒子带重力（`5.5 m/s²`），正常寿命 0.13 秒时下坠 5 厘米，看不出来；
+/// 但 `TOG_VFX_HOLD` 把寿命拉到一秒，于是同一串尾迹会坠掉三个世界单位——
+/// 本该是"刚才有东西从这里经过"，看起来却像"天上掉下来一串东西"。
+/// 尾迹的语义是**留在原地**，所以它不该有速度，也不该有重力：
+/// 它只做一件事，慢慢缩小直到消失。
+#[derive(Component)]
+struct TrailDot {
+    age: f32,
+    life: f32,
+    base: f32,
+}
+
 /// 阵亡时这一方的模型是否要销毁。
 ///
 /// 敌人的模型每场都重新生成（`spawn_ready_enemies`），死了就该溶解消失；
@@ -462,6 +520,8 @@ impl Plugin for VfxPlugin {
                     play_events,
                     tick_float_texts,
                     tick_lunges,
+                    tick_projectiles,
+                    tick_trail_dots,
                     tick_flashes,
                     tick_sparks,
                     tick_dissolves,
@@ -499,6 +559,8 @@ fn setup_layer(mut commands: Commands) {
 struct Units<'w, 's> {
     session: Option<Res<'w, BattleSession>>,
     roster: Res<'w, Roster>,
+    /// 敌方原型只在这里有：战斗单位不存 `proto`，而弹道形态要读它。
+    preview: Option<Res<'w, EnemyPreview>>,
     gods: Query<'w, 's, (Entity, &'static GodRoot)>,
     enemies: Query<'w, 's, (Entity, &'static EnemyMarker)>,
 }
@@ -551,6 +613,142 @@ impl Units<'_, '_> {
     fn grain(&self, unit_id: u32) -> Option<Grain> {
         self.element(unit_id).map(Grain::of)
     }
+
+    /// 这个单位的属性原型。玩家查 `Roster`，敌人查整备期那份预览——
+    /// 两边都是同一份来源，不在表现层另写一张"谁是弓手"的表。
+    fn proto(&self, unit_id: u32) -> Option<tog_config::combat::ProtoKeyCfg> {
+        if let Some(u) = self.preview.as_ref().and_then(|p| p.find(unit_id)) {
+            return Some(u.proto);
+        }
+        let slot = self
+            .session
+            .as_ref()?
+            .player_ids
+            .iter()
+            .position(|&id| id == unit_id)?;
+        self.roster.gods.get(slot).map(|g| g.proto)
+    }
+
+    /// 战斗单位本体（伤害腿、射程都从它读）。
+    fn battle_unit(&self, unit_id: u32) -> Option<&tog_core::combat::Unit> {
+        let s = self.session.as_ref()?;
+        s.battle.units.get(s.battle.index_of(unit_id)?)
+    }
+
+    /// 这个单位出手时该画什么弹道。
+    ///
+    /// 三类判据都来自角色本身，不来自"这一次打了多远"：
+    /// 法术腿 → 曲线；游侠 → 抛射；其余远程物理 → 直射；近战 → 不画弹道。
+    fn ballistic(&self, unit_id: u32) -> Ballistic {
+        let Some(proto) = self.proto(unit_id) else {
+            return Ballistic::Melee;
+        };
+        let Some(u) = self.battle_unit(unit_id) else {
+            return Ballistic::Melee;
+        };
+        ballistic_of(proto, u.dmg_kind, u.range)
+    }
+}
+
+/// 远程攻击的弹道形态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ballistic {
+    /// 近战：没有飞行物，只有前冲。
+    Melee,
+    /// 弓手：抛物线，中段最高。
+    Arrow,
+    /// 枪手 / 弩手：接近直射，只有一点下坠。
+    Bolt,
+    /// 法师：侧向弧线，像被引导过去。
+    Spell,
+}
+
+/// 原型 + 伤害腿 + 射程 → 弹道。纯函数，单测直接钉三类轨迹。
+///
+/// # 为什么不用"打了多远"决定
+///
+/// 同一个人打远打近都是同一种武器。按距离算的话，弓手贴脸时会突然
+/// 改成直射，而玩家看到的是"这个弓手换枪了"——攻击方式是**角色属性**，
+/// 不是这一次的距离。
+#[must_use]
+pub(crate) fn ballistic_of(
+    proto: tog_config::combat::ProtoKeyCfg,
+    kind: tog_core::combat::DamageKind,
+    range: u8,
+) -> Ballistic {
+    use tog_config::combat::ProtoKeyCfg;
+    if kind == tog_core::combat::DamageKind::Magical {
+        return Ballistic::Spell;
+    }
+    if proto == ProtoKeyCfg::Ranger {
+        return Ballistic::Arrow;
+    }
+    if range >= 2 {
+        return Ballistic::Bolt;
+    }
+    Ballistic::Melee
+}
+
+/// 一种弹道的数值参数。
+///
+/// **不含网格与材质**：那两个要 `Assets`，不是纯数据，也测不了。
+/// 把数字单独拎出来，是为了让"弓手比枪手抛得高""尾迹别稀到只剩两点"
+/// 这类性质能被单测直接钉住——它们此前埋在 `spawn_projectile` 的
+/// 一个七元组里，改错任何一个都只有肉眼能发现。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BallisticSpec {
+    /// 中段抬升高度。
+    pub arc: f32,
+    /// 侧向弯曲幅度。
+    pub lateral: f32,
+    /// 飞完全程用多久（秒）。
+    pub dur: f32,
+    /// 尾迹落点的间隔（秒）。
+    pub gap: f32,
+    /// 尾迹光点的半径。
+    pub dot_r: f32,
+}
+
+/// 弹道参数。近战没有飞行物，返回 `None`。
+#[must_use]
+pub(crate) fn ballistic_spec(style: Ballistic) -> Option<BallisticSpec> {
+    match style {
+        Ballistic::Melee => None,
+        Ballistic::Arrow => Some(BallisticSpec {
+            arc: 1.05,
+            lateral: 0.0,
+            dur: 0.20,
+            gap: 0.016,
+            dot_r: 0.055,
+        }),
+        Ballistic::Bolt => Some(BallisticSpec {
+            arc: 0.10,
+            lateral: 0.0,
+            dur: 0.10,
+            gap: 0.012,
+            dot_r: 0.050,
+        }),
+        Ballistic::Spell => Some(BallisticSpec {
+            arc: 0.45,
+            lateral: 0.55,
+            dur: 0.22,
+            gap: 0.020,
+            dot_r: 0.110,
+        }),
+    }
+}
+
+/// 弹道上的一点。`t` 在 0..=1。
+///
+/// 用"起点到终点的直线 + 竖直抛物线 + 侧向正弦"三条叠加：
+/// 三者互相独立，所以"弓手更高一点"与"法师更弯一点"不会互相影响。
+#[must_use]
+pub(crate) fn ballistic_point(from: Vec3, to: Vec3, arc: f32, lateral: f32, t: f32) -> Vec3 {
+    let base = from.lerp(to, t);
+    let lift = Vec3::Y * (arc * 4.0 * t * (1.0 - t));
+    let right = (to - from).cross(Vec3::Y).normalize_or_zero();
+    let side = right * (lateral * (std::f32::consts::PI * t).sin());
+    base + lift + side
 }
 
 // ── 系统 ────────────────────────────────────────────────────────────────
@@ -613,11 +811,27 @@ fn play_events(
                     });
                 spawn_float_text(&mut commands, layer, label_at, label, color, size);
 
+                // 近战前冲，远程走弹道。**二选一**：远程也前冲的话，
+                // 玩家会看到"弓手冲到对方面前，箭才从原地飞出去"——
+                // 两个动作各说一套，而它们本来只该有一件正在发生。
+                let style = units.ballistic(attacker);
                 if let Some(a) = units.entity(attacker)
                     && let (Ok(from), Some(t)) = (transforms.get(a), units.entity(target))
                     && let Ok(to) = transforms.get(t)
                 {
-                    spawn_lunge(&mut commands, a, from.translation, to.translation);
+                    if style == Ballistic::Melee {
+                        spawn_lunge(&mut commands, a, from.translation, to.translation);
+                    } else {
+                        spawn_projectile(
+                            &mut commands,
+                            &mut meshes,
+                            &mut materials,
+                            from.translation + Vec3::Y,
+                            to.translation + Vec3::Y * 0.6,
+                            tint,
+                            style,
+                        );
+                    }
                 }
                 if let Some(t) = units.entity(target) {
                     spawn_flash(
@@ -871,8 +1085,168 @@ fn spawn_lunge(commands: &mut Commands, entity: Entity, from: Vec3, target: Vec3
     });
 }
 
-/// `TOG_VFX_HOLD` 时把存活时间拉长 8 倍（**只**为截图，不改尺寸与颜色）。
+/// 生成一枚弹道。形状与轨迹都由 [`Ballistic`] 决定。
 ///
+/// 弓手用细长箭杆、枪手用更短的亮线、法师用发光的球——
+/// **形状先于颜色**：把三种都做成球，玩家只能靠颜色区分，
+/// 而战场上同时有十几个光球时，颜色是最先糊掉的那一维。
+///
+/// # 为什么光有弹体不够，还得有尾迹
+///
+/// 这张棋盘的长轴正对镜头，弓手打对面一排时箭几乎是**朝着摄像机飞**：
+/// 一枚 0.75 长、0.10 粗的箭在屏幕上只剩两三个像素的一个点，
+/// 玩家看到的不是"箭飞过去了"，是"闪了一下"。
+/// 加粗救不了这件事——正对镜头的东西，再粗也只是个更粗的点。
+///
+/// 尾迹把这件"发生过的事"留在原地：哪怕弹体被透视压成一个点，
+/// 那一串渐暗的光点仍然画出一条从射手到目标的线，
+/// 于是"从哪打到哪"重新变得可读。
+fn spawn_projectile(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    from: Vec3,
+    to: Vec3,
+    tint: Color,
+    style: Ballistic,
+) {
+    // 网格与颜色要 `Assets`，数值在 `ballistic_spec` 里。
+    let Some(spec) = ballistic_spec(style) else {
+        return;
+    };
+    let (mesh, color) = match style {
+        Ballistic::Melee => return,
+        Ballistic::Arrow => (
+            meshes.add(Cuboid::new(0.10, 0.10, 0.75)),
+            lighten(tint, 0.25),
+        ),
+        Ballistic::Bolt => (
+            meshes.add(Cuboid::new(0.085, 0.085, 0.60)),
+            lighten(tint, 0.45),
+        ),
+        Ballistic::Spell => (meshes.add(Sphere::new(0.19)), lighten(tint, 0.15)),
+    };
+    let glow = color.to_linear();
+    let material = materials.add(StandardMaterial {
+        base_color: color,
+        emissive: LinearRgba::new(glow.red * 0.9, glow.green * 0.9, glow.blue * 0.9, 1.0),
+        alpha_mode: AlphaMode::Blend,
+        ..default()
+    });
+    // 尾迹比弹体更亮、而不是更暗：它画的是"路"，而路要读成**光**。
+    //
+    // 这里踩过一个坑：一开始尾迹取 `lighten(color, 0.10)`、自发光压到 0.55，
+    // 结果敌方弓手（躯干本来就是暖橙色）射出的那一串点和他自己的模型同色，
+    // 在截图里像一根"脊椎"长在身上，而不是一条飞过去的路。
+    // 提亮到接近白、自发光跟着提亮后的颜色走，它才回到"光点"这一档。
+    let dot = meshes.add(Sphere::new(spec.dot_r));
+    let core = lighten(color, 0.45);
+    let core_lin = core.to_linear();
+    let dot_mat = materials.add(StandardMaterial {
+        base_color: core,
+        emissive: LinearRgba::new(
+            core_lin.red * 0.9,
+            core_lin.green * 0.9,
+            core_lin.blue * 0.9,
+            1.0,
+        ),
+        alpha_mode: AlphaMode::Blend,
+        ..default()
+    });
+    let start = ballistic_point(from, to, spec.arc, spec.lateral, 0.0);
+    commands.spawn((
+        Projectile {
+            from,
+            to,
+            arc: spec.arc,
+            lateral: spec.lateral,
+            age: 0.0,
+            dur: hold(spec.dur),
+            // 间隔也跟着 `hold` 拉长：`TOG_VFX_HOLD` 只该让同一段飞行变慢，
+            // 不该让它多落十倍的尾迹点——两者同比放大，落点间距才是原样。
+            gap: hold(spec.gap),
+            since_dot: 0.0,
+            dot,
+            dot_mat,
+        },
+        Mesh3d(mesh),
+        MeshMaterial3d(material),
+        Transform::from_translation(start),
+    ));
+}
+
+/// 推进所有弹道；到终点的销毁。
+///
+/// 朝向用**下一帧的位置**反推，而不是起点到终点的直线：
+/// 抛射物的速度方向一直在变，用直线定向会让箭"斜着平移"，
+/// 看起来像一根被推着走的棍子。
+fn tick_projectiles(
+    time: Res<Time>,
+    mut commands: Commands,
+    mut flying: Query<(Entity, &mut Projectile, &mut Transform)>,
+) {
+    let dt = time.delta_secs();
+    for (entity, mut p, mut transform) in &mut flying {
+        p.age += dt;
+        let t = (p.age / p.dur.max(1e-4)).min(1.0);
+        let at = ballistic_point(p.from, p.to, p.arc, p.lateral, t);
+        let next = ballistic_point(p.from, p.to, p.arc, p.lateral, (t + 0.04).min(1.0));
+        let dir = (next - at).normalize_or_zero();
+        transform.translation = at;
+        if dir != Vec3::ZERO {
+            transform.rotation = Quat::from_rotation_arc(Vec3::Z, dir);
+        }
+        // 尾迹：每过 `gap` 秒在当前位置留一颗会自己缩没的光点。
+        //
+        // 用 `TrailDot` 而不是 `Spark`：尾迹该**停在落下的地方**，
+        // 而粒子带重力（见 `TrailDot` 的说明）。
+        //
+        // 累积量封顶 `gap × 12`：掉一帧（加载、切窗口）会让 `dt` 跳到几百毫秒，
+        // 不封顶就会在同一位置一次堆出几十颗完全重合的光点——
+        // 画面上没有任何区别，只是白白多出几十个实体。
+        let gap = p.gap.max(1e-3);
+        p.since_dot = (p.since_dot + dt).min(gap * 12.0);
+        while p.since_dot >= gap {
+            p.since_dot -= gap;
+            commands.spawn((
+                TrailDot {
+                    age: 0.0,
+                    life: hold(0.15),
+                    base: 1.0,
+                },
+                Mesh3d(p.dot.clone()),
+                MeshMaterial3d(p.dot_mat.clone()),
+                Transform::from_translation(at),
+            ));
+        }
+        if p.age >= p.dur {
+            commands.entity(entity).despawn();
+        }
+    }
+}
+
+/// 推进尾迹光点：只缩小，不移动。
+///
+/// 缩小曲线用 `1 - t²` 而不是 `1 - t`：线性缩小让光点从出生第一帧
+/// 就开始变暗，一串尾迹读起来像"越早的越细"的锥子；
+/// 而真正要传达的是"刚才这里有过东西"，前段该几乎不掉。
+fn tick_trail_dots(
+    time: Res<Time>,
+    mut commands: Commands,
+    mut dots: Query<(Entity, &mut TrailDot, &mut Transform)>,
+) {
+    let dt = time.delta_secs();
+    for (entity, mut dot, mut transform) in &mut dots {
+        dot.age += dt;
+        let t = (dot.age / dot.life.max(1e-4)).clamp(0.0, 1.0);
+        transform.scale = Vec3::splat(dot.base * (1.0 - t * t));
+        if t >= 1.0 {
+            commands.entity(entity).despawn();
+        }
+    }
+}
+
+/// `TOG_VFX_HOLD` 时把存活时间拉长 8 倍（**只**为截图，不改尺寸与颜色）。
 /// 8 倍是"够 `TOG_CAPTURE` 撞上"与"帧率不因此变慢"之间的取值：
 /// 一次战斗里同时存在的闪光从个位数涨到几十个，再多就会拖慢 render。
 fn hold(secs: f32) -> f32 {
@@ -1307,5 +1681,101 @@ mod tests {
     fn 玩家阵亡不销毁模型敌人阵亡才销毁() {
         assert!(!disposes_on_death(Side::Player));
         assert!(disposes_on_death(Side::Enemy));
+    }
+
+    /// 三种远程角色拿到三种弹道，近战没有弹道。
+    #[test]
+    fn 弹道按角色分流() {
+        use tog_config::combat::ProtoKeyCfg;
+        use tog_core::combat::DamageKind;
+        assert_eq!(
+            ballistic_of(ProtoKeyCfg::Ranger, DamageKind::Physical, 3),
+            Ballistic::Arrow,
+            "游侠/弓手应抛射"
+        );
+        assert_eq!(
+            ballistic_of(ProtoKeyCfg::Warrior, DamageKind::Physical, 2),
+            Ballistic::Bolt,
+            "远程物理（枪手/弩手）应直射"
+        );
+        assert_eq!(
+            ballistic_of(ProtoKeyCfg::Mage, DamageKind::Magical, 3),
+            Ballistic::Spell,
+            "法师应走曲线"
+        );
+        assert_eq!(
+            ballistic_of(ProtoKeyCfg::Support, DamageKind::Magical, 2),
+            Ballistic::Spell,
+            "辅助的法术腿也是曲线，不按射程改形态"
+        );
+        assert_eq!(
+            ballistic_of(ProtoKeyCfg::Assassin, DamageKind::Physical, 1),
+            Ballistic::Melee,
+            "近战不该画飞行物"
+        );
+    }
+
+    /// 三种弹道的数值参数各司其职，且都落得出像样的尾迹。
+    ///
+    /// 钉三件事：**近战没有飞行物**、**尾迹不能稀到只剩两点**、
+    /// **弧高与侧弯的排序**（弓手比枪手高、只有法术拐弯）。
+    /// 最后一条尤其容易改坏——把 `arc` 抄错一个数，
+    /// 画面上是"箭飞得有点平"，而没有任何报错。
+    #[test]
+    fn 弹道参数按角色分流且尾迹不稀() {
+        assert!(
+            ballistic_spec(Ballistic::Melee).is_none(),
+            "近战不该有飞行物"
+        );
+        for style in [Ballistic::Arrow, Ballistic::Bolt, Ballistic::Spell] {
+            let spec = ballistic_spec(style).expect("远程都该有参数");
+            assert!(spec.dur > 0.0, "{style:?} 的飞行时长为零");
+            assert!(spec.gap > 0.0, "{style:?} 的尾迹间隔为零");
+            assert!(spec.dot_r > 0.0, "{style:?} 的尾迹点半径为零");
+            // 比值是 `hold` 无关量：`TOG_VFX_HOLD` 同时放大 dur 与 gap，
+            // 所以这条断言在开不开截图开关时都成立。
+            let dots = spec.dur / spec.gap;
+            assert!(dots >= 6.0, "{style:?} 全程只落 {dots:.1} 颗尾迹点，太稀");
+        }
+        let arrow = ballistic_spec(Ballistic::Arrow).expect("弓手");
+        let bolt = ballistic_spec(Ballistic::Bolt).expect("枪手");
+        let spell = ballistic_spec(Ballistic::Spell).expect("法师");
+        assert!(arrow.arc > bolt.arc, "弓手该比枪手抛得更高");
+        assert_eq!(bolt.lateral, 0.0, "直射不该拐弯");
+        assert!(spell.lateral > 0.0, "法术该有侧弯");
+    }
+
+    /// 弓手：两端在地面，中段明显抬高。
+    #[test]
+    fn 弓手弹道中段最高() {
+        let (from, to) = (Vec3::ZERO, Vec3::new(0.0, 0.0, 10.0));
+        let start = ballistic_point(from, to, 1.05, 0.0, 0.0);
+        let mid = ballistic_point(from, to, 1.05, 0.0, 0.5);
+        let end = ballistic_point(from, to, 1.05, 0.0, 1.0);
+        assert!(start.y.abs() < 1e-4 && end.y.abs() < 1e-4);
+        assert!((mid.y - 1.05).abs() < 1e-4, "中段应抬到 arc 高度");
+        assert!(mid.z > start.z && mid.z < end.z, "水平方向应匀速推进");
+    }
+
+    /// 枪手：几乎是一条直线，抬升不超过 0.15。
+    #[test]
+    fn 直射弹道几乎贴直线() {
+        let (from, to) = (Vec3::ZERO, Vec3::new(0.0, 0.0, 8.0));
+        for i in 0..=10 {
+            let t = i as f32 / 10.0;
+            let p = ballistic_point(from, to, 0.10, 0.0, t);
+            assert!(p.y <= 0.11, "直射在 t={t} 抬得太高：{}", p.y);
+            assert!(p.x.abs() < 1e-5, "直射不该有侧向偏移");
+        }
+    }
+
+    /// 法师：中段侧向偏出去，终点必须回到目标身上。
+    #[test]
+    fn 法术弹道先弯出去再回到目标() {
+        let (from, to) = (Vec3::ZERO, Vec3::new(0.0, 0.0, 8.0));
+        let mid = ballistic_point(from, to, 0.45, 0.55, 0.5);
+        let end = ballistic_point(from, to, 0.45, 0.55, 1.0);
+        assert!(mid.x.abs() > 0.4, "中段应明显偏离直线：{}", mid.x);
+        assert!((end - to).length() < 1e-4, "终点必须落在目标上");
     }
 }

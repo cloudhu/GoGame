@@ -1,0 +1,74 @@
+// config/enemy_ai.ron
+// 敌方棋手 AI · v2（2026-12-08）
+//
+// ══ 这张表解决什么 ══════════════════════════════════════════
+// 敌人此前只按 `enemies.ron` 的波次曲线长。玩家花体力买经验、凑装备、
+// 学合成，对面却永远照表走，于是后期常常出现"我已经成军，他还站在原地"。
+// 这不是难度问题，是对手缺席。
+//
+// 现在敌方棋手也升级、也带牌。但它的牌**只从装备 / 天赋 / 锦囊里取**，
+// 不碰玩家的英雄牌——占到同一尊神就不叫对局了。
+//
+// ══ v2：等级改由经验决定，不再是波次表 ══════════════════════
+// v1 里每一级写着 `min_wave`，也就是"第几波到几级"。它和玩家那张经验表
+// 是两套时钟：玩家花 20 点体力抢到 Lv5，对面还按表走，于是"抢等级"
+// 只买到自己变强，对手毫无反应——那不是对手，是一个计时器。
+//
+// v2 删掉 `min_wave`，敌方棋手和玩家走**同一套经验系统**：
+//   · 曲线    → `pilot.ron` 的 7 / 13 / 17 / 23 / 27（累计 87）
+//   · 发放    → `pilot.ron` 的 `natural`（第 1 回合 0 / 普通 1 / 拍卖 3）
+//   · 买经验  → 本文件的 `energy_per_round`，汇率同 `economy.ron`
+// 本文件只剩"这一级值多少强度"（power_pct 与三类牌槽）。
+//
+// 于是"对面几级"变成了一个**可解释的数**：它攒了多少经验就是多少级，
+// 和玩家头顶那个数字用同一把尺。
+//
+// ══ 数值的归属 ══════════════════════════════════════════════
+// 本文件只管"几级、几张、哪种局面偏哪一型"。
+// 牌的内容仍来自 equipment.ron / pilot.ron / shop.ron，
+// 一份数值写两处，改一处就会得到"面板说 +10%、实战没变"的静默失效。
+
+(
+    schema_version: 2,
+
+    // 敌方棋手每回合花在买经验上的体力。
+    //
+    // 玩家每回合 6 点，一半拿来买等级就是 3 点。配合 natural 的 1
+    // （拍卖回合 3），敌方约 4 点经验/回合，87 点满级落在第 21 波前后——
+    // 与 v1 那张波次表（Lv6 @ 波 21）几乎重合，所以这次换算法
+    // **没有顺手改难度**，改的是"难度从哪来"。
+    energy_per_round: 3,
+
+    // 每级牌数 + 级差强度。
+    // power_pct 是在本波 PV 之上的加成百分点：Lv6 的敌人比同波基准强 46%。
+    // 这个数是**明账**：整备面板与战报都会显示敌方棋手等级与加成。
+    levels: [
+        (level: 1,  power_pct: 0,  gear_slots: 0, talent_slots: 0, trick_slots: 0),
+        (level: 2,  power_pct: 8,  gear_slots: 1, talent_slots: 0, trick_slots: 0),
+        (level: 3,  power_pct: 16, gear_slots: 1, talent_slots: 1, trick_slots: 0),
+        (level: 4,  power_pct: 25, gear_slots: 2, talent_slots: 1, trick_slots: 1),
+        (level: 5,  power_pct: 35, gear_slots: 2, talent_slots: 2, trick_slots: 1),
+        (level: 6,  power_pct: 46, gear_slots: 3, talent_slots: 2, trick_slots: 2),
+    ],
+
+    // 五种局面 × 三型偏好。权重差就是策略：
+    // 法术过半时防守权重 4（挑抗性装与生命天赋），
+    // 玩家铺得开时节奏权重 4（挑加级、加词条，靠规模说话）。
+    // 同分按 id 字典序裁决，因此配置的书写顺序不影响选牌。
+    tactics: [
+        (situation: Even,        offense: 3, defense: 2, tempo: 2),
+        (situation: FrontHeavy,  offense: 4, defense: 1, tempo: 2),
+        (situation: BackHeavy,   offense: 4, defense: 1, tempo: 3),
+        (situation: MagicHeavy,  offense: 1, defense: 4, tempo: 2),
+        (situation: Spread,      offense: 2, defense: 2, tempo: 4),
+    ],
+
+    // AI 能兑现的三张锦囊。id 必须在 shop.ron 的 effects 里存在，
+    // 但效果数值只认这里：shop.ron 的 desc 是给玩家看的文案，
+    // 不能让 AI 去解析一句话。
+    tricks: (
+        party_buff_pct: 10,   // 借势：全队属性 +10%
+        grade_levels: 3,      // 传法：全队 +3 级
+        extra_tags: ["rite"], // 通感：给首领补「礼祀」词条（id 来自 factions.ron）
+    ),
+)

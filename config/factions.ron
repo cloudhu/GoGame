@@ -142,6 +142,7 @@
                 (id: "liying", name: "李应", role: "Tactic", proto: Tank, rank: 4, art: Cleave, func: Guard,
                  note: "扑天雕·庄园｜破军·三击一横扫，清整列"),
                 (id: "zhuwu", name: "朱武", role: "Tactic", proto: Mage, rank: 4, art: Bulwark, func: Mage,
+                 xp_on_level_up: 2,
                  note: "神机军师·阵法｜铁壁·开战套盾，换掉一部分输出"),
                 (id: "xiaorang", name: "萧让", role: "Tactic", proto: Mage, rank: 4, art: LastStand, func: Mage,
                  note: "圣手书生·伪诏｜背水·残血时伤害翻涨"),

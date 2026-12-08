@@ -35,6 +35,7 @@
 
 pub mod arts;
 pub mod combat;
+pub mod enemy_ai;
 pub mod gear;
 pub mod level;
 pub mod pilot;
@@ -50,6 +51,7 @@ pub use combat::{
     Battle, BattleEvent, BattleResult, BattleRules, BoardPos, Crushing, DamageKind, Element,
     Elements, Mitigation, Side, Stats, Unit, element_mult,
 };
+pub use enemy_ai::{AiCard, AiCardKind, AiLevel, AiPlan, AiRole, AiSituation, AiTactic, AiWeights};
 pub use gear::{Burst, GearStat, GearState, GearTrigger, Proc, Standing, Trigger};
 pub use level::{
     CurveError, GradeGrant, GradeTier, Grades, LevelCurve, LevelRange, LevelSegment, XpCurve,

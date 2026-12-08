@@ -203,6 +203,23 @@ impl BattleSession {
         // 行动条上限是 100（`tog-core::combat` 的出手阈值），不是 1.0。
         Some((hp, (unit.atb / 100.0).clamp(0.0, 1.0)))
     }
+
+    /// 己方第 `slot` 尊（`Roster.gods` 的下标）在本波是否已经阵亡。
+    ///
+    /// # 为什么要有这一条
+    /// 阵亡之后这块头顶牌不该继续挂在半空：模型已经倒下、化掉、隐藏，
+    /// 牌却还在原地显示 0 血——玩家看到的是"一具尸体还在被读取"，
+    /// 而规则层早就把它从选靶与出手里剔掉了。
+    ///
+    /// 查不到单位时返回 `false`（没上阵 ≠ 阵亡）：整备期与"刚布阵还没开战"
+    /// 都会走这条路，把它们当成阵亡会让牌一闪一闪。
+    #[must_use]
+    pub fn player_down(&self, slot: usize) -> bool {
+        self.player_ids
+            .get(slot)
+            .and_then(|id| self.battle.units.iter().find(|u| u.id == *id))
+            .is_some_and(|u| !u.alive)
+    }
 }
 
 /// 开发期自动流转：结算页停 2.5 秒后自动回到整备。
@@ -230,6 +247,7 @@ impl Plugin for FlowPlugin {
             .init_resource::<BattleLog>()
             .init_resource::<AutoFlow>()
             .init_resource::<crate::enemy_preview::EnemyPreview>()
+            .init_resource::<crate::enemy_preview::PreviewLog>()
             // 派生状态一律先于输入结算。这一行是全局唯一的顺序声明，
             // 各插件只负责把自己的系统放进正确的集合里。
             .configure_sets(
@@ -441,6 +459,9 @@ pub(crate) fn start_first_room(
     // 背水每局一次：重置的是"这一局用过没有"，不是"这一局还剩几次"。
     // 漏掉这一行，第二局起就再也拿不到那次补满——而症状只在"第二局打输"时出现。
     table.session.rallied = false;
+    // 回合号也要清：它描述的是"刚打完那一波推进到第几回合"，
+    // 新开一局时上一局的数就是一条假消息——第一次开张会照着它发经验。
+    table.session.round_no = None;
 
     // 模型要显式清：`Roster` 只是数据，画面上的 `GodRoot` 不会因为
     // "数组被清空"而消失。漏了这一步，新一局开局就是"空阵容 + 六个模型"。
@@ -463,6 +484,13 @@ pub(crate) fn start_first_room(
     // 反过来的话，这一帧内会先按旧天赋算一次，再被重置覆盖——数值对，
     // 但会多打一行自相矛盾的日志。
     table.pilot.reset_for_new_run(&data.config);
+
+    // 敌方棋手也退回开局。
+    //
+    // 与玩家棋手同一个理由：它的等级、抽到的同名卡、已觉醒的牌全是
+    // **这一局**的进度。漏清一样，第二局开局对面就带着上一局的金身起手，
+    // 而症状是"第二局怎么这么难"——本项目在"重开漏清棋手"上已经栽过一次。
+    table.enemy_pilot.reset();
 
     // 手牌、体力、商店一起回到起手状态。三者是同一次"开局"的三个面，
     // 分开重置会让第二局的第一次商店刷新用上一局的保底计数。
@@ -1260,6 +1288,21 @@ fn settle_battle(
     let step = table.session.run.settle(won);
     crate::run::apply_levels(&mut table.roster, &table.session, &data.rules);
 
+    // 把"下一回合是第几回合"记下来，**就在这一刻**。
+    //
+    // 为什么必须在这里写：`battle.wave_no` 是开战那一刻记死的波次（见该字段的
+    // 注释），+1 就是刚推进到的回合；而 `BattleSession` 会在 `OnExit(Battle)`
+    // 被 `cleanup_battle` 删掉，发经验的地方却在 `OnExit(Reward)`——晚了一步。
+    // 也不能改读 `Run::wave_no()`：清完房、下一房还没装进来的那一帧，
+    // 它被 `min(len)` 钳在最后一波上，过地图的那一回合会静默少发一次经验。
+    //
+    // 输了（`retried`）写 `None`：重打的是同一波，发经验会让"故意输"变成最优解。
+    table.session.round_no = if step.retried {
+        None
+    } else {
+        u8::try_from(battle.wave_no + 1).ok()
+    };
+
     if step.faith_gained > 0 {
         let lv = table.session.run.level();
         // 倍率按**香火档位**查（那是配平量），加成只报"全队 +N 级"。
@@ -1367,7 +1410,13 @@ fn settle_battle(
             table.pool.cards(),
             &table.roster,
             &data.config,
-            !had_rally,
+            // `Retry`：背水重打的是**同一波**，体力照给、货架照换，
+            // 但自然经验不重复发。否则"故意输"就是刷经验的最优解——
+            // 输一波少一波香火，而那一波本来也打不赢，于是刷经验永远划算。
+            //
+            // 补满体力只给首次失败那一次（`!had_rally`）：给两次同样会
+            // 变成"故意输换体力"。
+            crate::cards::RoundOpen::Retry { refill: !had_rally },
         );
 
         // 三句提示合成一句：`burned` 决定"神火 -1"还是"无火可烧"，
@@ -1710,6 +1759,8 @@ mod tests {
             awake_mult: pools.awake_pv_mult,
             pact_need: pools.pact_need,
             rallied: false,
+            round_no: None,
+            xp_round: 0,
         };
 
         // ① 刚建成：还有当前波 → 回整备接着打。

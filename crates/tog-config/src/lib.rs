@@ -31,6 +31,7 @@ pub mod audio;
 pub mod combat;
 pub mod economy;
 pub mod enemies;
+pub mod enemy_ai;
 pub mod enemy_cards;
 pub mod equipment;
 pub mod factions;
@@ -63,6 +64,8 @@ pub struct Config {
     pub enemies: enemies::EnemiesFile,
     /// 敌将牌与逐房编成。
     pub enemy_cards: enemy_cards::EnemyCardsFile,
+    /// 敌方棋手的等级曲线与应对策略。
+    pub enemy_ai: enemy_ai::EnemyAiFile,
     /// 房间与推进图。
     pub rooms: rooms::RoomsFile,
     /// 经济。
@@ -127,6 +130,7 @@ impl Config {
             combat: read_ron(dir, "combat.ron")?,
             enemies: read_ron(dir, "enemies.ron")?,
             enemy_cards: read_ron(dir, "enemy_cards.ron")?,
+            enemy_ai: read_ron(dir, "enemy_ai.ron")?,
             rooms: read_ron(dir, "rooms.ron")?,
             economy: read_ron(dir, "economy.ron")?,
             equipment: read_ron(dir, "equipment.ron")?,
@@ -232,6 +236,7 @@ impl Config {
         self.check_prototypes()?;
         self.check_factions()?;
         self.check_enemy_cards()?;
+        self.check_enemy_ai()?;
         self.check_economy()?;
         self.check_meta()?;
         self.check_pilot()?;
@@ -268,10 +273,53 @@ impl Config {
                 p.levels.len()
             )));
         }
-        if p.xp_per_wave == 0 {
+        // ── 自然经验的三条规则必须在加载期站得住 ──
+        //
+        // 这几条以前没有，因为 `xp_per_wave` 只是一个数，坏不到哪去。
+        // 换成 `natural` 之后它变成四个数 + 一张时点表，能坏的方式多了三种：
+        // 拍卖表为空（等于没有拍卖）、表里写着第 1 回合（开局就发经验）、
+        // 拍卖回合数小于战斗（"拍卖"反而更亏）。三种都不会崩，只会让
+        // 整条节奏与策划案对不上，而日志里看不出任何异常。
+        if p.natural.first_round != 0 {
+            return Err(ConfigError::Validation(format!(
+                "第 1 回合的自然经验应为 0，实际 {}——开局必须是 Lv1 / 0 经验，\
+                 否则「第一回合初始等级为 1」这句话下一回合就不成立了",
+                p.natural.first_round
+            )));
+        }
+        if p.natural.battle == 0 {
             return Err(ConfigError::Validation(
-                "每波经验为 0：纯推进永远到不了任何等级".to_string(),
+                "普通回合的自然经验为 0：纯推进永远到不了任何等级".to_string(),
             ));
+        }
+        if p.natural.auction_rounds.is_empty() {
+            return Err(ConfigError::Validation(
+                "拍卖回合表为空：等于本局没有一次阶段结算，规则 A（互斥）无处生效".to_string(),
+            ));
+        }
+        if p.natural.auction <= p.natural.battle {
+            return Err(ConfigError::Validation(format!(
+                "拍卖回合 {} 不大于普通回合 {}：\"拍卖前别乱升级\"这条运营节奏就不存在了",
+                p.natural.auction, p.natural.battle
+            )));
+        }
+        // 时点表：严格递增、不重复、不落在第 1 回合。
+        // 顺序写错不会报错，只会让"第 4 波"那一次的判定永远为假。
+        let mut prev: Option<u8> = None;
+        for &r in &p.natural.auction_rounds {
+            if r <= 1 {
+                return Err(ConfigError::Validation(format!(
+                    "拍卖回合写在第 {r} 回合：开局那一回合不发经验，规则上不可能"
+                )));
+            }
+            if let Some(last) = prev
+                && r <= last
+            {
+                return Err(ConfigError::Validation(format!(
+                    "拍卖回合表未严格递增：{last} 之后又写了 {r}"
+                )));
+            }
+            prev = Some(r);
         }
 
         let mut seen_tiers: HashSet<TalentTier> = HashSet::new();
@@ -344,11 +392,10 @@ impl Config {
         }
 
         let total = p.xp_cumulative_to(p.max_level());
-        if total != 50 {
+        if total != 87 {
             return Err(ConfigError::Validation(format!(
-                "Lv1→Lv6 累计需求 {total}，应为 50（= 25 波纯推进 × {}/波）；\
-                 改这个数会让 docs/16 §1.2 的到达波次表整体失效",
-                p.xp_per_wave
+                "Lv1→Lv6 累计需求 {total}，应为 87（策划案 §3.1 的基础曲线 7/13/17/23/27）；\
+                 改这个数会让\"自然经验只占 20%~29%、其余必须靠体力\"这条设计整体失效"
             )));
         }
         // 起手一端仍然写死 3：它是"开局只能上三尊"的锚，动它会整体前移节奏。
@@ -537,15 +584,16 @@ impl Config {
 
     /// 天赋池：三档条数、ID 唯一、数值上界、status 与效果是否自洽。
     ///
-    /// 条数写死（10/9/5）是刻意的：这三个数与 `docs/16 §2.3–§2.5` 的表逐行对应，
+    /// 条数写死（11/9/5）是刻意的：这三个数与 `docs/16 §2.3–§2.5` 的表逐行对应，
     /// 改设计时该同时改文档并在这里显式更新一次，而不是让池子悄悄变胖变瘦。
+    /// 银档在 2026-12-08 从 10 条变 11 条（新增「勤学」，见 `docs/29 §7`）。
     fn check_pilot_talents(&self) -> Result<(), ConfigError> {
         use crate::pilot::{TalentStatus, TalentTier};
         use std::collections::HashSet;
 
         let t = &self.pilot.talents;
         let expected = [
-            (TalentTier::Silver, 10usize),
+            (TalentTier::Silver, 11usize),
             (TalentTier::Gold, 9),
             (TalentTier::Prism, 5),
         ];
@@ -2155,6 +2203,122 @@ impl Config {
     ///
     /// 空卡表在没有加载期断言时会变成"黑屏等按键"——玩家以为游戏卡住，
     /// 而日志里什么都不会写。这类失效比崩溃更难查，所以挡在加载期。
+    /// 敌方 AI 自检。
+    ///
+    /// 七条，按"配错了会怎样"排序：
+    /// 1. 等级缺级 / 波次倒挂 → 高波次突然变回弱敌，而日志没有任何提示；
+    /// 2. 追赶上限过大 → 玩家升级变成给对手加难度；
+    /// 3. 画像权重缺失 → 某种局面下 AI 空手，玩家以为它坏了；
+    /// 4. 牌槽超过可用牌数 → 同级重复挑同一张，面板出现两件一样的装备；
+    /// 5. 锦囊 id 不存在 → 选出来的牌在兑现时查无此物，等于没打；
+    /// 6. 词条 id 不存在 → 通感给首领补了一个空词条；
+    /// 7. schema 版本不符 → 旧文件按新结构读会静默错位。
+    fn check_enemy_ai(&self) -> Result<(), ConfigError> {
+        use crate::enemy_ai::AiSituationCfg;
+        let ai = &self.enemy_ai;
+        let bad = |msg: String| ConfigError::Validation(format!("enemy_ai.ron {msg}"));
+        if ai.schema_version != 2 {
+            return Err(bad(format!(
+                "schema_version 应为 2（等级改由经验决定），实际 {}",
+                ai.schema_version
+            )));
+        }
+        // 0 会让敌方棋手只靠自然经验，满级要 87 回合——那是"对手缺席"，
+        // 正是这张表存在的理由。上限 6 是玩家每回合的体力总量（`economy.ron`）：
+        // 敌方买经验的钱不该超过玩家全部收入，否则它的等级与"玩家攒了多少"
+        // 彻底无关，玩家买等级就只是在给自己加难度。
+        if ai.energy_per_round == 0 || ai.energy_per_round > 6 {
+            return Err(bad(format!(
+                "energy_per_round={} 应在 1..=6（玩家每回合体力总量）",
+                ai.energy_per_round
+            )));
+        }
+        if ai.levels.len() != 6 {
+            return Err(bad(format!("应有 6 级，实际 {}", ai.levels.len())));
+        }
+        let mut prev_slots = (0usize, 0usize, 0usize);
+        for (i, lv) in ai.levels.iter().enumerate() {
+            let expect = u8::try_from(i + 1).unwrap_or(0);
+            if lv.level != expect {
+                return Err(bad(format!(
+                    "第 {} 行应为 Lv{}，实际 Lv{}",
+                    i + 1,
+                    expect,
+                    lv.level
+                )));
+            }
+            if lv.power_pct < 0 {
+                return Err(bad(format!("Lv{} 的 power_pct 不能为负", lv.level)));
+            }
+            let slots = (lv.gear_slots, lv.talent_slots, lv.trick_slots);
+            if slots.0 < prev_slots.0 || slots.1 < prev_slots.1 || slots.2 < prev_slots.2 {
+                return Err(bad(format!("Lv{} 的牌槽少于上一级", lv.level)));
+            }
+            prev_slots = slots;
+        }
+
+        let mut seen = std::collections::HashSet::new();
+        for t in &ai.tactics {
+            if !seen.insert(t.situation) {
+                return Err(bad(format!("局面 {:?} 的权重写了两遍", t.situation)));
+            }
+            if [t.offense, t.defense, t.tempo].iter().any(|w| *w < 0) {
+                return Err(bad(format!("局面 {:?} 的权重不能为负", t.situation)));
+            }
+        }
+        for s in AiSituationCfg::ALL {
+            if !seen.contains(&s) {
+                return Err(bad(format!("缺少局面 {:?} 的应对策略", s)));
+            }
+        }
+
+        // 目录容量：AI 只能用既有三类牌，槽位多于牌数会挑出重复项。
+        let gears = self.equipment.gear.len();
+        let talents = self
+            .pilot
+            .talents
+            .items
+            .iter()
+            .filter(|t| {
+                t.status == crate::pilot::TalentStatus::Live
+                    && t.effect.is_live()
+                    && matches!(
+                        t.effect,
+                        crate::pilot::TalentEffect::Stats { .. }
+                            | crate::pilot::TalentEffect::CritRateFlat { .. }
+                    )
+            })
+            .count();
+        let tricks = ["party_buff", "grade_up", "tag_slot"]
+            .iter()
+            .filter(|id| self.shop.effects.iter().any(|e| e.id == **id))
+            .count();
+        let max = (
+            ai.levels.iter().map(|l| l.gear_slots).max().unwrap_or(0),
+            ai.levels.iter().map(|l| l.talent_slots).max().unwrap_or(0),
+            ai.levels.iter().map(|l| l.trick_slots).max().unwrap_or(0),
+        );
+        if max.0 > gears || max.1 > talents || max.2 > tricks {
+            return Err(bad(format!(
+                "最大牌槽 {:?} 超过可用牌数（装备 {gears} / 天赋 {talents} / 锦囊 {tricks}）",
+                max
+            )));
+        }
+        for id in ["party_buff", "grade_up", "tag_slot"] {
+            if !self.shop.effects.iter().any(|e| e.id == id) {
+                return Err(bad(format!("锦囊「{id}」在 shop.ron 里不存在")));
+            }
+        }
+        for tag in &ai.tricks.extra_tags {
+            if self.factions.tag(tag).is_none() {
+                return Err(bad(format!(
+                    "「通感」引用的词条「{tag}」在 factions.ron 里不存在"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn check_narrative(&self) -> Result<(), ConfigError> {
         if !self.narrative.is_valid() {
             return Err(ConfigError::Validation(format!(

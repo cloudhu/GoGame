@@ -407,9 +407,19 @@ fn sync_plates(
     for (root, transform) in &gods {
         // 只在 `Roster` 里认得的才算上阵：`GodRoot` 的 despawn 与 `Roster`
         // 的移除不是同一帧，中间那一帧不该留一块写着旧名字的孤牌。
-        if roster.find(root.id).is_some() {
-            heads.push((PlateKey::player(root.id), lift(transform)));
+        let Some(slot) = roster.find(root.id) else {
+            continue;
+        };
+        // 阵亡的尊不挂牌。模型已经倒下 → 化掉 → 隐藏（见 `board::DeadGod`），
+        // 牌却继续挂在半空的话，玩家看到的是一具尸体还在被读取；
+        // 而牌正是"这尊还活着、还在挨打"最直接的信号。
+        //
+        // 不写 `continue` 而是把整块 `heads` 排除掉：下面第①步会顺手
+        // despawn 掉它的牌，复活那一帧再按 `Roster` 重建——牌与模型同生同灭。
+        if session.as_ref().is_some_and(|s| s.player_down(slot)) {
+            continue;
         }
+        heads.push((PlateKey::player(root.id), lift(transform)));
     }
     for (mark, transform) in &enemies {
         heads.push((PlateKey::enemy(mark.0), lift(transform)));

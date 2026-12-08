@@ -81,6 +81,14 @@ pub(crate) const WARN: Color = Color::srgb(1.00, 0.55, 0.44);
 /// 玩家在深色底上分不出两条黄色提示；**往白里推**才读得出"这一条不一样"。
 const AWAKE_GOLD: Color = Color::srgb(1.00, 0.96, 0.74);
 
+/// 商店里"这张牌的英雄已经上阵"的边缘高光。
+///
+/// 选青白而不是金：金色已经属于选中与觉醒，同一个颜色两种含义会让玩家
+/// 分不清"我点过了"和"这张能合"。加粗到 2.6px 是因为卡在 132px 宽、
+/// 三张并排时，1px 的亮边在 1280×720 下几乎看不见。
+const DEPLOYED_EDGE: Color = Color::srgb(0.55, 0.94, 0.95);
+const DEPLOYED_EDGE_W: f32 = 2.6;
+
 /// 一张可招募的神祇卡。
 ///
 /// 字段全是**卡面要显示的东西**，不是规则数据：等级、血量、倍率都不在这里，
@@ -149,6 +157,16 @@ pub struct Card {
     /// 将来的"核心阵亡全队崩溃"）。只存字符串的话，每个要判断它的地方
     /// 都得自己比中文字面量——那种代码第一次改文案就会静默失效。
     pub is_core: bool,
+    /// 这尊英雄**在场**时，棋手每升一级额外返还多少经验（`docs/29 §7`）。
+    ///
+    /// 0 = 没有这条被动（108 尊里绝大多数）。在场判定按名字查
+    /// [`Roster`](crate::board::Roster)——与 `CardPool::by_name` 同一条口径，
+    /// 不为它另建一张"谁有被动"的表。
+    ///
+    /// 为什么是**在场**而不是**持有**：手牌是暂存区，玩家随时会卖掉它。
+    /// 让一张躺在手里的牌持续给经验，等于"买了不用的牌也在打工"，
+    /// 那条规则没法向玩家解释，也没法在界面上表示。
+    pub xp_on_level_up: u32,
 }
 
 impl Card {
@@ -310,6 +328,13 @@ impl HandCard {
 /// 存储仍是定长槽位：**槽位是规则，卡面是表现**。玩家看得见的只有手里那几张，
 /// 但"还能不能再拿一张"必须有个确定的上限，否则 `buy()` 的判定就没有依据。
 /// 空槽不上屏（见 [`spawn_hand_row`]），这是表现层的选择，不是规则层的。
+///
+/// # 手牌从左到右
+///
+/// 槽位顺序就是玩家看到的左右顺序（[`fill_hand`] 从小到大铺）。
+/// 新牌一律追加到**现有最右一张的右边**，而不是去填左边刚打出去留下的洞——
+/// 否则"打掉第一张、买一张"会让新牌闪到最左边，玩家以为货架顺序乱了。
+/// 只有右边已经顶到上限时才回退填最早的空位（此时画面仍然是从左到右连续的一排）。
 #[derive(Resource)]
 pub struct Hand {
     /// 槽位。四态见 [`HandCard`]。
@@ -317,9 +342,22 @@ pub struct Hand {
 }
 
 impl Hand {
-    /// 第一个空槽。
+    /// 从左往右第一个空槽。**只回答"有没有地方"**，不决定新牌放哪儿。
     pub(crate) fn free_slot(&self) -> Option<usize> {
         self.slots.iter().position(Option::is_none)
+    }
+
+    /// 新牌该落的槽位：最右一张之后；右边没位置时再回到最早的空格。
+    ///
+    /// 与 [`Self::free_slot`] 分开，是因为"能不能放"与"放在哪儿"是两个问题：
+    /// 前者关心空位总数，后者关心玩家看到的左右顺序。
+    pub(crate) fn append_slot(&self) -> Option<usize> {
+        match self.slots.iter().rposition(|s| s.is_some()) {
+            // 空手牌从最左格开始，和过去一致。
+            None => (!self.slots.is_empty()).then_some(0),
+            Some(last) if last + 1 < self.slots.len() => Some(last + 1),
+            Some(_) => self.free_slot(),
+        }
     }
 
     /// 手里的全部牌，按槽位顺序。
@@ -348,7 +386,7 @@ impl Hand {
 
     /// 放回一张卡（下阵回收）。满时返回 `false`，卡不落地。
     pub(crate) fn push(&mut self, card: HandCard) -> bool {
-        match self.free_slot() {
+        match self.append_slot() {
             Some(slot) => {
                 self.slots[slot] = Some(card);
                 true
@@ -498,6 +536,10 @@ enum CardUi {
     StaminaHint,
     /// 商店标题右侧的提示行。
     Toast,
+    /// 「升级棋手」按钮文字（能量 → 经验）。
+    XpButton,
+    /// 按钮下方的等级/经验进度。
+    XpHint,
 }
 
 /// 商店候选卡的背景，随"买得起 / 买不起"变色。
@@ -545,6 +587,25 @@ struct CardBorder(Color);
 #[derive(Component)]
 pub(crate) struct ShopButton;
 
+/// 「升级棋手」按钮。挂标记只为 observer 能挂在同一实体上。
+#[derive(Component)]
+struct PilotUpgradeButton;
+
+/// 「棋手天赋」按钮。
+#[derive(Component)]
+struct PilotBookButton;
+
+/// 天赋一览的根节点（全屏居中容器，常驻 + 切 `Display`）。
+///
+/// `pub(crate)`：`hud.rs` 的"三选一挂起时收起其他浮层"要按它关面板——
+/// 而那块面板与三选一抢的是同一片屏幕中央。
+#[derive(Component)]
+pub(crate) struct PilotBookRoot;
+
+/// 天赋一览的正文容器。每次打开重建，内容随 `Pilot` 变。
+#[derive(Component)]
+struct PilotBookBody;
+
 /// 上一次建卡面时用的内容指纹。变了才重建。
 #[derive(Resource, Default)]
 struct UiSig {
@@ -572,6 +633,8 @@ struct CardWorld<'w> {
     hand: Res<'w, Hand>,
     /// 待放置的槽位（手牌上的选中态）。
     deploy: Res<'w, Deploy>,
+    /// 上阵阵容：货架高光要读它，但不改它。
+    roster: Res<'w, Roster>,
     /// 体力。
     stamina: Res<'w, Stamina>,
     /// 棋手（阶位上限与人口）。
@@ -649,6 +712,7 @@ impl Plugin for CardPlugin {
                     // `configure_sets(Update, (Derive, Input).chain())` 统一声明。
                     card_hotkeys.in_set(crate::state::SimSet::Input),
                     buy_pilot_xp.in_set(crate::state::SimSet::Input),
+                    pilot_book_hotkey.in_set(crate::state::SimSet::Input),
                     // 非英雄牌的结算与买卡同一个时序：都在 `Input` 组、
                     // 都在 `refresh_card_ui` 之前，于是"牌用掉了"与
                     // "手牌栏重画"在同一帧里成立。
@@ -683,6 +747,8 @@ impl Plugin for CardPlugin {
                     sync_talent_effects.in_set(crate::state::SimSet::Derive),
                     sync_roster_capacity.in_set(crate::state::SimSet::Derive),
                     refresh_card_ui,
+                    refresh_pilot_book,
+                    debug_open_talent_book,
                     sync_selection,
                     tick_toast,
                 ),
@@ -961,6 +1027,10 @@ fn init_cards(mut commands: Commands, data: Res<GameData>, pilot: Res<crate::pil
                 is_neutral: pantheon.is_neutral,
                 // 与上面 `role_name(&god.role)` 同一个来源、同一个判断时刻。
                 is_core: god.role == "Core",
+                // 在场时给棋手升级返还经验（朱武的「神机」）。抄一份而不是
+                // 每次回查 `factions.ron`：卡池已经是"配置 → 运行时"的那次搬运，
+                // 在这里多搬一个 `u32` 比给 `Pilot` 再开一条配置查询路径便宜。
+                xp_on_level_up: god.xp_on_level_up,
             });
         }
     }
@@ -1480,6 +1550,13 @@ fn next_u64(state: &mut u64) -> u64 {
 /// 抽出来不是为了少两行，是为了让"点击"和"按键"共享同一条路径：
 /// 两处各写一遍 `open = !open` 时，只要有人给其中一处加了"战斗阶段不许开"，
 /// 另一处就会绕过它，而这类分歧在测试里几乎看不出来。
+///
+/// # 打开时顺手关掉天赋册
+///
+/// 商店面板在屏幕上方居中（`top: 9%`），天赋册在屏幕正中（`560 × 78%`）——
+/// 两块同时打开时，商店的货架行正好压在天赋册的标题上，两个面板都读不全。
+/// 互斥比"把一块往下挪"更彻底：挪开之后它们仍然会争同一片区域，
+/// 而玩家只会记住"这两个面板打不开"。
 fn toggle_shop(shop: &mut Shop, toast: &mut Toast) {
     shop.open = !shop.open;
     toast.show(if shop.open {
@@ -1487,6 +1564,40 @@ fn toggle_shop(shop: &mut Shop, toast: &mut Toast) {
     } else {
         "商店已关闭"
     });
+}
+
+/// 关掉天赋册面板（若开着）。
+///
+/// 与 [`open_talent_book`] 成对：开一处必须先关另一处，而"关"这条路径
+/// 有三个调用方（商店按钮、`B` 键、天赋三选一），各写一遍迟早会漏。
+///
+/// `why` 只进日志。这个面板没有"为什么关"的界面位，而自动局里
+/// "它到底是没打开还是被谁关了"只能靠这一行读出来。
+fn close_talent_book(root: &mut Query<&mut Node, With<PilotBookRoot>>, why: &str) {
+    for mut node in root.iter_mut() {
+        if node.display != Display::None {
+            node.display = Display::None;
+            println!("▶ 天赋册：收起（{why}）");
+        }
+    }
+}
+
+/// 打开天赋册并填内容。返回是否真的打开了（面板实体缺失时 `false`）。
+fn open_talent_book(
+    commands: &mut Commands,
+    root: &mut Query<&mut Node, With<PilotBookRoot>>,
+    body: &Query<Entity, With<PilotBookBody>>,
+    pilot: &Pilot,
+    config: &Config,
+) -> bool {
+    let Ok(mut node) = root.single_mut() else {
+        return false;
+    };
+    node.display = Display::Flex;
+    if let Ok(body) = body.single() {
+        fill_talent_book(commands, body, pilot, config);
+    }
+    true
 }
 
 /// 刷新的全部输入。
@@ -1665,7 +1776,7 @@ fn buy(shop: &mut Shop, hand: &mut Hand, stamina: &mut Stamina, toast: &mut Toas
         toast.warn("这个位置已经买走了");
         return;
     };
-    let Some(slot) = hand.free_slot() else {
+    let Some(slot) = hand.append_slot() else {
         toast.warn("卡牌栏已满（先把牌打出去）");
         return;
     };
@@ -1754,6 +1865,9 @@ fn shade(color: Color, k: f32) -> Color {
 /// `margin_left` 是给手牌折叠用的负外边距（见 [`hand_step`]）。
 /// `offer` 为 `Some(i)` 时挂点击观察者——只有商店的卡能点着买：
 /// 手牌点了没有语义（打出还没做），给手牌挂观察者只会骗玩家去点。
+/// `deployed` 仅在货架上为"这张牌与场上某尊同名"时为真：描一圈高光，
+/// 玩家不用记住上阵名单就知道"买它可以直接合成"。
+#[allow(clippy::too_many_arguments)] // 版面参数一律来自一次绘制调用，打包成结构只会多一层间接
 fn spawn_card(
     commands: &mut Commands,
     card: &Card,
@@ -1761,6 +1875,7 @@ fn spawn_card(
     affordable: bool,
     margin_left: f32,
     offer: Option<usize>,
+    deployed: bool,
     selected: bool,
 ) -> Entity {
     let m = CardMetrics::of(w);
@@ -1774,14 +1889,28 @@ fn spawn_card(
                 height: Val::Px(m.h),
                 margin: UiRect::left(Val::Px(margin_left)),
                 flex_direction: FlexDirection::Column,
-                border: UiRect::all(Val::Px(if selected { 2.0 } else { 1.0 })),
+                border: UiRect::all(Val::Px(if deployed {
+                    DEPLOYED_EDGE_W
+                } else if selected {
+                    2.0
+                } else {
+                    1.0
+                })),
                 border_radius: BorderRadius::all(Val::Px(7.0)),
                 ..default()
             },
             BackgroundColor(if affordable { CARD_BG } else { POOR_BG }),
-            // 选中用金色描边 + 加粗：折叠状态下每张卡只露出 80% 宽，
+            // 选中与"已上阵"都改边框：折叠状态下每张卡只露出 80% 宽，
             // 换个底色反而看不出来，边框是唯一"每张都完整可见"的边。
-            BorderColor::all(if selected { INK_HOT } else { accent }),
+            // 两者撞在一起时以选中为准——拖拽/选中是正在发生的操作，
+            // 高光是静态提示，操作态必须赢。
+            BorderColor::all(if selected {
+                INK_HOT
+            } else if deployed {
+                DEPLOYED_EDGE
+            } else {
+                accent
+            }),
             CardBorder(accent),
             Pickable::default(),
         ))
@@ -2110,7 +2239,7 @@ fn spawn_hand_card(
     selected: bool,
 ) -> Entity {
     match card {
-        HandCard::Hero(c) => spawn_card(commands, c, w, true, margin_left, None, selected),
+        HandCard::Hero(c) => spawn_card(commands, c, w, true, margin_left, None, false, selected),
         other => spawn_plain_card(commands, other, w, margin_left, selected),
     }
 }
@@ -2162,8 +2291,26 @@ fn fill_hand(commands: &mut Commands, root: Entity, hand: &Hand, selected: Optio
     }
 }
 
+/// 货架上这张牌是不是"场上已有同名英雄"。
+///
+/// # 为什么按名字而不是按卡对象
+/// 同名卡可能来自不同阶位（同名不同阶不能合成），但**已上阵提示问的是
+/// "这张牌有没有用"**：阶位不同仍值得买来凑同名（规则层会拒绝不同阶合成，
+/// 但卡面先提示、再让规则拒绝，比一声不吭地买回来更可解释）。
+/// 这里只负责"值不值得多看一眼"，合成判定仍归 `deploy`。
+#[must_use]
+pub(crate) fn offer_is_deployed(card: &Card, roster: &Roster) -> bool {
+    roster.gods.iter().any(|g| g.name == card.name)
+}
+
 /// 把当前货架铺进行里。
-fn fill_shop(commands: &mut Commands, row: Entity, shop: &Shop, stamina: &Stamina) {
+fn fill_shop(
+    commands: &mut Commands,
+    row: Entity,
+    shop: &Shop,
+    stamina: &Stamina,
+    roster: &Roster,
+) {
     let m = CardMetrics::of(132.0);
     for (i, offer) in shop.offers.iter().enumerate() {
         match offer {
@@ -2175,6 +2322,7 @@ fn fill_shop(commands: &mut Commands, row: Entity, shop: &Shop, stamina: &Stamin
                     card.cost <= stamina.current,
                     0.0,
                     Some(i),
+                    offer_is_deployed(card, roster),
                     false,
                 );
                 commands.entity(card_e).insert(ChildOf(row));
@@ -2230,6 +2378,9 @@ fn setup_card_ui(mut commands: Commands) {
             bottom: Val::Px(14.0),
             left: Val::Px(0.0),
             width: Val::Percent(100.0),
+            // 显式写 Row：默认布局若被全局样式改掉，卡会竖着叠，
+            // 而"从左到右"这件事没有任何断言挡得住——只能靠这一行写死。
+            flex_direction: FlexDirection::Row,
             justify_content: JustifyContent::Center,
             align_items: AlignItems::FlexEnd,
             ..default()
@@ -2324,6 +2475,146 @@ fn setup_card_ui(mut commands: Commands) {
         })
         .observe(click_shop_button);
 
+    // ── 升级棋手按钮：**左下角**，与体力同一笔预算 ──
+    //
+    // 规则早就有 `E` 买经验，但唯一入口藏在键位表里：玩家盯着"体力 8/12"
+    // 时看不到"这 2 点还能换棋手等级"，于是钱只流向买牌。
+    // 按钮与 `E` 收敛到同一个 `try_buy_pilot_xp`，两条入口不可能给出两种价格。
+    //
+    // 2026-12-08：从右下（`right: 12, bottom: 124`）挪到左下。
+    // 右下那一列依次是体力、商店、开战，`bottom: 124 + height 44` 正好
+    // 压在开战按钮（`bottom: 126, height 40`）上——两个都能点的按钮叠在一起，
+    // 玩家点到的永远是后 spawn 的那个，而画面上两个都"看起来能点"。
+    commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(12.0),
+                bottom: Val::Px(126.0),
+                width: Val::Px(150.0),
+                height: Val::Px(44.0),
+                flex_direction: FlexDirection::Column,
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                row_gap: Val::Px(1.0),
+                border: UiRect::all(Val::Px(1.0)),
+                border_radius: BorderRadius::all(Val::Px(RADIUS)),
+                ..default()
+            },
+            BackgroundColor(CARD_BG),
+            BorderColor::all(INK_HOT),
+            Pickable::default(),
+            PilotUpgradeButton,
+        ))
+        .with_children(|b| {
+            b.spawn((
+                Text::new("升级棋手  E"),
+                text_style(13.0, INK),
+                Pickable::IGNORE,
+                CardUi::XpButton,
+            ));
+            b.spawn((
+                Text::new("Lv1 · 0/4"),
+                text_style(11.0, INK_DIM),
+                Pickable::IGNORE,
+                CardUi::XpHint,
+            ));
+        })
+        .observe(click_pilot_upgrade);
+
+    // ── 棋手天赋：左下角、升级按钮上方 ──
+    //
+    // 天赋是"升级买到了什么"的唯一兑现物，但它此前只在升级瞬间以三选一出现，
+    // 选完就再也看不见。玩家花体力升到 Lv4，无法回答"我现在有几个天赋、
+    // 下一个在哪一级"——那让升级变成一次性的抽奖，而不是一条可见的成长路径。
+    commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(12.0),
+                bottom: Val::Px(176.0),
+                width: Val::Px(150.0),
+                height: Val::Px(34.0),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                border: UiRect::all(Val::Px(1.0)),
+                border_radius: BorderRadius::all(Val::Px(RADIUS)),
+                ..default()
+            },
+            BackgroundColor(CARD_BG),
+            BorderColor::all(LINE),
+            Pickable::default(),
+            PilotBookButton,
+        ))
+        .with_children(|b| {
+            b.spawn((
+                Text::new("棋手天赋  T"),
+                text_style(13.0, INK),
+                Pickable::IGNORE,
+            ));
+        })
+        .observe(click_pilot_book);
+
+    // ── 棋手天赋面板：居中，默认收起 ──
+    //
+    // 根节点铺满全屏但 `Pickable::IGNORE`，只有中间那块面板可拾取。
+    // 根节点若可拾取，点棋盘边缘会被它吃掉，症状是"某些格子点不动"。
+    commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Px(0.0),
+                right: Val::Px(0.0),
+                top: Val::Px(0.0),
+                bottom: Val::Px(0.0),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                display: Display::None,
+                ..default()
+            },
+            PilotBookRoot,
+            Pickable::IGNORE,
+        ))
+        .with_children(|wrap| {
+            wrap.spawn((
+                Node {
+                    width: Val::Px(560.0),
+                    max_height: Val::Percent(78.0),
+                    padding: UiRect::all(Val::Px(18.0)),
+                    flex_direction: FlexDirection::Column,
+                    row_gap: Val::Px(5.0),
+                    border: UiRect::all(Val::Px(1.0)),
+                    border_radius: BorderRadius::all(Val::Px(RADIUS)),
+                    overflow: Overflow::clip(),
+                    ..default()
+                },
+                BackgroundColor(SHOP_PANEL),
+                BorderColor::all(INK_HOT),
+                Pickable::default(),
+            ))
+            .with_children(|panel| {
+                panel.spawn((
+                    Text::new("棋手天赋"),
+                    text_style(16.0, INK_HOT),
+                    Pickable::IGNORE,
+                ));
+                panel.spawn((
+                    Node {
+                        flex_direction: FlexDirection::Column,
+                        row_gap: Val::Px(3.0),
+                        ..default()
+                    },
+                    PilotBookBody,
+                    Pickable::IGNORE,
+                ));
+                panel.spawn((
+                    Text::new("点「棋手天赋」按钮关闭 · T 键也可开关"),
+                    text_style(11.0, INK_DIM),
+                    Pickable::IGNORE,
+                ));
+            });
+        });
+
     // ── 商店面板：居中偏上，默认收起 ──
     commands
         .spawn((
@@ -2401,6 +2692,7 @@ fn card_hotkeys(
     keys: Res<ButtonInput<KeyCode>>,
     state: Res<State<AppState>>,
     mut wallet: CardWallet,
+    mut book: Query<&mut Node, With<PilotBookRoot>>,
 ) {
     if *state.get() != AppState::Ready {
         return;
@@ -2410,12 +2702,10 @@ fn card_hotkeys(
         return;
     }
     if keys.just_pressed(KeyCode::KeyB) {
-        wallet.shop.open = !wallet.shop.open;
-        wallet.toast.show(if wallet.shop.open {
-            "商店已打开"
-        } else {
-            "商店已关闭"
-        });
+        toggle_shop(&mut wallet.shop, &mut wallet.toast);
+        if wallet.shop.open {
+            close_talent_book(&mut book, "与商店互斥");
+        }
         return;
     }
     if !wallet.shop.open {
@@ -2843,7 +3133,9 @@ fn resolve_special_plays(
     data: Res<GameData>,
     pool: Res<CardPool>,
     roster: Res<Roster>,
-    pilot: Res<Pilot>,
+    // 效果牌「研读会」要给棋手加经验，而加经验会升级、会排天赋——
+    // 所以这一份必须可变。只读的话，那张牌会变成"点了没反应"。
+    mut pilot: ResMut<Pilot>,
     mut hand: ResMut<Hand>,
     mut gear: ResMut<GearPool>,
     mut forge: ResMut<Forge>,
@@ -2963,6 +3255,31 @@ fn resolve_special_plays(
                                 format!("{name} T{tier} 到手 · 全队已穿 {worn} 件")
                             }
                             None => "库存里已经没有可到手的装备了".to_string(),
+                        }
+                    }
+                    // 研读会：直接给棋手经验。走 `gain_xp` 而不是 `add_xp`，
+                    // 所以它会连锁升级、会触发升级返还、也会排天赋三选一。
+                    // 走 `add_xp` 的话，这张牌就是一条绕过所有升级后果的捷径，
+                    // 而"升级要付代价"正是这套系统的全部张力所在。
+                    EffectKind::Xp(n) => {
+                        let before = pilot.level();
+                        let gain = pilot.gain_xp(n, &roster, pool.cards(), &data.config);
+                        let after = pilot.level();
+                        let refund = if gain.refunded > 0 {
+                            format!("，升级返还 +{}", gain.refunded)
+                        } else {
+                            String::new()
+                        };
+                        if after > before {
+                            format!(
+                                "棋手经验 +{n}{refund}：Lv{before} → Lv{after}，人口上限 {} 人",
+                                pilot.deploy_cap(&data.config)
+                            )
+                        } else {
+                            format!(
+                                "棋手经验 +{n}{refund}：仍为 Lv{after}，还差 {}",
+                                pilot.to_next(&data.config).unwrap_or(0)
+                            )
                         }
                     }
                     EffectKind::RecruitHero => {
@@ -3263,8 +3580,24 @@ fn end_drag(
 }
 
 /// 点商店按钮 = 按 B。
-fn click_shop_button(_: On<PointerClick>, mut shop: ResMut<Shop>, mut toast: ResMut<Toast>) {
+fn click_shop_button(
+    _: On<PointerClick>,
+    mut shop: ResMut<Shop>,
+    mut toast: ResMut<Toast>,
+    mut book: Query<&mut Node, With<PilotBookRoot>>,
+    pilot: Res<Pilot>,
+) {
+    // 三选一挂着时不开商店：面板在屏幕正中，商店在它上方，
+    // 两块同时出现时货架会压住天赋标题。规则已经在 `card_hotkeys` 里
+    // 锁过一次，按钮必须走同一条判据——否则"键盘不让开、鼠标能开"。
+    if crate::pilot::talent_locked(&pilot) {
+        toast.warn("先选完这张天赋（1 / 2 / 3），再开商店");
+        return;
+    }
     toggle_shop(&mut shop, &mut toast);
+    if shop.open {
+        close_talent_book(&mut book, "与商店互斥");
+    }
 }
 
 /// 点候选卡 = 买那一张。
@@ -3306,6 +3639,7 @@ fn refresh_card_ui(
         shop,
         hand,
         deploy,
+        roster,
         stamina,
         pilot,
         data,
@@ -3361,18 +3695,30 @@ fn refresh_card_ui(
 
     // ③ 货架：同上。指纹只看"哪几张、还剩几张"，
     //    买得起买不起不进指纹——那只改底色，进指纹会让每次体力变化都重建整排。
-    let shop_sig = shop
+    let mut shop_sig = shop
         .offers
         .iter()
         .map(|o| o.as_ref().map_or("-", |c| c.name.as_str()))
         .collect::<Vec<_>>()
         .join("|");
+    // 高光也进指纹：货架没变但玩家刚把同名卡打上场时，边框要立刻亮起来。
+    // 反过来若漏了这一半，玩家看到的是"我上了他，货架却没反应"——
+    // 和按钮点了没反应一样，属于静默失效。
+    shop_sig.push('#');
+    shop_sig.push_str(
+        &roster
+            .gods
+            .iter()
+            .map(|g| g.name.as_str())
+            .collect::<Vec<_>>()
+            .join("|"),
+    );
     if sig.shop.as_deref() != Some(shop_sig.as_str()) {
         for entity in &offer_cards {
             commands.entity(entity).despawn();
         }
         if let Some(row_entity) = shop_row.iter().next() {
-            fill_shop(&mut commands, row_entity, &shop, &stamina);
+            fill_shop(&mut commands, row_entity, &shop, &stamina, &roster);
             sig.shop = Some(shop_sig);
         }
     }
@@ -3409,6 +3755,38 @@ fn refresh_card_ui(
                 },
                 INK_DIM,
             ),
+            CardUi::XpButton => {
+                // 价格**只能**从 `energy_to_next` 取（补齐制：一次付清本级缺口）。
+                // 界面上写死 `缺口 × 汇率` 的那一行算术，迟早与真正的扣费分叉，
+                // 而症状是"按钮写 12、扣了 17"——不崩、不报，只是玩家不再信这个数。
+                if pilot.progress.is_max() {
+                    ("棋手已满级  E".to_string(), INK_DIM)
+                } else if pilot.has_pending_talent() {
+                    ("先选天赋 · 再升级".to_string(), INK_DIM)
+                } else {
+                    let cost = pilot.energy_to_next(&data.config).unwrap_or(0);
+                    (
+                        format!("升级棋手  E · {cost}体力"),
+                        if stamina.current >= cost {
+                            AWAKE_GOLD
+                        } else {
+                            INK_DIM
+                        },
+                    )
+                }
+            }
+            CardUi::XpHint => {
+                let need = pilot.to_next(&data.config);
+                let label = match need {
+                    None => format!("Lv{} · 天赋已开完", pilot.level()),
+                    Some(left) => {
+                        let have = pilot.progress.xp();
+                        let total = have + left;
+                        format!("Lv{} · {have}/{total}", pilot.level())
+                    }
+                };
+                (label, INK_DIM)
+            }
             CardUi::Toast => (
                 if toast.ttl > 0.0 {
                     toast.text.clone()
@@ -3497,8 +3875,55 @@ pub(crate) struct RoundStart {
     pub level_before: u8,
     /// 开张后的棋手等级。
     pub level_after: u8,
+    /// 这一回合实际发到的自然经验（0 = 第 1 回合 / 重打 / 已满级）。
+    pub xp_gained: u32,
+    /// 因升级而**额外**返还的经验（朱武在场 / 勤学天赋，`docs/29 §7`）。
+    ///
+    /// 与 `xp_gained` 分开：前者是规则给的，后者是"升级本身又还了你一点"。
+    /// 合在一起的话，日志里 `+3` 到底是拍卖回合的 3、还是 1+2 的返还，
+    /// 读的人要回去查时点表才能判断。
+    pub xp_refunded: u32,
     /// 是否补满（背水那一次）。
     pub refilled: bool,
+}
+
+/// 这一次"开张"是哪一种来路。
+///
+/// # 为什么值得一个类型
+///
+/// 体力补不补满、经验发不发，本来是两件不同的事，但在 [`start_round`] 里
+/// 它们永远一起被决定。分开写成 `refill: bool` + `round: Option<u8>` 的时候，
+/// 四种组合全都合法，而其中两种是 bug：
+///
+/// | 组合 | 后果 |
+/// |---|---|
+/// | `(false, Some(r))` | 正常：打赢出结算页 |
+/// | `(true, None)` | 正常：首次失败背水补满 |
+/// | `(false, None)` | 正常：再次失败，只恢复不补满 |
+/// | `(true, Some(r))` / `(false, Some(r))` 用在重打 | 刷经验 |
+///
+/// 收成枚举之后，第三列那种写法根本写不出来。这与 `ctx.rs` 那一节同源：
+/// 聚合的目的不是省参数，是**让非法状态不可表达**。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RoundOpen {
+    /// 回合真的推进到了第 `round` 回合：按 `pilot.ron` 的 `natural` 发经验。
+    ///
+    /// 回合号从 1 起，第 1 回合发 `first_round`（配置里是 0）。
+    Advance(u8),
+    /// 输了一波，退回本房第 1 波重打**同一波**：体力照给、货架照换，**经验不发**。
+    ///
+    /// 发经验就等于把"故意输"变成刷经验的最优解——输一波少一波香火，
+    /// 而那一波本来也打不赢，于是刷经验永远划算。
+    Retry {
+        /// 首次失败补满体力（每局一次）。给两次同样会变成"故意输换体力"。
+        refill: bool,
+    },
+    /// 拿不到回合号（这一波是最后一波 / 一局已结束）：体力与货架照常，**经验不发**。
+    ///
+    /// 与 [`RoundOpen::Retry`] 分开写，是因为两者"为什么不发"的理由不同：
+    /// 一个是规则不许，一个是**没有下一回合可结算**。合成一支的话，
+    /// 下一个人会以为"打完了最后一波"等于"这是一次重打"。
+    Unknown,
 }
 
 /// 新回合开张：体力、棋手经验、货架，一次做完。
@@ -3514,6 +3939,13 @@ pub(crate) struct RoundStart {
 /// 回合之所以是回合，是因为**它给你新货**。只加体力不换货的话，
 /// 第二波看到的三张牌和第一波一模一样，整备就退化成"看旧货架"——
 /// 而玩家手里那 3 点体力也就只有"买那两张不想买的"一个去处。
+///
+/// # `open` 为什么是枚举而不是两个参数
+///
+/// 它原本是 `refill: bool` + `round: Option<u8>` 两个独立入参，见 [`RoundOpen`]。
+/// 合成一个之后，"重打却发经验"与"推进却不发经验"这两种写法不可表达——
+/// 而它们各自对应一个查不出来的症状：前者让"故意输"成为刷经验的最优解，
+/// 后者让玩家的等级悄悄慢一拍。
 pub(crate) fn start_round(
     stamina: &mut Stamina,
     pilot: &mut Pilot,
@@ -3521,8 +3953,13 @@ pub(crate) fn start_round(
     pool: &[Card],
     roster: &crate::board::Roster,
     config: &Config,
-    refill: bool,
+    open: RoundOpen,
 ) -> RoundStart {
+    let (refill, round) = match open {
+        RoundOpen::Advance(round) => (false, Some(round)),
+        RoundOpen::Retry { refill } => (refill, None),
+        RoundOpen::Unknown => (false, None),
+    };
     // 回合推进也要推进抽卡种子的两个分量之一。
     // 不推进的话，每回合的"自动上货"都是同一手牌——
     // 而症状是"商店从来不变"，看起来像 bug，其实是种子少了一个输入。
@@ -3538,10 +3975,19 @@ pub(crate) fn start_round(
     };
     let gained = stamina.current - stamina_before;
 
-    // 棋手的保底经验与体力在**同一个入口**结算（`docs/16 §1.1` 的第一条轨）。
+    // 棋手的自然经验与体力在**同一个入口**结算（`docs/16 §1.1` 的第一条轨）。
     // 另开一个系统也能跑，但两处的时序迟早对不上，
-    // 而症状是"偶尔少 2 点经验"——这种偏差不会报错，只会让配平表慢慢失真。
-    pilot.add_xp(config.pilot.xp_per_wave, config);
+    // 而症状是"偶尔少 1 点经验"——这种偏差不会报错，只会让配平表慢慢失真。
+    //
+    // 发多少由 `natural` 三个数决定（第 1 回合 0 / 拍卖 3 / 其余 1），
+    // 而且**拍卖回合不叠加战斗的 1**——那是策划案规则 A，最容易写成 1+3。
+    let xp_gained = round.map_or(0, |r| config.pilot.natural.for_round(r));
+    // 走 `gain_natural_xp` 而不是 `add_xp`：它先按当前阵容刷新返还加成
+    // （朱武在场 / 勤学天赋），再结算升级。少了这一步，"每波的自然经验"
+    // 就不享受返还，而"花钱买的经验"享受——同一套规则两个价，
+    // 玩家只会觉得返还是随机的。
+    let xp = pilot.gain_natural_xp(round, roster, pool, config);
+    let xp_refunded = xp.refunded;
 
     // ── 自动上货 ──
     //
@@ -3591,11 +4037,22 @@ pub(crate) fn start_round(
         gained,
         level_before,
         level_after: pilot.level(),
+        xp_gained,
+        xp_refunded,
         refilled: refill,
     }
 }
 
 /// 回合推进：离开结算 = 新回合开始，恢复体力。
+///
+/// # 为什么这里允许 `too_many_arguments`
+///
+/// 与 `ctx.rs` 那一节不矛盾：那一条针对的是"十六个参数里有十个是同一件事"。
+/// 这里的八项分属四组，没有哪一组是可收的——`stamina` / `pilot` / `shop`
+/// 要写、`pool` / `roster` / `data` 只读、`session` 是回合号、`toast` 是 UI。
+/// 想用现成的 [`crate::ctx::Sources`] 也不行：那里 `pilot` 是 `Res`，
+/// 而这里必须 `ResMut`（要发经验）。
+#[allow(clippy::too_many_arguments)]
 fn grant_stamina(
     mut stamina: ResMut<Stamina>,
     mut pilot: ResMut<Pilot>,
@@ -3603,8 +4060,34 @@ fn grant_stamina(
     pool: Res<CardPool>,
     roster: Res<crate::board::Roster>,
     data: Res<GameData>,
+    mut session: ResMut<crate::run::Session>,
     mut toast: ResMut<Toast>,
 ) {
+    // 回合号 = **结算那一刻**记下的"刚推进到的回合"（见 `Session::round_no`）。
+    //
+    // # 这里曾经读的是 `BattleSession`，而它在实机上是空的
+    //
+    // 原实现读 `Option<Res<BattleSession>>` 的 `wave_no + 1`，注释写着
+    // "读不到会话（无头夹具 / 战斗还没建）就按不结算经验处理"。
+    // 但 `BattleSession` 由 `cleanup_battle` 在 `OnExit(Battle)` 移除，
+    // 而这个系统跑在 `OnExit(Reward)`——**它永远读不到**。
+    // 于是自然经验在实机上一分都没发过，棋手只能靠花体力升级；
+    // 而症状是"等级比设计表慢"，看起来像数值问题。
+    //
+    // 单测发现不了它：`逐回合开张…` 直接调 `start_round`，绕过了这个系统；
+    // 抓到它的是**实机日志**——那一行打出了"第 — 回合 · 自然经验 +0"。
+    //
+    // 换成 `Session::round_no` 之后也不能改读 `Run::wave_no()`：清完房、
+    // 下一房还没装进来的那一帧它被 `min(len)` 钳住，过地图那一回合会少发。
+    //
+    // # 还要再挡一次"回头重打"
+    //
+    // 输一波会退回本房第一波。重打那一场本身不发（`RoundOpen::Retry`），
+    // 但重打赢了之后会照常结算下一回合——于是"输 → 重打 → 再赢"能把
+    // 同一回合的经验领两次。`claim_round` 只在**推进过上一次最远点**时放行。
+    let round = session.round_no;
+    let grant = session.claim_round();
+    let open = grant.map_or(RoundOpen::Unknown, RoundOpen::Advance);
     let r = start_round(
         &mut stamina,
         &mut pilot,
@@ -3612,7 +4095,38 @@ fn grant_stamina(
         &pool.0,
         &roster,
         &data.config,
-        false,
+        open,
+    );
+
+    // 这一回合到底发了什么，写成**一行**。
+    //
+    // 原来只在升级时打印经验，于是"第 1 回合 0 / 拍卖 3 / 普通 1"这条规则
+    // 在实机上根本读不出来——规则写对了也没人验得了，只能靠单测。
+    // 体力与经验是同一个入口结算的，分成两行则"这回合发了几点经验"永远要心算。
+    //
+    // 三种"0 经验"必须能被区分开：重打（规则不许）、过地图那一帧（没有下一波）、
+    // 以及回合号还没推进（刚开一局）。混成一个 +0，下一次排查就得重新推一遍。
+    let kind = match (round, grant) {
+        (Some(r), Some(_)) if data.config.pilot.natural.is_auction(r) => " · 拍卖回合",
+        (Some(_), None) => " · 重打，经验不重复发",
+        (None, _) => " · 没有下一波",
+        _ => "",
+    };
+    // 返还单独成段，不并进 `自然经验 +N`：那 2 点不是这一回合的规则给的，
+    // 是"升级本身又还了你一点"（朱武 / 勤学）。并进去之后，
+    // 读日志的人看到拍卖回合 `+5` 会以为时点表写错了。
+    let refund = if r.xp_refunded > 0 {
+        format!(" · 升级返还 +{}", r.xp_refunded)
+    } else {
+        String::new()
+    };
+    println!(
+        "新回合（第 {} 回合{kind}）：体力 {} → {} / {} · 自然经验 +{}{refund}",
+        round.map_or_else(|| "—".to_string(), |r| r.to_string()),
+        r.stamina_before,
+        stamina.current,
+        stamina.max,
+        r.xp_gained
     );
 
     if r.level_after > r.level_before {
@@ -3625,15 +4139,11 @@ fn grant_stamina(
             "棋手：Lv{} → Lv{}（+{} 经验），人口上限 {}",
             r.level_before,
             r.level_after,
-            data.config.pilot.xp_per_wave,
+            r.xp_gained,
             pilot.deploy_cap(&data.config)
         );
     } else if r.gained > 0 {
         toast.show(format!("新回合：体力 +{}", r.gained));
-        println!(
-            "新回合：体力 {} → {} / {}",
-            r.stamina_before, stamina.current, stamina.max
-        );
     } else {
         toast.show("新回合：体力已满");
     }
@@ -3698,59 +4208,378 @@ fn sync_talent_effects(
         .set_faith_bonus_per_wave(bonus.faith_per_wave.max(0) as u32);
 }
 
-/// 花体力买棋手经验（`E` 键）。
+/// 花体力买棋手经验的**唯一规则入口**（`E` 键与按钮共用）。
 ///
-/// 这是"公共投资 vs 私兵"在操作层的落点：按一次 E 就少买一张牌。
-/// 所以提示里必须同时给出**代价与收益**，否则玩家会把升级当成免费的。
-fn buy_pilot_xp(
-    keys: Res<ButtonInput<KeyCode>>,
-    mut stamina: ResMut<Stamina>,
-    mut pilot: ResMut<Pilot>,
-    data: Res<GameData>,
-    mut toast: ResMut<Toast>,
+/// 这是"公共投资 vs 私兵"在操作层的落点：按一次就少买一张牌。
+/// 提示里必须同时给出**代价与收益**，否则玩家会把升级当成免费的；
+/// 升级时还要点出天赋已解锁——那是这一笔钱真正买到的东西。
+///
+/// # 补齐制（`docs/29 §3`）
+///
+/// 一次点击付清**当前等级的全额缺口**，不是"买 2 点"。
+/// 允许零存的话，升级会被拆成无感的碎片消费，而"这笔体力买战力还是
+/// 买等级"是本作唯一的公共投资决策。补齐制下，"还差 1 点"和"还差 6 点"
+/// 的体力成本差异是刚性的，自然经验白送的那几点才有真实的省体力价值。
+fn try_buy_pilot_xp(
+    stamina: &mut Stamina,
+    pilot: &mut Pilot,
+    roster: &crate::board::Roster,
+    pool: &[Card],
+    config: &Config,
+    toast: &mut Toast,
 ) {
-    if !keys.just_pressed(KeyCode::KeyE) {
+    if crate::pilot::talent_locked(pilot) {
         return;
     }
-    if crate::pilot::talent_locked(&pilot) {
-        return;
-    }
-    let cfg = &data.config.economy.stamina;
     if pilot.progress.is_max() {
         toast.show("棋手已满级（Lv6）");
         return;
     }
-    if stamina.current < cfg.xp_cost {
-        toast.warn(format!("体力不足：买经验要 {} 点", cfg.xp_cost));
+    let Some(cost) = pilot.energy_to_next(config) else {
+        toast.show("棋手已满级（Lv6）");
+        return;
+    };
+    // 缺口为 0 只会出现在"经验刚好够、还没结算"的那一帧；这不是可购买的状态。
+    if cost == 0 {
+        toast.show("经验已满，等待结算");
         return;
     }
-    stamina.current -= cfg.xp_cost;
-    // 花掉的体力在提示里换算成"牌"：3 点一张，2 点一次经验。
-    // 不换算的话，玩家感觉不到"升一级 = 少买一张牌"。
-    let ups = pilot.add_xp(cfg.xp_per_buy, &data.config);
-    match ups.last() {
-        Some(up) => {
+    if stamina.current < cost {
+        // 说清差多少，而不是只说"不够"：补齐制下玩家需要知道攒到哪一步。
+        toast.warn(format!(
+            "体力不足：升 Lv{}→{} 要 {cost} 点，还差 {}",
+            pilot.level(),
+            pilot.level() + 1,
+            cost - stamina.current
+        ));
+        return;
+    }
+    stamina.current -= cost;
+    let gap = pilot.to_next(config).unwrap_or(0);
+    // 走 `gain_xp`：先按当前阵容刷新返还加成。上阵朱武之后这一手会多还 2 点，
+    // 而那 2 点可能直接推动下一级——所以用 `gain_xp` 的返回值，不要自己再加。
+    let gain = pilot.gain_xp(gap, roster, pool, config);
+    match gain.last_level() {
+        Some(level) => {
+            let talent = if pilot.has_pending_talent() {
+                " · 天赋三选一已解锁"
+            } else {
+                ""
+            };
+            let refund = if gain.refunded > 0 {
+                format!(" · 升级返还 +{}", gain.refunded)
+            } else {
+                String::new()
+            };
             toast.show(format!(
-                "棋手 Lv{}（-{} 体力）：人口上限 {} 人",
-                up.level,
-                cfg.xp_cost,
-                pilot.deploy_cap(&data.config)
+                "棋手 Lv{level}（-{cost} 体力）：人口上限 {} 人{talent}{refund}",
+                pilot.deploy_cap(config)
             ));
             println!(
-                "棋手升至 Lv{}：人口 {} / 商店 {} 阶",
-                up.level,
-                pilot.deploy_cap(&data.config),
-                pilot.rank_cap(&data.config)
+                "棋手升至 Lv{}：-{cost} 体力 / +{gap} 经验{refund} · 人口 {} / 商店 {} 阶{talent}",
+                level,
+                pilot.deploy_cap(config),
+                pilot.rank_cap(config)
             );
         }
         None => {
-            let left = pilot.to_next(&data.config).unwrap_or(0);
-            toast.show(format!(
-                "棋手经验 +{}（-{} 体力），还差 {left}",
-                cfg.xp_per_buy, cfg.xp_cost
-            ));
+            // 补齐制下"付了钱没升级"只可能是满级竞态；照实报，不吞掉这笔钱。
+            stamina.current += cost;
+            toast.warn(format!("升级未结算，{cost} 体力已退回"));
         }
     }
+}
+
+/// `E` 键入口。按钮走同一个 [`try_buy_pilot_xp`]，不许两套价格。
+///
+/// # 为什么允许 `too_many_arguments`
+///
+/// 与 `grant_stamina` 同一条：这八项分属四组（按键 / 状态 / 两份可写资源 /
+/// 三份只读数据 / toast），没有哪一组是可收的。`roster` 与 `pool` 是这一轮
+/// 新加的——买经验要按当前阵容算升级返还，拿不到阵容就只能发旧价。
+#[allow(clippy::too_many_arguments)]
+fn buy_pilot_xp(
+    keys: Res<ButtonInput<KeyCode>>,
+    state: Res<State<AppState>>,
+    mut stamina: ResMut<Stamina>,
+    mut pilot: ResMut<Pilot>,
+    roster: Res<crate::board::Roster>,
+    pool: Res<CardPool>,
+    data: Res<GameData>,
+    mut toast: ResMut<Toast>,
+) {
+    if *state.get() != AppState::Ready || !keys.just_pressed(KeyCode::KeyE) {
+        return;
+    }
+    try_buy_pilot_xp(
+        &mut stamina,
+        &mut pilot,
+        &roster,
+        &pool.0,
+        &data.config,
+        &mut toast,
+    );
+}
+
+/// 点「升级棋手」按钮。与 `E` 同一判据、同一扣费、同一天赋解锁。
+///
+/// 参数多一个 `roster` / `pool`，理由同 [`buy_pilot_xp`]：返还量按阵容算。
+#[allow(clippy::too_many_arguments)]
+fn click_pilot_upgrade(
+    _: On<PointerClick>,
+    state: Res<State<AppState>>,
+    mut stamina: ResMut<Stamina>,
+    mut pilot: ResMut<Pilot>,
+    roster: Res<crate::board::Roster>,
+    pool: Res<CardPool>,
+    data: Res<GameData>,
+    mut toast: ResMut<Toast>,
+) {
+    if *state.get() != AppState::Ready {
+        return;
+    }
+    try_buy_pilot_xp(
+        &mut stamina,
+        &mut pilot,
+        &roster,
+        &pool.0,
+        &data.config,
+        &mut toast,
+    );
+}
+
+/// 点「棋手天赋」：打开时按当前 `Pilot` 重建正文，再点一次收起。
+fn click_pilot_book(
+    _: On<PointerClick>,
+    mut commands: Commands,
+    mut root: Query<&mut Node, With<PilotBookRoot>>,
+    body: Query<Entity, With<PilotBookBody>>,
+    pilot: Res<Pilot>,
+    data: Res<GameData>,
+    mut shop: ResMut<Shop>,
+) {
+    let Ok(node) = root.single_mut() else {
+        return;
+    };
+    if node.display == Display::None {
+        // 与商店互斥：两块面板抢的是同一片屏幕中央。
+        shop.open = false;
+        open_talent_book(&mut commands, &mut root, &body, &pilot, &data.config);
+    } else {
+        close_talent_book(&mut root, "再次点击按钮");
+    }
+}
+
+/// `T` 键与按钮同一条路径：开/关的是同一个面板，不做第二份状态。
+///
+/// # 为什么这里允许 `too_many_arguments`
+///
+/// 八个形参里没有一个是可省的：键盘与状态是闸门，命令与两个查询是面板本身，
+/// `Pilot` 与 `config` 是正文的数据源，`Shop` 是"与商店互斥"那一条规则。
+/// 收进 `SystemParam` 只是把同样八行挪到别处，再添一层要单独维护的样板——
+/// 而真正需要共享的那部分（开 / 关）已经在 `open_talent_book` /
+/// `close_talent_book` 里了。
+#[allow(clippy::too_many_arguments)]
+fn pilot_book_hotkey(
+    keys: Res<ButtonInput<KeyCode>>,
+    state: Res<State<AppState>>,
+    mut commands: Commands,
+    mut root: Query<&mut Node, With<PilotBookRoot>>,
+    body: Query<Entity, With<PilotBookBody>>,
+    pilot: Res<Pilot>,
+    data: Res<GameData>,
+    mut shop: ResMut<Shop>,
+) {
+    if *state.get() != AppState::Ready || !keys.just_pressed(KeyCode::KeyT) {
+        return;
+    }
+    let Ok(node) = root.single_mut() else {
+        return;
+    };
+    if node.display == Display::None {
+        shop.open = false;
+        open_talent_book(&mut commands, &mut root, &body, &pilot, &data.config);
+    } else {
+        close_talent_book(&mut root, "再按一次 T");
+    }
+}
+
+/// 面板开着时，棋手一变（买经验 / 选天赋）就重画。
+///
+/// 不重画的症状很具体：面板上写着 `Lv2 · 0/6`，玩家在它背后按了 `E`，
+/// 等级涨了、天赋解锁了，而眼前这张表还是旧的——他会以为升级没生效。
+fn refresh_pilot_book(
+    pilot: Res<Pilot>,
+    data: Res<GameData>,
+    mut commands: Commands,
+    root: Query<&Node, With<PilotBookRoot>>,
+    body: Query<Entity, With<PilotBookBody>>,
+) {
+    if !pilot.is_changed() {
+        return;
+    }
+    let Ok(node) = root.single() else { return };
+    if node.display == Display::None {
+        return;
+    }
+    if let Ok(body) = body.single() {
+        fill_talent_book(&mut commands, body, &pilot, &data.config);
+    }
+}
+
+/// `TOG_TALENT_BOOK`：进整备页时把面板摆出来，只为截图。
+///
+/// 只做一次（`Local<bool>`），否则玩家关掉之后每一帧又会被重新打开。
+///
+/// 走的是玩家那条 `open_talent_book`，不是直接改 `Display`：调试开关若能
+/// 造出玩家到不了的状态（商店与天赋册同时开着），那它拍到的"证据"
+/// 就不是这个游戏的样子——而需求④修的正是那个状态。
+fn debug_open_talent_book(
+    mut commands: Commands,
+    mut root: Query<&mut Node, With<PilotBookRoot>>,
+    body: Query<Entity, With<PilotBookBody>>,
+    pilot: Res<Pilot>,
+    data: Res<GameData>,
+    mut shop: ResMut<Shop>,
+    mut done: Local<bool>,
+) {
+    if *done || !crate::flags::get().talent_book {
+        return;
+    }
+    if root.single().is_err() {
+        return;
+    }
+    // 与按钮 / `T` 键同一条规则：开天赋册就收起商店。
+    shop.open = false;
+    open_talent_book(&mut commands, &mut root, &body, &pilot, &data.config);
+    *done = true;
+}
+
+/// 把「已解锁的天赋」与「还没解锁的路径」写进面板。
+///
+/// 全部从 `Pilot` 与 `pilot.ron` 现算：面板不缓存任何等级/档位，
+/// 否则买经验之后就会出现"面板与结算各说一个数"的第二次真源。
+fn fill_talent_book(commands: &mut Commands, body: Entity, pilot: &Pilot, config: &Config) {
+    commands.entity(body).despawn_related::<Children>();
+    let lines = talent_book_lines(pilot, config);
+    commands.entity(body).with_children(|p| {
+        for line in lines {
+            let color = if line.hot { INK_HOT } else { line.color };
+            p.spawn((
+                Text::new(line.text),
+                text_style(line.size, color),
+                Pickable::IGNORE,
+            ));
+        }
+    });
+}
+
+/// 天赋面板的一行。`hot` 是"这一行是标题/当前可做的事"，颜色由它决定。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TalentBookLine {
+    pub text: String,
+    pub size: f32,
+    pub hot: bool,
+    /// 非标题行的颜色（`hot` 为真时被覆盖）。
+    pub color: Color,
+}
+
+/// 天赋面板的**全部文案**，纯函数。
+///
+/// 抽出来不是为了复用，是为了可测：面板一旦只能靠截图验证，
+/// "已解锁 1 个"与"还差 2 级"这类数字错了也没人会发现。
+pub(crate) fn talent_book_lines(pilot: &Pilot, config: &Config) -> Vec<TalentBookLine> {
+    let mut out = Vec::new();
+    let mut push = |text: String, size: f32, hot: bool, color: Color| {
+        out.push(TalentBookLine {
+            text,
+            size,
+            hot,
+            color,
+        });
+    };
+
+    let level = pilot.level();
+    let xp = pilot.progress.xp();
+    let name = pilot.name(config);
+    let progress = match pilot.to_next(config) {
+        Some(left) => format!("Lv{level} · 经验 {xp} · 还差 {left} 升 Lv{}", level + 1),
+        None => format!("Lv{level} · 已满级"),
+    };
+    push(format!("{name} · {progress}"), 12.0, false, INK_DIM);
+
+    // ── 已解锁 ──
+    push(
+        format!("已解锁天赋（{}）", pilot.taken.len()),
+        13.0,
+        true,
+        INK_HOT,
+    );
+    if pilot.taken.is_empty() {
+        push(
+            "尚未获得。升到 Lv2 会解锁第一次三选一。".to_string(),
+            12.0,
+            false,
+            INK_DIM,
+        );
+    }
+    for id in &pilot.taken {
+        let Some(t) = config.pilot.talents.items.iter().find(|t| &t.id == id) else {
+            // 配置里查不到：如实说，不假装它还在。
+            push(format!("· {id}（配置里已不存在）"), 12.0, false, INK_DIM);
+            continue;
+        };
+        let pending = if t.status == tog_config::pilot::TalentStatus::Live {
+            ""
+        } else {
+            "（未实装）"
+        };
+        push(
+            format!("· {} · {}{pending}", t.name, t.desc),
+            12.0,
+            false,
+            INK,
+        );
+    }
+
+    // ── 待解锁路径 ──
+    push("解锁路径".to_string(), 13.0, true, INK_HOT);
+    for lv in 1..=tog_core::pilot::MAX_LEVEL {
+        let cfg = config.pilot.level(lv);
+        let Some(tier) = cfg.talent_tier else {
+            continue;
+        };
+        let (state, color) = if level >= lv {
+            ("已解锁".to_string(), INK)
+        } else {
+            (format!("还差 {} 级", lv - level), INK_DIM)
+        };
+        push(
+            format!(
+                "· Lv{lv} {}档 · 三选一 · 人口 {} · {state}",
+                tier.name(),
+                cfg.deploy_cap
+            ),
+            12.0,
+            false,
+            color,
+        );
+    }
+
+    if let Some(offer) = pilot.pending_talent() {
+        push(
+            format!(
+                "待选：Lv{} {}档 {} 张 · 按 1/2/3 选",
+                offer.level,
+                offer.tier.name(),
+                offer.ids.len()
+            ),
+            12.0,
+            true,
+            INK_HOT,
+        );
+    }
+    out
 }
 
 /// 阵容容量跟着棋手等级与人口修正走。
@@ -3823,6 +4652,8 @@ mod tests {
             // 与上面 `role: "核心"` 一致。两个字段分开写是夹具的代价，
             // 但真实构造点（`CardPool::from_config`）用的是同一个 `god.role`。
             is_core: true,
+            // 夹具卡没有经验被动。测"朱武在场返还"时单独构造，不靠改这一行。
+            xp_on_level_up: 0,
         }
     }
 
@@ -3917,6 +4748,187 @@ mod tests {
         assert_eq!(st.current, 5, "应扣 3 点体力");
         assert!(hand.slots[0].is_some(), "卡应进第一格");
         assert!(shop.offers[0].is_none(), "货架该位置应清空");
+    }
+
+    /// 按钮与 `E` 走的是同一条买经验规则：补齐制扣体力、升级、弹出天赋三选一。
+    ///
+    /// 这条钉住的是**补齐制**：一次点击的价格 = 本级缺口，不是固定档。
+    /// 钉法用"两次点击"而不是"扣了多少钱"——第一次点击必然升到 Lv2
+    /// （缺口 7 全额付清），第二次点击的价格是 Lv2→3 的缺口 13，
+    /// 于是两次之后体力恰好少了 7+13。若哪天有人把它改回"2 体力买 2 经验"，
+    /// 这条会立刻红，而不是等到玩家发现"按钮写 13、扣了 2"。
+    #[test]
+    fn 买经验按补齐制一次付清本级缺口() {
+        use crate::pilot::Pilot;
+        use tog_config::pilot::PilotId;
+
+        let data = GameData::load().expect("测试要能读到 config 目录");
+        let mut p = Pilot::for_pilot(&data.config, PilotId::Traveler);
+        let mut st = stamina(40);
+        let mut toast = Toast::default();
+        let rate = data.config.economy.stamina.xp_per_energy;
+
+        // ① 第一次：Lv1→2 缺口 7，付 7×汇率，恰好升一级。
+        let first = p.energy_to_next(&data.config).expect("Lv1 应可升级");
+        assert_eq!(first, 7 * rate, "Lv1→2 的缺口是 7 经验");
+        try_buy_pilot_xp(
+            &mut st,
+            &mut p,
+            &crate::board::Roster::empty(3),
+            &[],
+            &data.config,
+            &mut toast,
+        );
+        assert_eq!(p.level(), 2, "付清缺口必须升级");
+        assert_eq!(st.current, 40 - first, "扣的必须是缺口，不是固定档");
+        assert!(p.has_pending_talent(), "升级必须弹出天赋三选一");
+
+        // ② 选掉天赋再买第二次：Lv2→3 缺口 13。
+        let _ = p.pick_talent(0, &data.config);
+        let second = p.energy_to_next(&data.config).expect("Lv2 应可升级");
+        assert_eq!(second, 13 * rate, "Lv2→3 的缺口是 13 经验");
+        try_buy_pilot_xp(
+            &mut st,
+            &mut p,
+            &crate::board::Roster::empty(3),
+            &[],
+            &data.config,
+            &mut toast,
+        );
+        assert_eq!(p.level(), 3);
+        assert_eq!(st.current, 40 - first - second);
+    }
+
+    /// 体力不足时**一分不扣**，而且提示里要写出还差多少。
+    ///
+    /// 补齐制把"差一点"变成一件很贵的事：缺口 13 而手上 12，点一下
+    /// 什么都不会发生。若不提示差额，玩家会以为按钮坏了——
+    /// 这是补齐制唯一的体感代价，必须由文案补上。
+    #[test]
+    fn 体力不足时不扣钱且提示差额() {
+        use crate::pilot::Pilot;
+        use tog_config::pilot::PilotId;
+
+        let data = GameData::load().expect("测试要能读到 config 目录");
+        let mut p = Pilot::for_pilot(&data.config, PilotId::Traveler);
+        let mut toast = Toast::default();
+        let cost = p.energy_to_next(&data.config).expect("Lv1 应可升级");
+        let mut st = stamina(cost - 1);
+
+        try_buy_pilot_xp(
+            &mut st,
+            &mut p,
+            &crate::board::Roster::empty(3),
+            &[],
+            &data.config,
+            &mut toast,
+        );
+        assert_eq!(st.current, cost - 1, "不够就必须一分不扣");
+        assert_eq!(p.level(), 1, "不够就不该升级");
+        assert!(
+            toast.text.contains("还差 1"),
+            "提示要说清差多少，实际是「{}」",
+            toast.text
+        );
+    }
+
+    /// 天赋面板要同时回答两件事：我已经拿到什么、下一条在哪一级。
+    #[test]
+    fn 天赋面板列出已解锁与还差几级() {
+        use crate::pilot::Pilot;
+        use tog_config::pilot::PilotId;
+
+        let data = GameData::load().expect("测试要能读到 config 目录");
+        let mut p = Pilot::for_pilot(&data.config, PilotId::Traveler);
+
+        // 一条都没拿：先说清楚"怎么才能拿到"。
+        let empty = talent_book_lines(&p, &data.config);
+        assert!(
+            empty.iter().any(|l| l.text.contains("尚未获得")),
+            "空账必须给出下一步，而不是一片空白"
+        );
+
+        p.add_xp(data.config.pilot.level(1).xp_to_next, &data.config);
+        let picked = p.pick_talent(0, &data.config).expect("应能选中一张");
+        let name = picked.0.name.clone();
+        let lines = talent_book_lines(&p, &data.config);
+        let text: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+        assert!(
+            text.iter().any(|t| t.contains("已解锁天赋（1）")),
+            "拿了一张就该写 1"
+        );
+        assert!(
+            text.iter()
+                .any(|t| t.contains(&name) && t.contains(&picked.0.desc)),
+            "已解锁列表要带效果说明"
+        );
+        assert!(
+            text.iter()
+                .any(|t| t.contains("Lv2") && t.contains("已解锁")),
+            "Lv2 的档位应标已解锁"
+        );
+        assert!(
+            text.iter().any(|t| t.contains("还差")),
+            "未到的等级应写清差几级，而不是只画一个灰点"
+        );
+    }
+
+    /// 货架高光只认"名字已经在场上"，不认手里有没有同名。
+    #[test]
+    fn 货架高光认已上阵的同名英雄() {
+        use crate::board::{GodEntry, PantheonView, Roster};
+
+        let god = |name: &str| GodEntry {
+            id: 1,
+            name: name.to_string(),
+            pantheon: PantheonView {
+                id: "Metal".to_string(),
+                name: "金".to_string(),
+                color: Color::WHITE,
+                is_neutral: false,
+            },
+            proto: ProtoKeyCfg::Warrior,
+            level: 1,
+            merges: 0,
+            awake: false,
+            rank: 1,
+            art: tog_core::Art::Cleave,
+            row: 0,
+            col: 3,
+            is_core: false,
+        };
+        let mut roster = Roster::empty(3);
+        assert!(roster.deploy(god("关胜")).is_some());
+        let mut same = card(3);
+        same.name = "关胜".to_string();
+        let mut other = card(3);
+        other.name = "朱仝".to_string();
+        assert!(offer_is_deployed(&same, &roster));
+        assert!(!offer_is_deployed(&other, &roster));
+        // 手里有同名但没上场时不高光：高光问的是"买来能不能合成"。
+        let empty = Roster::empty(3);
+        assert!(!offer_is_deployed(&same, &empty));
+    }
+
+    /// 新牌排在最右已有牌之后，不去填左边打出去留下的洞。
+    #[test]
+    fn 新牌追加到手牌最右侧() {
+        let mut h = hand(4, 0);
+        h.slots[0] = Some(HandCard::Hero(card(9)));
+        h.slots[2] = Some(HandCard::Hero(card(10)));
+        assert!(h.push(HandCard::Hero(card(11))));
+        assert!(h.slots[3].is_some(), "应落在第 3 格，不是空的第 1 格");
+        assert!(
+            h.slots[1].is_none(),
+            "旧空位保持空，画面仍是左到右连续的一排"
+        );
+
+        // 右边顶到上限时才回退填洞，此时画面依然连贯。
+        let mut full_right = hand(3, 0);
+        full_right.slots[0] = Some(HandCard::Hero(card(9)));
+        full_right.slots[2] = Some(HandCard::Hero(card(10)));
+        assert!(full_right.push(HandCard::Hero(card(11))));
+        assert!(full_right.slots[1].is_some());
     }
 
     #[test]
@@ -4243,8 +5255,164 @@ mod tests {
         assert_eq!(shop.affordable(1), None, "都买不起时返回 None");
     }
 
-    /// 新回合必须换货。
+    /// 逐回合开张：第 1 回合 0、拍卖回合 3、其余 1，且**只发一次**。
     ///
+    /// 这条钉的是**接线**而不是规则。`config_contract` 已经钉住
+    /// `natural.for_round` 返回什么，但"返回的那个数有没有真的加到棋手身上"
+    /// 是另一段代码（`start_round` → `add_natural_xp`）。那一段写错的样子有三种：
+    /// 忘加、加两遍、把拍卖回合算成 1+3=4——三种都不报错，
+    /// 只有玩家那边的等级表会慢慢偏，而偏差会被归因成"数值没调好"。
+    ///
+    /// 走真接口而不是直接调 `add_natural_xp`：这个测试存在的理由，
+    /// 就是它经过的路径必须和 `grant_stamina` 完全一样。
+    #[test]
+    fn 逐回合开张按规则发经验且不叠加拍卖() {
+        let c = Config::load_dir(&Config::default_dir()).expect("配置应能加载");
+        let pool: Vec<Card> = (0..8)
+            .map(|i| {
+                let mut k = card(3);
+                k.name = format!("神{i}");
+                k
+            })
+            .collect();
+        let mut shop = shop_with(3);
+        // 上限给足：这里要看的是经验，不是体力被截断后的分支。
+        let mut stamina = Stamina {
+            current: 0,
+            max: 999,
+            per_turn: 3,
+            reroll_cost: 1,
+        };
+        let mut pilot = Pilot::from_config(&c);
+        let roster = crate::board::Roster::empty(6);
+        let curve = crate::pilot::xp_curve(&c);
+
+        let mut total = 0;
+        for round in 1..=22u8 {
+            let r = start_round(
+                &mut stamina,
+                &mut pilot,
+                &mut shop,
+                &pool,
+                &roster,
+                &c,
+                RoundOpen::Advance(round),
+            );
+            let want = c.pilot.natural.for_round(round);
+            assert_eq!(
+                r.xp_gained, want,
+                "第 {round} 回合：报出来的经验与配置不一致"
+            );
+            total += want;
+            assert_eq!(
+                pilot.progress.xp_total(&curve),
+                total,
+                "第 {round} 回合：加到棋手身上的经验不是 Σ for_round"
+            );
+            // 策划案 §4.2 的第一条：第 1 回合开局必须是 Lv1 / 0 经验。
+            if round == 1 {
+                assert_eq!(pilot.level(), 1, "第 1 回合不许开局就升级");
+                assert_eq!(pilot.progress.xp(), 0, "第 1 回合不发经验");
+            }
+        }
+
+        // 22 波里拍卖落在 4/8/12/16/20 共 5 次，其余 16 次是普通回合：
+        // Σ = 0 + 5×3 + 16×1 = 31。若把拍卖写成 1+3=4，这里会是 36。
+        assert_eq!(
+            total,
+            5 * c.pilot.natural.auction + 16 * c.pilot.natural.battle,
+            "Σ 应等于 5 次拍卖 + 16 次普通（第 1 回合 0）"
+        );
+        assert_eq!(total, 31, "22 波纯自然经验的累计值");
+        assert!(
+            pilot.progress.xp_total(&curve) < 87,
+            "22 波纯自然经验不该够到满级（累计需求 87）"
+        );
+    }
+
+    /// 朱武在场时，升级会返还经验，且**从自然经验这条路上也享受**。
+    ///
+    /// 这条钉的是接线的第三处：`start_round` 必须走 `gain_natural_xp`
+    /// （先 `sync_xp_bonus` 再结算），而不是裸的 `add_xp`。
+    /// 写错的样子很具体：花钱买的经验有返还、每波自然经验没有——
+    /// 同一套规则两个价，而玩家只会觉得"返还时有时无"。
+    #[test]
+    fn 自然经验也享受升级返还() {
+        use crate::board::{GodEntry, PantheonView};
+
+        let c = Config::load_dir(&Config::default_dir()).expect("配置应能加载");
+        let mut pool: Vec<Card> = (0..8)
+            .map(|i| {
+                let mut k = card(3);
+                k.name = format!("神{i}");
+                k
+            })
+            .collect();
+        // 第一张挂上经验被动，模拟"朱武"。
+        pool[0].xp_on_level_up = 2;
+
+        let mut roster = crate::board::Roster::empty(6);
+        roster.deploy(GodEntry {
+            id: 1,
+            name: pool[0].name.clone(),
+            pantheon: PantheonView {
+                id: "Metal".to_string(),
+                name: "金".to_string(),
+                color: Color::WHITE,
+                is_neutral: false,
+            },
+            proto: ProtoKeyCfg::Mage,
+            level: 1,
+            merges: 0,
+            awake: false,
+            rank: 4,
+            art: tog_core::Art::Bulwark,
+            row: 0,
+            col: 0,
+            is_core: false,
+        });
+
+        let mut shop = shop_with(3);
+        let mut stamina = Stamina {
+            current: 0,
+            max: 999,
+            per_turn: 3,
+            reroll_cost: 1,
+        };
+        let mut pilot = Pilot::from_config(&c);
+        let curve = crate::pilot::xp_curve(&c);
+
+        let mut natural = 0;
+        let mut refunded = 0;
+        for round in 1..=22u8 {
+            let r = start_round(
+                &mut stamina,
+                &mut pilot,
+                &mut shop,
+                &pool,
+                &roster,
+                &c,
+                RoundOpen::Advance(round),
+            );
+            natural += r.xp_gained;
+            refunded += r.xp_refunded;
+        }
+
+        assert!(refunded > 0, "朱武在场，22 波里必然有升级，返还不能是 0");
+        assert_eq!(
+            pilot.progress.xp_total(&curve),
+            natural + refunded,
+            "进度 = 自然经验 + 升级返还，不能有第三个来源"
+        );
+        // 返还是"每升一级 +2"，所以它必然是偶数、且不超过 2×升级次数。
+        assert_eq!(refunded % 2, 0, "每级返还 2 点，总量必为偶数");
+        assert!(
+            refunded <= 2 * u32::from(tog_core::pilot::MAX_LEVEL),
+            "返还量 {refunded} 超过「每级 2 点 × 最多 5 次升级」"
+        );
+    }
+
+    /// 新回合必须换货。
     /// 这条钉的是"回合之所以是回合"：只加体力不换货的话，第二波看到的
     /// 三张牌和第一波一模一样，整备就退化成"看旧货架"。
     ///
@@ -4277,7 +5445,7 @@ mod tests {
             &pool,
             &roster,
             &c,
-            false,
+            RoundOpen::Advance(2),
         );
         assert_eq!(first.gained, 3, "常规回合按 per_turn 恢复");
         assert_eq!(shop.turn, 1);
@@ -4291,7 +5459,7 @@ mod tests {
             &pool,
             &roster,
             &c,
-            false,
+            RoundOpen::Advance(3),
         );
         let b: Vec<String> = names(&shop.offers);
         assert_ne!(a, b, "连续两回合的货架不该一模一样");
@@ -4727,7 +5895,7 @@ mod tests {
             &pool,
             &roster,
             &c,
-            false,
+            RoundOpen::Advance(1),
         );
         assert_eq!(
             shop.offers[0].as_ref().map(|c| c.name.as_str()),
@@ -4760,6 +5928,7 @@ mod tests {
         let mut pilot = Pilot::from_config(&c);
         let roster = crate::board::Roster::empty(6);
 
+        // `None`：背水重打同一波，不结算自然经验。
         let r = start_round(
             &mut stamina,
             &mut pilot,
@@ -4767,7 +5936,7 @@ mod tests {
             &pool,
             &roster,
             &c,
-            true,
+            RoundOpen::Retry { refill: true },
         );
         assert_eq!(stamina.current, 12, "背水 = 补满");
         assert_eq!(r.gained, 10);
@@ -4797,6 +5966,8 @@ mod tests {
             awake_mult: c.shop.pools.awake_pv_mult,
             pact_need: 3,
             rallied: false,
+            round_no: None,
+            xp_round: 0,
         };
 
         let base_reroll = c.economy.stamina.reroll_cost;

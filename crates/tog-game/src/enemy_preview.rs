@@ -31,21 +31,11 @@
 //! 玩家在整备期看到的敌人，重打时还是同一批——相克与站位应该是可规划的。
 
 use bevy::prelude::*;
+use tog_config::combat::ProtoKeyCfg;
 use tog_core::combat::{Stats, Unit};
 
 use crate::data::GameData;
 use crate::run::Session;
-
-/// 一份预览对应的那一波。任一字段变化都要重新生成。
-///
-/// `enemy_pv` 进 key 是因为重打有神火折扣：同一个房间，重打时敌人确实更弱，
-/// 面板不能沿用上一次的强度。
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-pub(crate) struct PreviewKey {
-    pub room: u8,
-    pub wave_no: usize,
-    pub enemy_pv: u32,
-}
 
 /// 一尊敌人的完整情报。
 #[derive(Clone, Debug)]
@@ -56,6 +46,10 @@ pub(crate) struct EnemyUnit {
     pub rank: u8,
     /// 三条定位轴的展示串，例如 `远程·物理·主将`。
     pub proto_label: String,
+    /// 属性原型。战斗里据此决定**弹道形态**（弓手抛射 / 枪手直射 / 法师曲线）。
+    ///
+    /// 与 `range` / `kind` 同源，不是另算一份：三者都来自这张敌将牌。
+    pub proto: ProtoKeyCfg,
     /// 站位（前排 / 中排 / 后排）。
     ///
     /// 单列一个字段而不是让界面按 `row` 现算：布阵规则改了之后，
@@ -77,12 +71,25 @@ pub(crate) struct EnemyUnit {
     /// 词条（战斗里参与连携）。
     pub tags: Vec<tog_core::TagSlot>,
     /// 由 PV 反查的展示等级。
-    pub level: u16,
-    /// 是否金身（本房 BOSS）。
     ///
-    /// **它只是标识，不参与属性乘区**：敌人属性一律按本波战力摊分，
-    /// 多给一个 ×1.20 就是偷偷改平衡，而这件事在面板上根本看不出来。
+    /// 合成会把它往上顶（同名卡 = +`same_name_levels` 级），与玩家侧
+    /// 「同名卡打出去 = 该神 +N 级」是同一条规则、同一份配置。
+    pub level: u16,
+    /// 是否金身。两个来源：本房 BOSS，或同名卡合成到满。
+    ///
+    /// # 两种金身不是一回事
+    ///
+    /// BOSS 的 ★ 是**标识**，不参与属性乘区（敌人属性一律按本波战力摊分，
+    /// 多给一个 ×1.20 就是偷偷改平衡，而这件事在面板上根本看不出来）。
+    /// 合成来的 ★ 是**成长**：与玩家觉醒同一条规则，真的乘 `awake_mult`。
+    /// 所以下面还留一个 `awake_from_merge`——面板必须能分开说这两句话。
     pub awake: bool,
+    /// 这张牌是否已经**合成觉醒**（区别于 BOSS 标识）。
+    pub awake_from_merge: bool,
+    /// 这张牌已合成几次（0..=`same_name_max_stacks`）。
+    pub merges: u8,
+    /// 编成里的牌 id。合成按它累计（跨房同名才算同一张牌）。
+    pub card_id: String,
     /// 这一尊分到的战力。
     pub pv: f32,
     pub row: u8,
@@ -91,6 +98,8 @@ pub(crate) struct EnemyUnit {
     pub range: u8,
     /// 设定说明（面板最后一行）。
     pub note: String,
+    /// 敌方棋手给这一尊兑现的装备 / 天赋 / 锦囊。
+    pub ai: crate::enemy_ai::EnemyBuff,
 }
 
 impl EnemyUnit {
@@ -111,19 +120,45 @@ impl EnemyUnit {
         .with_range(self.range)
         .with_func(self.func)
         .with_tags(self.tags.clone())
+        // 敌方装备与玩家走同一条触发执行路径：只加白值不挂触发器，
+        // 卡面写着"每 4 击"却永远不发生，玩家读到的就是一句谎话。
+        .with_gear(self.ai.triggers.clone())
     }
 }
 
 /// 整备期与战斗期共享的敌方阵容。空 `units` 表示当前没有可打的波次。
 #[derive(Resource, Default)]
 pub(crate) struct EnemyPreview {
-    pub key: PreviewKey,
+    /// 这一份预览对应的房号（日志与面板的"房 N"）。
+    ///
+    /// 曾经还有一个 `PreviewKey` 装着 (房, 波, 战力) 用来判断"这一波有没有变"。
+    /// 它被 `PreviewLog` 取代了：重打折扣会让同一个房的战力在两次弹跳里
+    /// 给出两个数，key 每帧都在变，判据形同虚设（见 `prepare_enemy_preview`）。
+    pub room: u8,
     pub units: Vec<EnemyUnit>,
     pub total_pv: f32,
     pub act_name: String,
     pub act_desc: String,
     pub boss_name: Option<String>,
     pub boss_mechanic: Option<String>,
+    /// 这一级相对波次基准 PV 的加成百分点，面板与战报都要报出来。
+    pub ai_power_pct: i16,
+    /// AI 应对的玩家画像。
+    pub ai_situation: tog_core::AiSituation,
+    /// AI 实际打出的牌名（装备 / 天赋 / 锦囊），按顺序显示。
+    pub ai_cards: Vec<String>,
+    /// 敌方棋手的账本摘要：`Lv4 · 3/13 · 已买 12 体力 · 觉醒 1 尊`。
+    ///
+    /// 由 [`crate::enemy_pilot::EnemyPilot::summary`] 现算后存进来，
+    /// 不让 HUD 自己去拼：面板写"Lv4"而账本算的是另一级，是这类
+    /// 双份展示最容易出的错，而它看起来只是"数字有点怪"。
+    pub ai_summary: String,
+    /// 这一波谁靠合成长了多少（`步兵 合1 → Lv9`）。空表示没人长。
+    ///
+    /// 存下来而不是在构建时直接打印：这个函数一次切换会被调两遍
+    /// （整备 + 开战各一次），直接打印会让同一行在日志里重复出现，
+    /// 而"日志重复"看起来像是个循环 bug，实机已经误伤过一次。
+    pub grown: Vec<String>,
 }
 
 impl EnemyPreview {
@@ -239,7 +274,12 @@ fn line_label(row: u8, deepest: u8) -> &'static str {
 /// 属性还正常"——一个看起来像 bug、其实像正常的状态。返回 `None`
 /// 会让整备面板直接空掉，而 `Config::check_enemy_cards` 在加载期就会拦住。
 #[must_use]
-pub(crate) fn build_enemy_preview(session: &Session, data: &GameData) -> Option<EnemyPreview> {
+pub(crate) fn build_enemy_preview(
+    session: &Session,
+    data: &GameData,
+    player_roster: &crate::board::Roster,
+    enemy: &crate::enemy_pilot::EnemyPilot,
+) -> Option<EnemyPreview> {
     let wave = session.wave()?;
     let enemy_pv = session.run.enemy_pv().unwrap_or(wave.enemy_pv) as f32;
     let seats = crate::state::ENEMY_SEATS;
@@ -247,10 +287,15 @@ pub(crate) fn build_enemy_preview(session: &Session, data: &GameData) -> Option<
         return None;
     }
     let per = enemy_pv / seats.len() as f32;
-    let level = data
-        .rules
-        .level
-        .level_for_mult(per / data.rules.base_stats.atk.max(1.0));
+    // 等级与玩家**同一把尺子**：整队战力 → 等价棋手等级。
+    //
+    // 这里曾经是 `per / base_stats.atk`（单兵战力 ÷ 基准攻击）。它漏了
+    // 玩家侧的两处除法（摊到 n 尊、以及 `player_headroom` 余量），
+    // 于是整队 110 的敌人被夹成 Lv1，而 Lv18 的玩家打不过它——
+    // 实机日志里就是「县衙弓手 Lv1」对「侯健 Lv18」，两边各说各话。
+    // 换算只留一个出口（`run::level_of_team_pv`），面板、头顶牌、日志
+    // 三处都读它，才不会有第二个口径。
+    let level = crate::run::level_of_team_pv(enemy_pv, &data.rules, &data.config);
     let room_element = data.config.enemies.room_element(wave.room);
     // 房号 1..=15 → 幕 1..=3。房号是唯一真相，不另存一份 act。
     let act = (wave.room.saturating_sub(1) / 5) + 1;
@@ -338,6 +383,7 @@ pub(crate) fn build_enemy_preview(session: &Session, data: &GameData) -> Option<
             name: card.name.clone(),
             rank: card.rank,
             proto_label: tog_core::BattleRole::of(proto.range, kind, func).label(),
+            proto: proto.key,
             line: line_label(row, deepest),
             tag: tag_label,
             pantheon: element.map_or_else(String::new, |e| format!("{}系", e.name())),
@@ -350,27 +396,106 @@ pub(crate) fn build_enemy_preview(session: &Session, data: &GameData) -> Option<
             tags,
             level,
             awake: boss_card == Some(card.id.as_str()) && boss.is_some(),
+            // 合成成长由下面的 `apply_growth` 统一兑现：它要读账本、
+            // 还要按等级表把属性抬一遍，塞进这个字面量会让两处各算一遍。
+            awake_from_merge: false,
+            merges: 0,
+            card_id: card.id.clone(),
             pv: per,
             row,
             col,
             range: proto.range,
             note: card.note.clone(),
+            ai: crate::enemy_ai::EnemyBuff::default(),
         });
     }
 
+    // ── 敌方棋手落子 ──
+    //
+    // 放在编成之后、封装预览之前：AI 只改动属性与词条，不改站位与身份。
+    // "谁站哪儿"仍由 `formation_order` 决定，"他是谁"仍由敌将牌决定。
+    //
+    // 先结算**成长**（同名卡合成 → 等级 → 觉醒），再兑现**这一回合打的牌**：
+    // 前者是这尊敌人自己攒出来的，后者是棋手这一手打出去的。顺序反过来
+    // 不会算出不同的数（都在同一组线性属性上做乘法），但 `apply` 结尾那句
+    // "PV 按兑现后的属性反算"会漏掉成长那一份，面板就会报一个小了的"敌 N"。
+    let growth = crate::enemy_ai::apply_growth(&mut units, data, enemy);
+    let situation = crate::enemy_ai::read_situation(player_roster, data);
+    let plan = tog_core::enemy_ai::plan(
+        &data.config.enemy_ai.levels(),
+        &data.config.enemy_ai.tactics(),
+        &crate::enemy_ai::catalog(&data.config),
+        enemy.level(),
+        situation,
+    );
+    // 只取"加成了多少"与"打了哪几张"。等级不在这里带出去：面板与日志都读
+    // `enemy.summary()`（账本现算），两处各存一份 Lv 迟早会写出两个数。
+    // `p.level` 与 `enemy.level()` 恒等——前者就是后者查表得来的。
+    let (ai_power_pct, situation, ai_cards) = match plan {
+        Some(p) => {
+            let cards = crate::enemy_ai::apply(&p, data, &mut units);
+            (p.power_pct, p.situation, cards)
+        }
+        // 账本等级必在表内（表覆盖 1..=MAX_LEVEL），走不到这里。
+        // 真走到了也宁可"没有加成"而不是"按 1 级给一整套牌"。
+        None => (0, situation, Vec::new()),
+    };
+    // 面板上的"敌 N"必须是兑现后的实际战力：AI 加了装备与等级以后
+    // 还沿用曲线原值，会让玩家按一个假数字做布阵决定。
+    let total_pv = units.iter().map(|u| u.pv).sum();
+
+    // 等级**最后才算**，而且按兑现后的战力反查。
+    //
+    // # 为什么不能沿用建队时那个数
+    //
+    // 建队时算的是"这一波的设计战力"，而成长（同名卡）与棋手打出的装备牌
+    // 会把某一尊抬得比设计值高得多。实机就是这样：房 1 的设计战力 110，
+    // 兑现之后整队 162，而卡面还写着 Lv1——玩家看到的是
+    // 「Lv1 弓手打赢我 Lv18」，输赢与数字完全反向。
+    //
+    // 所以等级是**结果的标签，不是输入**：所有加成落定之后，
+    // 每一尊按自己的战力反查一次。反查用 `u.pv × 队数`，
+    // 因为玩家的等级是按整队 PV 定的（`god_pv` 会把整队摊到 n 尊），
+    // 单兵战力必须先还原成整队口径，两侧才是同一把尺子。
+    let units_n = units.len().max(1) as f32;
+    for u in &mut units {
+        u.level = crate::run::level_of_team_pv(u.pv * units_n, &data.rules, &data.config);
+    }
+
     Some(EnemyPreview {
-        key: PreviewKey {
-            room: wave.room,
-            wave_no: session.run.wave_no(),
-            enemy_pv: enemy_pv as u32,
-        },
+        room: wave.room,
         units,
-        total_pv: enemy_pv,
+        total_pv,
         act_name: modifier.map_or_else(String::new, |m| m.name.clone()),
         act_desc: modifier.map_or_else(String::new, |m| m.desc.clone()),
         boss_name: boss.map(|b| b.name.clone()),
         boss_mechanic: boss.map(|b| b.mechanic.clone()),
+        ai_power_pct,
+        ai_situation: situation,
+        ai_cards,
+        ai_summary: enemy.summary(&data.config),
+        grown: growth,
     })
+}
+
+/// 敌情日志的去重键。
+///
+/// # 为什么单独成一个资源，而不是系统的 `Local`
+///
+/// [`prepare_enemy_preview`] 挂在 `OnEnter(Ready)` 与 `OnEnter(Battle)`
+/// **两处**，而 Bevy 给每个挂载点各建一个系统实例、各带一份 `Local`。
+/// 于是"整备建一次、开战建一次"这句话是对的，日志却是同一行念两遍——
+/// 实机就是这样，而且看起来像"某个系统在空转"。
+///
+/// 资源是全局唯一的一份，两次挂载读到的是同一个键。
+#[derive(Resource, Default)]
+pub(crate) struct PreviewLog {
+    /// 上一次打印出去的敌情正文。
+    enemy: String,
+    /// 上一次打印出去的敌棋手一行。
+    pilot: String,
+    /// 上一次打印出去的成长行（与战力无关，单独去重）。
+    grown: String,
 }
 
 /// 在切进整备 / 切进战斗时重建预览。
@@ -381,9 +506,14 @@ pub(crate) fn build_enemy_preview(session: &Session, data: &GameData) -> Option<
 pub(crate) fn prepare_enemy_preview(
     session: Res<Session>,
     data: Res<GameData>,
+    pilot: Res<crate::pilot::Pilot>,
+    roster: Res<crate::board::Roster>,
+    enemy: Res<crate::enemy_pilot::EnemyPilot>,
     mut preview: ResMut<EnemyPreview>,
+    // 上一次真正打印出去的那几行。见 `PreviewLog`。
+    mut log: ResMut<PreviewLog>,
 ) {
-    match build_enemy_preview(&session, &data) {
+    match build_enemy_preview(&session, &data, &roster, &enemy) {
         Some(next) => {
             // 同一份敌情只打印一次。
             //
@@ -393,26 +523,78 @@ pub(crate) fn prepare_enemy_preview(
             // 一次抖动就变成每帧一行敌情——而它看起来只是"日志有点多"，
             // 真正的症状是那个循环本身。
             //
-            // `PreviewKey` 就是为这件事存在的：它是 (房, 波, 战力) 的三元组，
-            // 三者都相同意味着"这一波没有变"。
-            let changed = preview.key != next.key;
+            // # 为什么判据是"打印出来的文本"（2026-12-08 实机）
+            //
+            // 原本靠一个 `PreviewKey`（房 + 波 + 战力）判断"这一波有没有变"。
+            // 它被打穿了：重打折扣让同一个房在两次弹跳里给出 162 / 137 两个数，
+            // key 每帧都在变，闸形同虚设，日志刷成两行交替。
+            //
+            // 现在直接比**要打印的文本**：文本没变就不打。这比给 key 再加字段稳，
+            // 因为它不会漏掉将来新加进日志的任何一项。
+            //
             // 日志按**座位顺序**打印，并带站位与射程：布阵规则改完之后，
             // "谁站前排"是唯一能在无人值守日志里核对的东西——
             // 只打名字的话，排序对错在日志上完全看不出来。
+            //
+            // 合成过的牌带 `★` 与次数：需求要的是"敌方会合成、会变强"，
+            // 而单测只能证明账本算对了，实机上它到底有没有长到单位身上，
+            // 只有这一行能答。玩家等级一并报出，两边的 `Lv` 才是可对照的。
             let names: Vec<String> = next
                 .units
                 .iter()
-                .map(|u| format!("{}[{}/{}/射{}]", u.name, u.line, u.proto_label, u.range))
+                .map(|u| {
+                    let star = if u.awake_from_merge { "★" } else { "" };
+                    let merge = if u.merges > 0 {
+                        format!("·合{}", u.merges)
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "{}{star} Lv{}[{}/{}/射{}]{merge}",
+                        u.name, u.level, u.line, u.proto_label, u.range
+                    )
+                })
                 .collect();
-            if changed {
-                println!(
-                    "▶ 敌情：房 {} · {} 尊 · 总战力 {:.0} · 幕「{}」 · {}",
-                    next.key.room,
-                    next.units.len(),
-                    next.total_pv,
-                    next.act_name,
-                    names.join(" / ")
-                );
+            // 成长与打牌各记一笔：成长是"对面自己攒出来的"，
+            // 出牌是"这一手打出去的"。混成一行之后，玩家分不清
+            // 对面是靠积累还是靠这一波的运气。
+            //
+            // 三行各用各的去重键。共用一个键的后果是实机看到的：
+            // "总战力"会随重打折扣在 162 / 137 之间抖，于是同一句
+            // "步兵 合1 → Lv9"和同一行"敌棋手 Lv2 · 1/13"被反复重印，
+            // 而它们其实一个字都没变。
+            let grown = next.grown.join(" / ");
+            if !grown.is_empty() && grown != log.grown {
+                println!("▶ 敌将成长：{grown}");
+                log.grown.clone_from(&grown);
+            }
+            let text = format!(
+                "▶ 敌情：房 {} · {} 尊 · 总战力 {:.0} · 幕「{}」 · {}",
+                next.room,
+                next.units.len(),
+                next.total_pv,
+                next.act_name,
+                names.join(" / ")
+            );
+            if text != log.enemy {
+                println!("{text}");
+                log.enemy.clone_from(&text);
+            }
+            let text = format!(
+                "▶ 敌棋手：{} · 玩家 Lv{} · +{}% · 应对「{}」 · 牌 {}",
+                next.ai_summary,
+                pilot.level(),
+                next.ai_power_pct,
+                crate::enemy_ai::situation_name(next.ai_situation),
+                if next.ai_cards.is_empty() {
+                    "—".to_string()
+                } else {
+                    next.ai_cards.join(" / ")
+                }
+            );
+            if text != log.pilot {
+                println!("{text}");
+                log.pilot.clone_from(&text);
             }
             *preview = next;
         }
@@ -508,6 +690,7 @@ mod tests {
             name: "县衙弓手".to_string(),
             rank: 1,
             proto_label: "远程·物理·主将".to_string(),
+            proto: ProtoKeyCfg::Ranger,
             line: "前排",
             tag: "霜蚀".to_string(),
             pantheon: "木系".to_string(),
@@ -524,11 +707,15 @@ mod tests {
             ],
             level: 12,
             awake: true,
+            awake_from_merge: false,
+            merges: 0,
+            card_id: "xian_ya_gong_shou".to_string(),
             pv: 38.0,
             row: 0,
             col: 2,
             range: 3,
             note: "测试敌".to_string(),
+            ai: crate::enemy_ai::EnemyBuff::default(),
         }
     }
 
@@ -561,6 +748,99 @@ mod tests {
         let p = EnemyPreview::default();
         assert!(p.units.is_empty());
         assert!(p.find(100).is_none());
+    }
+
+    // ── 敌方合成 → 编成（需求③的接线判据）──────────────────────
+
+    /// 起手那一站的 `Session`。只填预览需要的几项，其余取配置原值。
+    fn session() -> Session {
+        let data = GameData::load().expect("测试要能读到 config 目录");
+        let plan = data.config.run_plan(1).expect("幕一应能装配");
+        let pools = &data.config.shop.pools;
+        Session {
+            run: crate::run::build_run(&plan, &data.rules),
+            plan,
+            rank_levels: pools.rank_levels,
+            merge_levels: pools.same_name_levels,
+            merge_max: pools.same_name_max_stacks,
+            awake_mult: pools.awake_pv_mult,
+            pact_need: pools.pact_need,
+            rallied: false,
+            round_no: None,
+            xp_round: 0,
+        }
+    }
+
+    /// 账本里觉醒的那一尊，必须真的带着 ★ 与更高的属性出现在编成里。
+    ///
+    /// # 为什么这条必须从 `build_enemy_preview` 进
+    ///
+    /// `apply_growth` 自己算对只是一半，另一半是"它有没有被调用"。
+    /// 前两批已经两次栽在同一处：单测全绿、实机没接线。所以这里读的是
+    /// 最终那份 [`EnemyPreview`]——面板与战斗都只认它。
+    #[test]
+    fn 合成过的敌人在编成里带星且更强() {
+        let data = GameData::load().expect("测试要能读到 config 目录");
+        let session = session();
+        let roster = crate::board::Roster::empty(6);
+        let max = data.config.shop.pools.same_name_max_stacks;
+
+        // 房 1 的编成里有「步兵」（`bu_bing`）。把账本推到它觉醒。
+        let mut led = crate::enemy_pilot::EnemyPilot::default();
+        let pool = vec!["bu_bing".to_string()];
+        for round in 1..=max + 1 {
+            led.advance(Some(round), &pool, &data.config);
+        }
+        assert!(
+            led.is_awake("bu_bing"),
+            "先证明账本觉醒了，否则下面什么也没测"
+        );
+
+        let blank = crate::enemy_pilot::EnemyPilot::default();
+        let before = build_enemy_preview(&session, &data, &roster, &blank).expect("房 1 应有敌情");
+        let after = build_enemy_preview(&session, &data, &roster, &led).expect("房 1 应有敌情");
+
+        let pick = |p: &EnemyPreview, id: &str| -> EnemyUnit {
+            p.units
+                .iter()
+                .find(|u| u.card_id == id)
+                .unwrap_or_else(|| panic!("房 1 的编成里应当有 {id}"))
+                .clone()
+        };
+        let (a, b) = (pick(&before, "bu_bing"), pick(&after, "bu_bing"));
+        assert_eq!(b.merges, max, "合成次数要落到编成里那一尊身上");
+        assert!(b.awake_from_merge, "★ 只标合成觉醒，不标 BOSS");
+        assert!(b.awake, "面板的星标读的是 `awake`");
+        assert!(b.level > a.level, "等级要涨：Lv{} → Lv{}", a.level, b.level);
+        assert!(
+            b.stats.max_hp > a.stats.max_hp,
+            "属性要跟着涨，否则面板写着觉醒、打起来是裸的"
+        );
+        assert!(
+            after.total_pv > before.total_pv,
+            "面板的「敌 N」必须跟着涨：{:.0} → {:.0}",
+            before.total_pv,
+            after.total_pv
+        );
+
+        // 同一份预览里比"合过的"与"没合过的"：两者共享同一套全局乘区
+        // （等级预算、装备、天赋），所以这个比值只反映合成那一份。
+        // 跨预览比绝对值是不行的——账本觉醒时对面也升了级，全局乘区跟着变。
+        let ratio = |p: &EnemyPreview| {
+            let hp = |id: &str| {
+                p.units
+                    .iter()
+                    .find(|u| u.card_id == id)
+                    .map_or(0.0, |u| u.stats.max_hp)
+            };
+            hp("bu_bing") / hp("du_tou").max(1e-6)
+        };
+        assert!(
+            ratio(&after) > ratio(&before) * 1.05,
+            "合过的那尊必须比同场的没合过的那尊更硬：{:.3} → {:.3}",
+            ratio(&before),
+            ratio(&after)
+        );
     }
 
     // ── 布阵规则 ──────────────────────────────────────────────

@@ -314,6 +314,26 @@ pub enum TalentEffect {
         /// 本局神火上限降多少（当前火跟着降到新上限）。
         flame_cost: u8,
     },
+    /// 棋手**每升一级**额外返还多少经验（`docs/29 §7`）。
+    ///
+    /// # 为什么它不是「属性」
+    ///
+    /// 它不进战斗、不改任何单位的数值，只改**升级这条曲线的斜率**。
+    /// 放进 `TalentBonus` 是为了让"这一局的经验加成"有一个聚合点：
+    /// 英雄被动（朱武）与天赋走同一个加法，`Pilot::xp_bonus` 一次读全。
+    ///
+    /// # 为什么必须在升级时读取，而不是拿到天赋时结算
+    ///
+    /// 它在**升级事件**上触发。若在拿到它的那一刻就把经验加回去，
+    /// 等于"选这张牌白送 N 点"，而它的卖点恰恰是"往后每一级都便宜一点"——
+    /// 前者是一张一次性兑换券，后者才是一条策略。
+    ///
+    /// 也因此：本次升级**拿到**的这条天赋，不会在这次升级里生效。
+    /// 加成在 `Pilot::add_xp` 开头快照一次，之后的连锁只按快照算。
+    XpOnLevelUp {
+        /// 每次升级返还多少经验（= 等量体力，汇率在 `economy.ron`）。
+        amount: u32,
+    },
 }
 
 impl TalentEffect {
@@ -339,7 +359,8 @@ impl TalentEffect {
             | Self::AscendLowest { .. }
             | Self::ChainOnDeath
             | Self::TierCapBonus { .. }
-            | Self::BorrowStamina { .. } => None,
+            | Self::BorrowStamina { .. }
+            | Self::XpOnLevelUp { .. } => None,
         }
     }
 
@@ -375,6 +396,9 @@ impl TalentEffect {
             // 它不进 `TalentBonus`（那本账记的是"持续修正"），所以在 `add` 里
             // 什么都不留是**正确的**，不是漏了一个落点。
             | Self::BorrowStamina { .. } => true,
+            // 升级返还的消费者是 `Pilot::xp_bonus`：每次升级读一次账，
+            // 与英雄被动（朱武）同一条加法。它不改战斗数值，所以不进属性乘区。
+            Self::XpOnLevelUp { .. } => true,
             Self::Resonance { .. }
             | Self::StaminaCarryOver { .. }
             | Self::OnDeathBuff { .. }
@@ -471,6 +495,12 @@ pub struct TalentBonus {
     pub reroll_delta: i8,
     /// 手牌上限变化。
     pub hand_delta: i8,
+    /// 棋手每升一级额外返还的经验（`docs/29 §7`）。
+    ///
+    /// 与英雄被动（`Card::xp_on_level_up`）分开记，最后在
+    /// `Pilot::xp_bonus` 里相加：日志要能说清"这 2 点是朱武给的还是天赋给的"，
+    /// 合成一个数之后就只剩"总共 +N"，排查时得回去数配置。
+    pub xp_on_level_up: u32,
 }
 
 impl TalentBonus {
@@ -500,6 +530,9 @@ impl TalentBonus {
             }
             TalentEffect::HandSlots { delta } => {
                 self.hand_delta = self.hand_delta.saturating_add(delta);
+            }
+            TalentEffect::XpOnLevelUp { amount } => {
+                self.xp_on_level_up = self.xp_on_level_up.saturating_add(amount);
             }
             // 即时效果：选牌那一刻一次性结算（`tog-game::pilot::apply_instant`）。
             // 这里留空是对的——它不是一条持续修正，聚合进账本会让
@@ -1071,8 +1104,8 @@ pub fn effective_capacity(base: u8, mods: impl IntoIterator<Item = i8>, geometri
 pub struct PilotFile {
     /// 格式版本。
     pub schema_version: u32,
-    /// 每个整备回合的保底经验。
-    pub xp_per_wave: u32,
+    /// 自然经验（回合推进这条轨）。
+    pub natural: NaturalXp,
     /// 六级表。
     pub levels: Vec<LevelCfg>,
     /// 四位棋手。
@@ -1081,6 +1114,56 @@ pub struct PilotFile {
     pub skills: Vec<SkillCfg>,
     /// 天赋三档。
     pub talents: TalentsCfg,
+}
+
+/// 自然经验的三个数与拍卖时点。
+///
+/// # 为什么这三条规则只能有一个出口
+///
+/// 策划案 §4.2 的规则 A 说得很直白：**拍卖回合只发 3，不发 1**，不是 4。
+/// 这是本系统最容易写错的一处——只要有一个调用点把"回合基础经验"和
+/// "拍卖奖励"当成两笔分别发放，就会变成 1+3。而它的症状是**玩家更快到 6 级**，
+/// 看起来像配平偏松，不像 bug。
+///
+/// 所以三个数一起进来，由 [`NaturalXp::for_round`] 一个函数算出唯一答案，
+/// 配置里不存在第二个加法点。
+#[derive(Debug, Clone, Deserialize)]
+pub struct NaturalXp {
+    /// 第 1 回合发多少。策划案定为 0：开局必须是 Lv1 / 0 经验。
+    pub first_round: u32,
+    /// 普通回合（战斗结算）。
+    pub battle: u32,
+    /// 拍卖回合。**替换** `battle`，不是叠加。
+    pub auction: u32,
+    /// 哪几回合是拍卖回合（1 起）。
+    pub auction_rounds: Vec<u8>,
+}
+
+impl NaturalXp {
+    /// 第 `round` 回合的自然经验。`round` 从 1 起。
+    ///
+    /// 三个分支的**顺序**有意义：先判第 1 回合，再判拍卖。
+    /// 反过来写（先判拍卖）会让"第 1 回合恰好是拍卖回合"这种配置
+    /// 直接发 3 点——而开局经验必须是 0，否则"初始等级为 1"这句话
+    /// 在下一回合就不成立了。
+    ///
+    /// `round == 0` 按第 1 回合处理：调用方漏传时宁可少发，不要多发。
+    #[must_use]
+    pub fn for_round(&self, round: u8) -> u32 {
+        if round <= 1 {
+            return self.first_round;
+        }
+        if self.auction_rounds.contains(&round) {
+            return self.auction;
+        }
+        self.battle
+    }
+
+    /// 这一回合是不是拍卖回合。
+    #[must_use]
+    pub fn is_auction(&self, round: u8) -> bool {
+        round > 1 && self.auction_rounds.contains(&round)
+    }
 }
 
 impl PilotFile {

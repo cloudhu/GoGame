@@ -245,7 +245,13 @@
     effects: [
         // ── 第一档：1–2 阶，每种 3 张 ──
         ( id: "grade_up",  name: "传法", bracket: 1, desc: "选 1 名神祇 +3 级" ),
-        ( id: "free_swap", name: "换位", bracket: 1, desc: "免费移动 1 个阵位" ),
+        // 换位（原 `free_swap`，"免费移动 1 个阵位"）在 2026-12-08 被替换。
+        // 它描述的是一件**本来就不花体力**的事：整备期的布阵是拖拽，
+        // 没有任何移动收费。于是"免费移动一次"的实际效果是零，
+        // 而一张写着效果、开出来什么都没发生的牌，比没有这张牌更糟。
+        // 位置让给「研读会」：它走 `Pilot::gain_xp`，会连锁升级、也会排天赋。
+        ( id: "study",     name: "研读会", bracket: 1, desc: "棋手经验 +3（可连锁升级）",
+          effect: Some(Xp(3)) ),
         ( id: "reroll_dir",name: "洗练", bracket: 1, desc: "重抽 1 件装备的铸造方向" ),
         ( id: "faith_gain",name: "香火", bracket: 1, desc: "立即获得 800 香火",
           effect: Some(Faith(800)) ),
