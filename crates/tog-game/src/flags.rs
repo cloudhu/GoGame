@@ -109,6 +109,14 @@ pub struct Flags {
     /// 两个都是键盘。没有这个开关，"第一局到底能不能靠掉落+铸造通关"
     /// 就只能靠人手点一遍，而人手点的那一遍不会留下可 diff 的日志。
     pub auto_forge: bool,
+    /// `TOG_START_SEED=<u64>`：固定起手装备牌的随机种子（十进制或 `0x` 十六进制）。
+    ///
+    /// 默认从系统熵取种子，于是每次启动、每次重开的起手装备牌都不同——
+    /// 这正是"随机一张装备牌"的字面要求。但截图与量具需要在两次运行之间
+    /// 对账：设了它以后，第 N 次发牌始终是同一件，画面才可 diff。
+    /// 解析失败按"没设"处理（走熵），而不是退回一个写死的牌——
+    /// 那会让一个手滑的开关值重新制造"永远冰心"的旧问题。
+    pub start_seed: Option<u64>,
     /// `TOG_EXPORT_PARTY=<path>`：每次开战把**装配好的双方单位**写成对账文件。
     ///
     /// 存在的理由见 `tog_config::party`：量具与实机各自装配一遍，
@@ -152,6 +160,14 @@ static FLAGS: LazyLock<Flags> = LazyLock::new(|| {
             .unwrap_or(0),
         gear_all: on("TOG_GEAR_ALL"),
         auto_forge: on("TOG_AUTO_FORGE"),
+        start_seed: std::env::var("TOG_START_SEED").ok().and_then(|s| {
+            let s = s.trim();
+            if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                u64::from_str_radix(hex, 16).ok()
+            } else {
+                s.parse::<u64>().ok()
+            }
+        }),
         // 空串按"没设"处理：`TOG_EXPORT_PARTY=` 这种写法（脚本里删值没删键）
         // 若当成路径，会写出一个名为空串的文件——在 Windows 上是一个报错，
         // 在别的平台上可能被解释成当前目录。

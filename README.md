@@ -306,6 +306,9 @@ TOG_DEBUG_INPUT=1                # 叠加输入层诊断：每次点击的 count
 `TOG_AUTO_EQUIP=n`（把**全队**补到 n 件装备，每神 `per_god: 3` 槽封顶；整备页先人人一件，
 开战前再把剩下的补上）/ `TOG_SHOP`（启动即展开商店）/
 `TOG_DEMO_HAND=n`（直接塞 n 张手牌，用来看折叠态——买到 8 张要按 7 次 A，截图验证不了）/
+`TOG_START_SEED=<u64>`（**固定起手装备牌**的随机种子，十进制或 `0x` 前缀；
+默认取系统熵，每次启动/重开换牌，20 件成装件件可能；设了它第 N 次发牌才可复现，
+截图逐像素 diff 走这条路径）/
 `TOG_SIM_INPUT=click|deploy|drag|merge|full|select|awake|inspect|gear|sell|battle`（合成指针事件跑手势脚本）/
 `TOG_DEBUG_INPUT`（输入层诊断：count、拖拽位移、落点格子）。
 

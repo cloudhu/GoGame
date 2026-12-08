@@ -432,6 +432,20 @@ struct Dissolve {
     base: f32,
 }
 
+/// 阵亡时这一方的模型是否要销毁。
+///
+/// 敌人的模型每场都重新生成（`spawn_ready_enemies`），死了就该溶解消失；
+/// 玩家的 `GodRoot` 属于**局内状态**，跨波复用，销毁就再也回不来。
+/// 抽成纯函数是为了让"玩家永不因阵亡掉模型"这条能被单测钉住——
+/// 它此前只是 `play_events` 里一个 `if` 的隐含语义，改错了没有任何报错。
+#[must_use]
+fn disposes_on_death(side: Side) -> bool {
+    match side {
+        Side::Player => false,
+        Side::Enemy => true,
+    }
+}
+
 // ── 插件 ────────────────────────────────────────────────────────────────
 
 pub(crate) struct VfxPlugin;
@@ -644,11 +658,23 @@ fn play_events(
                     } else {
                         ENEMY_TINT
                     };
-                    commands.entity(entity).remove::<March>().insert(Dissolve {
-                        age: 0.0,
-                        dur: 0.45,
-                        base: t.scale.x,
-                    });
+                    // 只有敌人溶解消失。玩家的 `GodRoot` 是**局内实体**：
+                    // 它只在 `setup_board`（开局）与 `play_card`（上阵）里生成，
+                    // 撤离只发生在出售与觉醒回手两条**玩家主动**的路径上。
+                    // 早先这里对双方都插 `Dissolve`，0.45 秒后 `despawn`：
+                    // 战斗单位每波从 `Roster` 重建，模型却没人重建——
+                    // 于是"战死后不来下一波"的玩家看到的是棋盘上永久少一个人，
+                    // 更没法把同名卡拖上去合成升级。规则层明明是对的，
+                    // 症状却长得像"复活机制坏了"，而报错一行都没有。
+                    // 玩家阵亡的可观测面由 `board::animate_downs` 负责：
+                    // 倒下 90°，下一波开战自动扶正，实体始终留在棋盘上。
+                    if disposes_on_death(side) {
+                        commands.entity(entity).remove::<March>().insert(Dissolve {
+                            age: 0.0,
+                            dur: 0.45,
+                            base: t.scale.x,
+                        });
+                    }
                     spawn_sparks(
                         &mut commands,
                         &mut meshes,
@@ -1272,5 +1298,14 @@ mod tests {
         let other = damage_label(10.0, false, false, slot_tint(1)).1.to_srgba();
         let d = (plain.red - other.red).abs() + (plain.blue - other.blue).abs();
         assert!(d > 0.1, "换个人出手，颜色应该换");
+    }
+
+    /// 这一条钉的是"棋盘上人没了"那次事故：玩家阵亡走溶解 → `despawn`，
+    /// 下一波 `begin_battle` 重建了战斗单位却没重建模型，于是那尊神永久消失，
+    /// 同名卡也没法拖上去合成。规则层从头到尾是对的，错的是表现层。
+    #[test]
+    fn 玩家阵亡不销毁模型敌人阵亡才销毁() {
+        assert!(!disposes_on_death(Side::Player));
+        assert!(disposes_on_death(Side::Enemy));
     }
 }

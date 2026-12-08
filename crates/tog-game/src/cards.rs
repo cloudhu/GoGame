@@ -31,6 +31,8 @@
 
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
+use std::sync::OnceLock;
+use std::sync::atomic::AtomicU64;
 
 use crate::board::BoardShape;
 use crate::board::Roster;
@@ -709,7 +711,7 @@ impl Plugin for CardPlugin {
 /// # 为什么抽成函数
 /// 开局与"重开一局"必须填出**一模一样**的手牌。两份实现迟早分叉，
 /// 而分叉的症状是"第二局起手比第一局少一张"，第一次遇到会以为是随机。
-fn fill_start_deck(config: &Config, pool: &[Card], slots: &mut [Option<HandCard>]) {
+fn fill_start_deck(config: &Config, pool: &[Card], slots: &mut [Option<HandCard>], seed: u64) {
     slots.fill(None);
     let mut written = 0usize;
     for item in &config.shop.start_deck {
@@ -751,16 +753,50 @@ fn fill_start_deck(config: &Config, pool: &[Card], slots: &mut [Option<HandCard>
     // 与 `start_deck`），不是互斥——"三件装备 + 一对同名"这种开局
     // 下一轮很可能想试，所以顺序写死成"先英雄后装备"，不按需穿插。
     let rest = written.min(slots.len());
-    fill_start_gear(config, &mut slots[rest..]);
+    fill_start_gear(config, &mut slots[rest..], seed);
+}
+
+/// 起手装备的进程级种子。
+///
+/// # 为什么不是写死一个常量
+///
+/// 原先种子写死，20 件成装里只有一件（冰心）会作为起手牌出现，
+/// 玩家开了十局拿到十张冰心，而代码注释把它称作"随机"。
+/// 这是**静默失效**：配置里 `start_gear: 1` 看着像随机发牌，
+/// 量具与截图也都对得上，只有真的连开两局的人才会发现。
+///
+/// 默认基线取系统熵（单调时钟 + 进程号），每次发牌再叠一个递增序号：
+/// 同一进程内重开一局也换牌，不同进程之间更不会重样。
+/// `TOG_START_SEED` 固定基线后，第 N 次发牌在两次运行间完全一致——
+/// 截图与量具要 diff，靠的就是这条可复现路径，不能靠"每次都撞巧"。
+static START_SEED_BASE: OnceLock<u64> = OnceLock::new();
+static START_SEED_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn start_seed_base() -> u64 {
+    *START_SEED_BASE.get_or_init(|| {
+        if let Some(fixed) = crate::flags::get().start_seed {
+            return fixed;
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0x5EED_0C0F_FEE1_D00D, |d| d.as_nanos() as u64);
+        split_mix(nanos ^ (std::process::id() as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+    })
+}
+
+/// 取下一次起手发牌的种子。序号进 splitmix 而不是直接异或：
+/// 连续整数异或只改低位，洗出来的牌会明显偏向某几件。
+fn next_start_seed() -> u64 {
+    let seq = START_SEED_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    split_mix(start_seed_base().wrapping_add(seq.wrapping_mul(0x9E37_79B9_7F4A_7C15)))
 }
 
 /// 往手牌里塞 `start_gear` 张随机装备牌，返回实际塞进去的张数。
 ///
-/// # 为什么要"随机"却又是确定性的
-///
-/// 种子写死（与 `Shop::run_seed` 同一个值），因为本项目所有卡面相关的截图
-/// 与量具读数都要求**可复现**：同一份配置跑两次必须给出同一手牌。
-/// "随机"在这里的意思是"不由配置逐项指定"，不是"每次不一样"。
+/// `seed` 由调用方给（`next_start_seed()`），函数本身保持纯函数：
+/// 同一份配置 + 同一颗种子 = 同一手牌，单测才能钉住"20 件件件可能"这类性质。
+/// 把熵直接读进这个函数的话，测试就只能断言"看起来差不多"，
+/// 而"永远只发第一件"这种 bug 恰恰在统计上过得去。
 ///
 /// # 为什么按原型轮转挑
 ///
@@ -768,17 +804,17 @@ fn fill_start_deck(config: &Config, pool: &[Card], slots: &mut [Option<HandCard>
 /// 而卡面确实写着"战士件"，于是这局看起来像"运气差"，
 /// 而不是"开局自己发了一手用不了的牌"。
 /// 先保证每个原型各来一件，剩下的名额再补第二件同原型。
-fn fill_start_gear(config: &Config, slots: &mut [Option<HandCard>]) -> usize {
+fn fill_start_gear(config: &Config, slots: &mut [Option<HandCard>], seed: u64) -> usize {
     let gears = &config.equipment.gear;
     let want = usize::from(config.shop.start_gear);
     if want == 0 || gears.is_empty() || slots.is_empty() {
         return 0;
     }
 
-    // 确定性顺序：按下标做一次 splitmix，再排序。等价于"用固定种子洗牌"，
-    // 但不引入 `rand` 依赖——本仓库的确定性约束不允许一个全局 RNG 进来。
+    // 按下标做一次 splitmix 再排序，等价于"用这颗种子洗牌"，
+    // 但不引入 `rand` 依赖：洗牌结果完全由 `seed` 决定，不碰全局 RNG。
     let mut order: Vec<usize> = (0..gears.len()).collect();
-    order.sort_by_key(|i| split_mix(0x5EED_0C0F_FEE1_D00D ^ (*i as u64)));
+    order.sort_by_key(|i| split_mix(seed ^ (*i as u64)));
 
     let mut picked: Vec<usize> = Vec::new();
     let mut seen_proto: Vec<ProtoKeyCfg> = Vec::new();
@@ -847,7 +883,7 @@ pub(crate) fn reset_run_start(
     shop: &mut Shop,
     pilot: &Pilot,
 ) {
-    fill_start_deck(config, &pool.0, &mut hand.slots);
+    fill_start_deck(config, &pool.0, &mut hand.slots, next_start_seed());
     stamina.current = pilot.stamina_start(config);
     stamina.per_turn = pilot.stamina_per_turn(config);
     shop.turn = 0;
@@ -976,7 +1012,16 @@ fn init_cards(mut commands: Commands, data: Res<GameData>, pilot: Res<crate::pil
     reroll_offers(&mut shop, &pool, 1, 2, pity_cfg, None, None);
 
     let mut slots = vec![None; usize::from(cfg.hand_slots)];
-    fill_start_deck(&data.config, &pool, &mut slots);
+    fill_start_deck(&data.config, &pool, &mut slots, next_start_seed());
+    println!(
+        "▶ 起手牌：{}",
+        slots
+            .iter()
+            .flatten()
+            .map(|c| c.name().to_string())
+            .collect::<Vec<_>>()
+            .join(" / ")
+    );
     // 开发期开关：`TOG_DEMO_HAND=n` 直接塞 n 张不同的牌。
     // 折叠只在 7~8 张时才发生，而"买到 8 张"要按 7 次 A——人手验证可以，
     // 截图验证不行。和 `TOG_DEMO_LEVELS` 同一条理由：可复现的画面才是证据。
@@ -4276,7 +4321,7 @@ mod tests {
 
         let mut c = Config::load_dir(&Config::default_dir()).expect("配置应能加载");
         let mut slots = vec![None; 8];
-        let n = fill_start_gear(&c, &mut slots);
+        let n = fill_start_gear(&c, &mut slots, 0x5EED_0C0F_FEE1_D00D);
         assert_eq!(
             n,
             usize::from(c.shop.start_gear),
@@ -4292,11 +4337,52 @@ mod tests {
         assert!(total > 5, "夹具假设装备库不止 5 件，实际 {total}");
         c.shop.start_gear = u8::try_from(total).unwrap();
         let mut many = vec![None; total];
-        let m = fill_start_gear(&c, &mut many);
+        let m = fill_start_gear(&c, &mut many, 0x5EED_0C0F_FEE1_D00D);
         assert_eq!(m, total);
         let b = idxs(&many);
         let uniq: std::collections::BTreeSet<usize> = b.iter().copied().collect();
         assert_eq!(uniq.len(), b.len(), "第二轮把自己又发了一遍：{b:?}");
+    }
+
+    /// 这条钉住用户报的"每次都是冰心"：20 件成装必须件件有机会当起手牌。
+    ///
+    /// 只用一条种子测不出这个问题——原来的写死种子在任何单条断言里都是
+    /// "确定且合法"的。必须枚举足够多种子，看抽到的下标集合是否覆盖全部装备。
+    #[test]
+    fn 换种子能抽到全部二十件装备() {
+        let c = Config::load_dir(&Config::default_dir()).expect("配置应能加载");
+        let total = c.equipment.gear.len();
+        assert!(total >= 20, "夹具假设至少 20 件成装，实际 {total}");
+        let mut seen = std::collections::BTreeSet::new();
+        // start_gear=1：每种子的第一件由洗牌顺序决定，20 件都该露面。
+        for seed in 0..512u64 {
+            let mut slots = vec![None; 1];
+            assert_eq!(fill_start_gear(&c, &mut slots, seed), 1);
+            if let Some(HandCard::Gear(g)) = &slots[0] {
+                seen.insert(g.idx);
+            }
+        }
+        assert_eq!(
+            seen.len(),
+            total,
+            "512 颗种子只抽到 {} 件（共 {total} 件），有牌永远发不到",
+            seen.len()
+        );
+    }
+
+    /// 固定种子 = 固定起手，这是截图能逐像素 diff 的前提。
+    #[test]
+    fn 同一种子发出同一张牌() {
+        let c = Config::load_dir(&Config::default_dir()).expect("配置应能加载");
+        let mut a = vec![None; 1];
+        let mut b = vec![None; 1];
+        fill_start_gear(&c, &mut a, 2026);
+        fill_start_gear(&c, &mut b, 2026);
+        let name = |s: &[Option<HandCard>]| match &s[0] {
+            Some(HandCard::Gear(g)) => g.name.clone(),
+            other => panic!("起手只该发装备牌，实际 {other:?}"),
+        };
+        assert_eq!(name(&a), name(&b));
     }
 
     // ── 自动购买的挑选判据（[`auto_buy_pick`]）──
