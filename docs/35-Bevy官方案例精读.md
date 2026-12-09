@@ -70,14 +70,14 @@
 | `showcase/breakout.rs` | 422 | 33判据1/3 | 完整项目的最小骨架；数据与行为分离的正面样本 |
 | `showcase/alien_cake_addict.rs` | 410 | 33判据2 · 35§4 | 资源边界取舍：查询表留 Resource，格子做实体 |
 | `app/plugin.rs` | 52 | 33判据8 · 35§6.1 | Plugin 是装配单位，不是逻辑单位 |
+| `ecs/entity_disabling.rs` | 152 | 33§11 · 35§12 · 模式14 | 禁用组件 = 默认查询过滤器；`Option<&T>` 在多组件查询里不算提及，必须 `Allow<T>` |
 
-### 0.3 B 档：只在清单里出现（16 个）
+### 0.3 B 档：只在清单里出现（15 个）
 
 读过签名或全文，但**没有写成可执行判据**。这一档是"看起来覆盖了、其实查不到"的假象。
 
 | 示例 | 行 | 现在的状态 |
 |---|---:|---|
-| `ecs/entity_disabling.rs` | 152 | **全文读过**。`Disabled` 组件能停掉实体的一切系统；没写进判据 |
 | `ecs/removal_detection.rs` | 56 | **全文读过**。`On<Remove<T>>` 触发时组件还在查询里；只在 33判据6 末尾提了一句 |
 | `ecs/observer_propagation.rs` | 122 | **全文读过**。`propagate` 让事件沿 `ChildOf` 上行；模式3 没写这一段 |
 | `ecs/custom_query_param.rs` | 227 | 扫过签名。`QueryData` / `QueryFilter` 自定义；本项目用不到 |
@@ -115,7 +115,7 @@
 |---|---|---|---|
 | **1** | `picking/` 3 | 本项目卡牌/棋盘全靠 picking 交互，`dragdrop_picking` 与拖拽穿戴直接对应 | **下一轮读这 3 个** |
 | **2** | `ui/` 里的 `ui_transform` `ui_drag_and_drop` `layout/flex_layout` `layout/grid` | 卡面版式与拖拽命中区；`ui_transform` 是 0.20 新的 UI 变换 | 同下一轮 |
-| **3** | B 档的 4 个"读过没写" | `entity_disabling` / `removal_detection` / `observer_propagation` / `game_menu`——**成本最低，只差动笔** | 半天可清 |
+| **3** | B 档剩下的 3 个"读过没写" | `removal_detection` / `observer_propagation` / `game_menu`——**成本最低，只差动笔**（`entity_disabling` 已于 §12 补完） | 半天可清 |
 | 4 | `asset/` 15 | 只有做资源热更、自定义格式、打包压缩时才需要 | 等有需求 |
 | 5 | `input/` 11 | 本项目走 picking + 少量 `ButtonInput`，够用 | 不读 |
 | 6 | `movement/` 2 | 2D 卡牌没有物理 | 不读 |
@@ -975,6 +975,159 @@ delayed.secs(2.0).entity(e).despawn();          // 1 秒后它才存在，但这
 （`Flash` / `Spark`），都必须留在 `Timer` / ttl 字段里。
 
 判断与项目对照写在 `docs/33 §10`，这里只留源码事实。
+
+---
+
+## 12. 第五轮补读：entity disabling（`ecs/entity_disabling.rs`，152 行）
+
+这是 §0 表里 B 档"全文读过却没写成判据"的第一个，也是**踩了真坑才补上的**。
+补读过程中本项目改了一版实现，实机两次失败，才把机制摸清。
+
+### 12.1 它到底是什么：默认查询过滤器，不是"跳过系统"
+
+文件头注释先把定位划清：
+
+> While disabling entities *will* make them invisible, that's not its primary purpose!
+> [`Visibility`] should be used to hide entities; disabled entities are skipped entirely,
+> which can lead to subtle bugs.
+
+实现落在 `bevy_ecs/src/entity_disabling.rs` 的 `DefaultQueryFilters` 资源上。
+`QueryState::new` 里这几行是全部秘密：
+
+```rust
+// src/query/state.rs:280
+if let Some(default_filters) = world.get_resource::<DefaultQueryFilters>() {
+    default_filters.modify_access(&mut component_access);
+    is_dense &= default_filters.is_dense(world.components());
+}
+```
+
+`modify_access` 的实现只有四行（`entity_disabling.rs:226`）：
+
+```rust
+for component_id in self.disabling_ids() {
+    if !component_access.contains(component_id) {
+        component_access.and_without(component_id);   // 补一个 Without<T>
+    }
+}
+```
+
+所以"禁用"= **给所有不提及它的查询补 `Without<T>`**。三件推论：
+
+| 路径 | 受不受影响 | 依据 |
+|---|---|---|
+| `Query` 遍历 | **受** | 上面这段 |
+| `On<Add<T>>` 等观察者 | **不受** | observer 走实体目标，不经 `QueryState` |
+| `commands.entity(e).insert/remove/despawn` | **不受** | `EntityCommands` 不查过滤，直接 `EntityWorldMut` |
+
+第三条是"卖出才销毁"能成立的前提：`despawn` 打在 `Fallen` 实体上照样有效。
+
+### 12.2 坑一：`Option<&T>` 算不算"提及"，取决于查询形状
+
+`FilteredAccess::contains` 的文档（`src/query/access.rs:900`）：
+
+> Returns true if the index is used by this `FilteredAccess` in filters or archetypal access.
+> This includes most ways to access a component, but **notably excludes `EntityRef` and
+> `EntityMut` along with anything inside `Option<T>`**.
+
+按字面理解，`Option<&Fallen>` 一律不算。但实测不是——**要看查询里有没有别的必需组件**。
+2026-12-09 在 `World` 上逐个量（同一份数据，只换查询形状）：
+
+| 查询 | 看得见被禁用实体 |
+|---|---|
+| `Option<&Fallen>` | ✅ 2 |
+| `(Entity, Option<&Fallen>)` | ✅ 2 |
+| `(Entity, &GodRoot, Option<&Fallen>)` | ❌ 1 |
+| `(Entity, &GodRoot, Option<&DiedState>, Option<&Fallen>)` | ❌ 1 |
+| `Allow<Fallen>` | ✅ |
+
+**只要出现一个必需组件，`Option<&T>` 就失效。** 原因是 `Option<&T>` 单独时会产生
+archetypal 访问（`has_archetypal` 为真），而混进元组后这条访问被合并掉了。
+
+结论：**"既要看见被禁用实体、又要读它"的查询，必须写 `Allow<T>`。**
+
+```rust
+Query<
+    (Entity, &GodRoot, Option<&DiedState>, Option<&Fallen>),  // 读
+    Allow<Fallen>,                                            // 放行
+>
+```
+
+### 12.3 本项目踩坑实录（值得完整记下来）
+
+**第一版**：`insert(Fallen)` 写在 `animate_deaths` 的 `gone == true` 分支，
+`sync_god_lifecycle` 只加了 `Option<&Fallen>`。
+
+实机症状：
+1. 朱富阵亡后，**再无任何状态日志**；侯健、龚旺照常切换。
+2. `TOG_DIAG` 打印 `主查询 1 尊 / Fallen 实体 1 个`——`With<Fallen>` 数得到，
+   主查询看不见。**这就是 §12.2 那个坑的现场。**
+3. 更早一版连 `Fallen` 都没挂上：死亡动画 0.56s，一波常常在此之前结束，
+   `gone` 永远等不到 `true`。**"禁用"只存在于理论里。**
+
+**修法两条**：
+- 挂载点从"动画播完"挪到"阵亡那一帧"（`sync` 里 `insert((DiedState, Fallen))`）；
+- `sync` 的查询补 `Allow<Fallen>`。
+
+修完后实机连续三轮闭环：
+
+```
+▶ 状态：朱富 整备 → 战斗
+▶ 状态：朱富 战斗 → 阵亡
+▶ 阵亡：朱富 倒下 · 0.56s 后消失 · 下一波原位复活
+▶ 状态：朱富 阵亡 → 整备
+▶ 复活：朱富 站回阵位（Lv4 · 满血）
+```
+
+### 12.4 坑二：子实体不受影响
+
+官方注释：*"Note that the `Disabled` component is only added to the entity, its children
+are not affected."*
+
+本项目神像是三层子实体（冠/身/底座）。只给 `GodRoot` 挂 `Fallen`：
+- **视觉没问题**——`Visibility::Hidden` 沿 `ChildOf` 继承，父隐藏则子全不可见；
+- **拾取有隐患**——子实体若挂 `Pickable` 照样能点。
+
+本项目恰好规避了：三个部件都是 `Pickable::IGNORE`，只有格子挂 `Pickable`，
+而格子不是 `GodRoot` 的子实体。**新加可拾取子部件时必须回头查这一条。**
+需要连子实体一起禁用时用 `insert_recursive`。
+
+### 12.5 自定义禁用组件：`register_disabling_component`
+
+```rust
+// src/world/mod.rs:339
+pub fn register_disabling_component<C: Component>(&mut self) {
+    let component_id = self.register_component::<C>();
+    self.resource_mut::<DefaultQueryFilters>()
+        .register_disabling_component(component_id);
+}
+```
+
+`DefaultQueryFilters` 内部是 `SmallVec<[ComponentId; 4]>`——**可以注册多个**，
+默认只含 `Disabled`。`App` 上也有同名方法（`bevy_app/src/app.rs:1160`），返回 `()`，
+**不能插进链式调用**，得先拿 `app` 再往下接。
+
+**注册时机是硬约束**：`QueryState` 首次初始化时把当时的过滤表编进去。
+本项目放在 `App::new()` 之后、任何 `add_plugins` 之前。
+
+### 12.6 三个"不该用"的判断
+
+| 想做的事 | 该用什么 | 为什么不用禁用组件 |
+|---|---|---|
+| 只是不想显示 | `Visibility::Hidden` | 禁用是"查不到"，不是"看不见" |
+| 只是不想让它出手 | 业务查询加 `Without<Stunned>` | 禁用是全局的，会把 UI、血条、选中环一起挡掉 |
+| 再也不用了 | `despawn` | 禁用适合"高频往返"，不适合"一次性" |
+
+一句话：**禁用组件适合"还要回来"的东西。回不来的，就该销毁。**
+
+### 12.7 结论
+
+`entity_disabling` 是 0.20 里少数"机制简单、坑在细节"的特性。机制只有四行
+（`and_without`），但三个坑全是实机才暴露的：`Option<&T>` 的提及判定、
+挂载时机、子实体不继承。
+
+**只跑一波测不出来**——这是它最容易被漏测的地方。判据与项目对照写在
+`docs/33 §11`，这里只留源码事实。
 
 ---
 

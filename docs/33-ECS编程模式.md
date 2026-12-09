@@ -729,3 +729,157 @@ pub struct DelayedCommands<'w, 's> {
 
 **全仓用量：`commands.delayed` 0 处。** 同样是合理的 0。但这一条与 §9 不同：
 `delayed()` 的 0 是**因为项目还没有演出层**，等做剧本时会真的用到。
+
+---
+
+## 11. 补记（2026-12-09）：entity disabling —— 让"死掉"从查询里消失
+
+前面十条讲的是"数据该放哪"。这一条讲的是**"不该被看见的东西怎么藏"**——
+它不改变数据归属，只改变**可见性**，但用错会让角色永久卡死。
+
+### 11.1 它不是"跳过系统"，是"从查询里消失"
+
+官方示例 `ecs/entity_disabling.rs` 开头的注释就把定位写清楚了：
+
+> While disabling entities *will* make them invisible, that's not its primary purpose!
+> [`Visibility`] should be used to hide entities; disabled entities are skipped entirely,
+> which can lead to subtle bugs.
+
+实现机制是 **默认查询过滤器**（`DefaultQueryFilters` 资源）：
+`QueryState` 初始化时，对每个禁用组件，如果查询的 `FilteredAccess` 没"提及"它，
+就自动补一个 `Without<该组件>`。
+
+所以它**不是**"系统不跑"，而是"查询看不到"。这个区别决定了三件事：
+
+| 事情 | 会不会被禁用影响 |
+|---|---|
+| `Query` 遍历 | **会**——默认看不见 |
+| `On<Add<T>>` 等观察者 | **不会**——observer 走实体目标，不经查询 |
+| `commands.entity(e).insert/remove/despawn` | **不会**——`EntityCommands` 不查过滤 |
+
+第三条正是"卖出才销毁"能成立的原因：`sale.rs` 的 `despawn` 打在 `Fallen` 实体上照样有效。
+
+### 11.2 坑一：`Option<&T>` **不一定**算"提及"
+
+`FilteredAccess::contains` 的文档原话：
+
+> This includes most ways to access a component, but **notably excludes `EntityRef` and
+> `EntityMut` along with anything inside `Option<T>`**.
+
+实测比文档更微妙——**是否算"提及"取决于查询形状**（2026-12-09 在 `World` 上逐个量的）：
+
+| 查询 | 看得见被禁用实体 |
+|---|---|
+| `Option<&Fallen>` 单独 | 看得见 |
+| `(Entity, Option<&Fallen>)` | 看得见 |
+| `(Entity, &GodRoot, Option<&Fallen>)` | **看不见** |
+| `Allow<Fallen>` | 看得见 |
+
+**一旦查询里有一个必需组件，`Option<&T>` 就失效了。**
+
+所以凡是"既要看见被禁用实体、又要读它"的查询，必须写两条：
+
+```rust
+Query<
+    (Entity, &GodRoot, Option<&DiedState>, Option<&Fallen>),  // 读状态
+    Allow<Fallen>,                                            // 让它进得来
+>
+```
+
+`Allow<T>` 不是保险，是唯一正确写法。
+
+**症状有多隐蔽**：`With<Fallen>` 能数到实体，`Option<&Fallen>` 却看不见它。
+于是"复活"分支永远等不到执行，角色阵亡后**永久卡死**，日志上一片干净——
+只有连续打两波才看得出来。本项目就踩了这个坑，`sync_god_lifecycle` 一开始只写了
+`Option<&Fallen>`，实机表现为"第一次阵亡后再无状态日志"。
+
+### 11.3 坑二：挂载时机比挂载方式更重要
+
+第一版把 `insert(Fallen)` 写在 `animate_deaths` 的"化完"分支里（`gone == true`）。
+实机跑出来 **`Fallen` 一次都没加上**：死亡动画 0.56 秒，而一波常常在此之前就结束了，
+`gone` 永远等不到 `true`。**"禁用"这件事只存在于理论里。**
+
+正确位置是**阵亡那一帧**——`sync_god_lifecycle` 切 `DiedState` 时一起挂：
+
+```rust
+GodPhase::Died => {
+    commands.entity(entity).insert((DiedState, Fallen));
+}
+```
+
+语义也才对得上需求：**先退出战斗，再演死亡**。阵亡那一刻起，敌方选靶、AOE 溅射、
+行军、收兵全都看不见它；只有显式 `Allow<Fallen>` 的 `animate_deaths` 还看得见，负责演完。
+
+> **判断挂载时机的问法：这件事"从什么时候起成立"？**
+> 不是"什么时候演完"，是"什么时候开始不需要被其他系统看见"。
+
+### 11.4 坑三：子实体不受影响
+
+官方注释：*"Note that the `Disabled` component is only added to the entity, its children
+are not affected."*
+
+本项目的神像是三层子实体（冠/身/底座）。只给 `GodRoot` 挂 `Fallen`，子实体仍在
+archetype 里、仍可被拾取。**视觉上没问题**——`Visibility::Hidden` 沿 `ChildOf` 继承，
+父节点一隐藏子节点全不可见。**但拾取上有隐患**：如果子实体挂了 `Pickable`，它照样能点。
+
+本项目规避了这个隐患：三个部件都是 `Pickable::IGNORE`，只有格子挂 `Pickable`，
+而格子不是 `GodRoot` 的子实体。**新加可拾取的子部件时，必须回头检查这一条。**
+
+需要连子实体一起禁用时用 `insert_recursive`。
+
+### 11.5 自定义禁用组件 vs 内置 `Disabled`
+
+```rust
+#[derive(Component)]
+pub struct Fallen;
+
+// main 里，App::new() 之后第一件事：
+app.register_disabling_component::<Fallen>();
+```
+
+**为什么不用内置 `Disabled`**：`Disabled` 是框架保留字，读代码的人会以为"被框架禁用"。
+自定义名字能承载语义（`Fallen` = 阵亡退场），而且 `DefaultQueryFilters` 内部是
+`SmallVec<[ComponentId; 4]>`——**可以注册多个**，未来加"场下待命""被封禁"不用挤在一个组件上。
+
+**注册时机是硬约束**：`QueryState` 在**首次初始化**时把当时的过滤表编进去，
+之后注册的不会追溯生效。放在 `App::new()` 之后、任何 `add_plugins` 之前最稳。
+
+### 11.6 本项目的三档降级（不是一步到位）
+
+```
+① 规则层 alive = false
+   → sync_god_lifecycle：insert (DiedState, Fallen)      ← 此刻起退出所有默认查询
+② animate_deaths（Allow<Fallen>）：播倒下 + 化掉          ← 唯一还看得见它的系统
+③ 化完 → Visibility::Hidden                             ← 视觉消失
+④ 下一波 → sync_god_lifecycle：remove Fallen → PrepareState ← 复活
+```
+
+**为什么是三档而不是两档**：`DiedState` 是语义（"本波倒下了"），`Fallen` 是可见性手段
+（"从查询里消失"）。两者正交——`DiedState` 让 `animate_deaths` 知道该演什么，
+`Fallen` 让其他 19 处 `GodRoot` 遍历不再扫到它。合并成一个组件会丢掉其中一层的表达力。
+
+**为什么不是"销毁再重建"**：销毁会丢掉 `GodRoot{id}` 与模型实体的绑定，重建要重新
+spawn 三层子实体、重贴材质、重算等级缩放。而"倒下的角色"和"活着的角色"组件组合
+只差一个标记——零分配、零重算。
+
+**卖出仍然走 `despawn`**：`EntityCommands` 不过查询过滤，对 `Fallen` 实体同样有效。
+
+### 11.7 什么时候**不该**用禁用组件
+
+- **只是不想显示** → `Visibility::Hidden`。禁用是"查不到"，不是"看不见"。
+- **只是不想让它出手** → 业务查询里加 `Without<Stunned>` 更明确；禁用是全局的，
+  会把 UI、血条、选中环一起挡掉。
+- **只是暂时不用** → 想想是不是该 `despawn`。禁用适合"高频往返"的场景
+  （阵亡/复活、屏幕外休眠、网络实体断连），不适合"再也不用了"。
+
+判据一句话：
+
+> **禁用组件适合"还要回来"的东西。回不来的，就该销毁。**
+
+### 11.8 验收面
+
+- `cargo test`：`fallen_多组件查询必须显式allow才看得见被禁用实体` 钉住 §11.2 的坑
+  （含"`Option<&T>` 在多组件查询里不算提及"这条断言）；
+- 实机自动局：日志必须成对出现
+  `insert Fallen → 阵亡 → remove Fallen → 复活`，且连续两波以上都成立；
+- 只跑一波看不出问题——**这是这条改动最容易漏测的地方**。

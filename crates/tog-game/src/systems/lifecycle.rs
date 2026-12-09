@@ -24,7 +24,7 @@ use bevy::prelude::*;
 
 use tog_core::combat::Side;
 
-use crate::components::god::{DeadGod, DiedState, GodRoot, March, PrepareState, WarState};
+use crate::components::god::{DeadGod, DiedState, Fallen, GodRoot, March, PrepareState, WarState};
 use crate::data::GameData;
 use crate::resources::board::{BoardShape, Roster};
 use crate::state::{AppState, BattleSession};
@@ -122,15 +122,31 @@ fn sync_god_lifecycle(
     session: Option<Res<BattleSession>>,
     roster: Res<Roster>,
     mut commands: Commands,
-    gods: Query<(
-        Entity,
-        &GodRoot,
-        Option<&PrepareState>,
-        Option<&WarState>,
-        Option<&DiedState>,
-    )>,
+    gods: Query<
+        (
+            Entity,
+            &GodRoot,
+            Option<&PrepareState>,
+            Option<&WarState>,
+            Option<&DiedState>,
+            // 读 `Fallen` 只为了知道"它现在是不是被禁用着"，
+            // **不足以让查询看见它**——见下面 `Allow<Fallen>`。
+            Option<&Fallen>,
+        ),
+        // 这一条是**必须的**，不是保险。
+        //
+        // `FilteredAccess::contains` 的文档原话：*"notably excludes `EntityRef` and
+        // `EntityMut` along with anything inside `Option<T>`"*。也就是说
+        // `Option<&Fallen>` **不算**"显式提及这个组件"，默认查询过滤器照样会给
+        // 本查询加上 `Without<Fallen>`。
+        //
+        // 症状极具迷惑性：`With<Fallen>` 能数到实体，`Option<&Fallen>` 却看不见它，
+        // 于是"复活"这段代码永远等不到执行，角色在阵亡后**永久卡死**。
+        // `Allow<T>` 才是"我允许被禁用的实体也进来"的正解。
+        Allow<Fallen>,
+    >,
 ) {
-    for (entity, root, prepare, war, died) in &gods {
+    for (entity, root, prepare, war, died, fallen) in &gods {
         let want = phase_of(session.as_deref(), &roster, root.id);
         let have = if died.is_some() {
             GodPhase::Died
@@ -152,10 +168,35 @@ fn sync_god_lifecycle(
             .remove::<PrepareState>()
             .remove::<WarState>()
             .remove::<DiedState>();
+        if fallen.is_some() {
+            // 复活的第一动作是"重新进入视野"，第二动作才是切状态。
+            // 顺序反了没有意义：`Fallen` 没摘掉，本查询下一帧就看不见它了，
+            // 状态切换会卡在"想改却找不到实体"的半途。
+            //
+            // 只在真挂着时才发命令：`remove` 对不存在的组件是 no-op，
+            // 但每个实体每帧都白记一笔命令进 `CommandQueue` 也没必要。
+            commands.entity(entity).remove::<Fallen>();
+        }
         match want {
-            GodPhase::Prepare => commands.entity(entity).insert(PrepareState),
-            GodPhase::War => commands.entity(entity).insert(WarState),
-            GodPhase::Died => commands.entity(entity).insert(DiedState),
+            GodPhase::Prepare => {
+                commands.entity(entity).insert(PrepareState);
+            }
+            GodPhase::War => {
+                commands.entity(entity).insert(WarState);
+            }
+            // 阵亡瞬间就挂 `Fallen`，**不等死亡动画播完**。
+            //
+            // 这是这一版最关键的取舍。最初写在 `animate_deaths` 的"化完"分支里，
+            // 实机跑出来 `Fallen` 一次都没加上：死亡动画 0.56s，而一波常常在
+            // 0.56s 内就结束了，`gone` 永远等不到 true。于是"禁用"这件事
+            // 只存在于理论里。
+            //
+            // 挂在这里，语义也才对得上需求：**先退出战斗，再演死亡**。
+            // 阵亡那一刻起，敌方选靶、AOE 溅射、行军、收兵全都看不见它；
+            // 只有显式 `Allow<Fallen>` 的 `animate_deaths` 还看得见，负责演完。
+            GodPhase::Died => {
+                commands.entity(entity).insert((DiedState, Fallen));
+            }
         };
 
         // 状态切换是这一轮唯一的可观测面之一。只在真的变了时打一行：
@@ -276,7 +317,14 @@ fn animate_deaths(
             Option<&DiedState>,
             Option<&mut DeadGod>,
         ),
-        Without<crate::components::enemy::EnemyMarker>,
+        (
+            Without<crate::components::enemy::EnemyMarker>,
+            // `Fallen` 是禁用组件，默认查询会跳过挂了它的实体。
+            // 本系统是**唯一**该看见"已退出战场"角色的系统——它负责演完死亡、
+            // 以及下一波把角色扶起来。不加这一条，阵亡瞬间就看不见了，
+            // 动画卡在第一帧，复活也不会发生。
+            Allow<Fallen>,
+        ),
     >,
     mut enemies: Query<
         (&crate::components::enemy::EnemyMarker, &mut Transform),
@@ -326,8 +374,14 @@ fn animate_deaths(
             t.translation = at;
             t.scale = scale;
             if gone {
-                // 化完了：这一帧起"销毁"。实体留着（见 `DeadGod` 的注释），
-                // 但不可见、不占屏幕。
+                // 化完了：只负责"不可见"。
+                //
+                // `Fallen` 早在阵亡那一帧就由 `sync_god_lifecycle` 挂上了，
+                // 这里**不再重复 insert**——那会让"禁用"退化成"动画播完才禁用"，
+                // 而实机上动画常常播不完（一波 0.56s 内就结束了）。
+                //
+                // `Visibility::Hidden` 沿 `ChildOf` 继承：父节点一隐藏，
+                // 三层子实体（冠/身/底座）一起不可见。
                 *vis = Visibility::Hidden;
             }
             continue;
@@ -421,6 +475,66 @@ impl Plugin for LifecyclePlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `Fallen` 是禁用组件，但**`Option<&Fallen>` 不足以让查询看见它**。
+    ///
+    /// # 这条测试钉的是一个实测出来的反直觉行为
+    ///
+    /// `FilteredAccess::contains` 的文档说它"notably excludes ... anything inside
+    /// `Option<T>`"。实测更微妙——`Option<&Fallen>` 是否算"提及"**取决于查询形状**：
+    ///
+    /// | 查询 | 看得见被禁用实体 |
+    /// |---|---|
+    /// | `Option<&Fallen>` 单独 | 看得见 |
+    /// | `(Entity, Option<&Fallen>)` | 看得见 |
+    /// | `(Entity, &GodRoot, Option<&Fallen>)` | **看不见** |
+    ///
+    /// 也就是说：**一旦查询里有一个必需组件，`Option<&Fallen>` 就失效了。**
+    /// 所以 `sync_god_lifecycle` 必须写 `Allow<Fallen>`——那不是保险，是唯一正确写法。
+    ///
+    /// # 为什么值得专门测
+    ///
+    /// 漏掉 `Allow` 的症状极其隐蔽：`With<Fallen>` 能数到实体，`Option<&Fallen>`
+    /// 却看不见，于是"复活"分支永远等不到执行，角色阵亡后**永久卡死**，
+    /// 而日志上一片干净——只有实机连续打两波才看得见。
+    ///
+    /// 顺带钉住注册时机：`register_disabling_component` 必须早于任何查询初始化。
+    #[test]
+    fn fallen_多组件查询必须显式allow才看得见被禁用实体() {
+        let mut world = World::new();
+        // `World::new()` 已初始化 `DefaultQueryFilters`（只含 `Disabled`），
+        // 这一步是在它之后追加 `Fallen`。
+        world.register_disabling_component::<Fallen>();
+
+        let alive = world.spawn((GodRoot { id: 0 }, PrepareState)).id();
+        let fallen = world.spawn((GodRoot { id: 1 }, DiedState, Fallen)).id();
+
+        // ① 默认查询：被禁用的那个不出现。
+        let mut plain = world.query_filtered::<Entity, With<GodRoot>>();
+        assert_eq!(
+            plain.iter(&world).collect::<Vec<_>>(),
+            vec![alive],
+            "挂了 Fallen 的实体不该出现在默认查询里"
+        );
+
+        // ② 关键断言：光有 `Option<&Fallen>` **不够**。
+        let mut opt_only = world.query::<(Entity, &GodRoot, Option<&DiedState>, Option<&Fallen>)>();
+        assert_eq!(
+            opt_only.iter(&world).count(),
+            1,
+            "`Option<&T>` 在多组件查询里不算显式提及——这就是 sync 必须写 `Allow<Fallen>` 的原因"
+        );
+
+        // ③ 加上 `Allow` 才看得见两个。
+        let mut allowed = world.query_filtered::<Entity, (With<GodRoot>, Allow<Fallen>)>();
+        assert_eq!(
+            allowed.iter(&world).count(),
+            2,
+            "`Allow<Fallen>` 让查询同时包含已禁用与未禁用的实体"
+        );
+
+        let _ = fallen;
+    }
 
     /// 三个状态组件必须互斥，且由规则层唯一决定。
     ///

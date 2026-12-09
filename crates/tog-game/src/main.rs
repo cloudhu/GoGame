@@ -101,99 +101,109 @@ fn main() -> AppExit {
         pilot.deploy_cap(&data.config)
     );
 
-    App::new()
-        .add_plugins(DefaultPlugins.set(WindowPlugin {
-            primary_window: Some(Window {
-                title: "水浒108 · Water Margin 108".to_string(),
-                resolution: (1280, 720).into(),
-                ..default()
-            }),
+    // 注册禁用组件**必须早于任何系统初始化**：默认查询过滤器是 `FromWorld`
+    // 资源，每个 `QueryState` 在首次初始化时把当时的过滤表编进去；之后注册的
+    // 组件不会追溯生效。放在 `App::new()` 之后第一件事最稳。
+    //
+    // 作用：`Fallen` 实体对**所有不显式提及它的查询**不可见。倒下的角色因此
+    // 退出 19 处 `GodRoot` 遍历，而不需要每个系统各写一遍 `Without<Fallen>`。
+    //
+    // 返回 `()`，不能插进链式调用——所以这里先拿到 `app` 再往下接。
+    let mut app = App::new();
+    app.register_disabling_component::<components::god::Fallen>();
+
+    app.add_plugins(DefaultPlugins.set(WindowPlugin {
+        primary_window: Some(Window {
+            title: "水浒108 · Water Margin 108".to_string(),
+            resolution: (1280, 720).into(),
             ..default()
-        }))
-        // 3D 拾取：己方格子挂了 `Pickable`，点击由 `deploy` 的 observer 接手。
-        // UI 与 3D 的优先级由 picking 统一仲裁——布阵因此不需要自己判断"是不是点在面板上"。
-        .add_plugins(MeshPickingPlugin)
-        .insert_resource(ClearColor(Color::srgb(0.04, 0.05, 0.08)))
-        .insert_resource(data)
-        .insert_resource(pilot)
-        .add_plugins((
-            BootstrapPlugin,
-            BoardPlugin,
-            // 单局推进要早于流程：它建的是 `Session`，而 `begin_battle`
-            // 第一件事就是读当前该打哪一波。
-            //
-            // 它同时要 `Route`：开局只装第一站，其余十一站由玩家在图上选。
-            // `RoutePlugin` 因此排在它前面——`init_resource::<Route>` 是
-            // **构建期**插的，排在后面也能用，但那样"谁先谁后"就成了
-            // 一条隐含依赖，而不是读一眼注册顺序就能确认的事。
-            route::RoutePlugin,
-            run::RunPlugin,
-            FlowPlugin,
-            // 结算屏排在流程之后：它两个系统的运行条件都读 `State<AppState>`，
-            // 而那个资源是 `FlowPlugin` 的 `init_state` 插的。
-            settle::SettlePlugin,
-            // 菜单排在 `FlowPlugin` 之后：`init_state::<AppState>()` 在那里，
-            // 而菜单的 `Startup` 要读 `State<AppState>` 定初始显隐。
-            // 顺序反了的话，读的是一个还不存在的资源（Bevy 会跳过整个系统，
-            // 于是菜单永远不显示——而它不会报错）。
-            menu::MenuPlugin,
-            // 序章：夹在主菜单与整备之间。排在 menu 之后是因为两者都可能
-            // 在同一帧写 NextState，而 menu 的按钮 observer 要先决定去哪。
-            intro::IntroPlugin,
-            HudPlugin,
-            inspect::InspectPlugin,
-            CardPlugin,
-            DeployPlugin,
-            sale::SalePlugin,
-            GearPlugin,
-            // 装备的鼠标交互排在 `GearPlugin` 之后：它只读写 `GearPool` 与
-            // `GearDrag`，不参与装配；注册顺序在这里只影响可读性。
-            gear_ui::GearUiPlugin,
-        ))
-        // 插件元组上限 16 个，多出来的单独挂一批。顺序仍是运行期注册顺序。
-        .add_plugins((
-            // 铸造台排在装备之后：它写 `GearPool`，而 `GearPlugin` 的
-            // `auto_equip` 排在同一帧的 `SimSet::Equip`——顺序由 `SimSet` 决定，
-            // 插件注册先后不影响。放在这里只是为了读起来"先有装备、再谈铸造"。
-            // 角色生命周期：整备 → 战斗 → 阵亡 → 下一波重生。
-            // 它要读 `Roster` 与 `BoardShape`，两者在 Board 的 `PreStartup`
-            // 插入——插件注册顺序不决定系统顺序，但读起来必须能解释。
-            LifecyclePlugin,
-            // 卡牌视图投影：把实体重算成 `Hand.slots` / `Shop.offers`。
-            // 它自己注册在 `PostUpdate`，所以插件顺序只影响"资源插入先后"；
-            // 放在这里是因为第一批已经满 16 个了。
-            CardViewPlugin,
-            ForgePlugin,
-            // 单位牌与特效都只画"场上有什么"，不参与任何推进判定，
-            // 所以挪到这批不影响别的插件。两者的先后仍然固定：
-            // 它们都在 Update 末尾写 UI / 3D 变换，顺序不定的话
-            // "飘字压在血条上还是下面"会变成随机的。
-            unit_plate::UnitPlatePlugin,
-            vfx::VfxPlugin,
-            // 音效排在表现层之后：它只消费别处排好的队列，
-            // 注册顺序只影响"这一帧的声音晚一帧"还是"早一帧"。
-            sfx::SfxPlugin,
-            // 常规设置：只有两项资源与一个"落到窗口上"的系统。
-            // 排在音效之后是因为设置页要读写 `SfxBank.cfg`——`SfxBank`
-            // 由 `SfxPlugin` 的 `Startup` 建，而这里只登记 `Update`，
-            // 顺序其实不影响；写在这儿是为了让"设置和音频有关"看得见。
-            settings::SettingsPlugin,
-            // ESC 的层表。必须排在 `MenuPlugin` 之后：它读 `MenuPage`，
-            // 而那个资源是 `MenuPlugin` 的 `init_resource` 插的。
-            // 反了的话读的是一个还不存在的资源（Bevy 会跳过整个系统，
-            // 于是 ESC 全线失效——而它不会报错）。
-            esc::EscPlugin,
-            // 敌方棋手的经验账本。它的回合结算读 `Session::round_no`，
-            // 而那个字段由 `FlowPlugin` 的结算写——两者都在 `Update`/状态
-            // 切换上，注册先后不影响，放在这一批只是因为上一个元组满了。
-            enemy_pilot::EnemyPilotPlugin,
-            // 开发期指针模拟：只在 `TOG_SIM_INPUT` 存在时生效，
-            // 用来把"双击 / 拖拽出牌"跑成一条可复现的日志。
-            input_sim::InputSimPlugin,
-            DevCapturePlugin,
-        ))
-        .add_systems(Startup, setup_camera)
-        .run()
+        }),
+        ..default()
+    }))
+    // 3D 拾取：己方格子挂了 `Pickable`，点击由 `deploy` 的 observer 接手。
+    // UI 与 3D 的优先级由 picking 统一仲裁——布阵因此不需要自己判断"是不是点在面板上"。
+    .add_plugins(MeshPickingPlugin)
+    .insert_resource(ClearColor(Color::srgb(0.04, 0.05, 0.08)))
+    .insert_resource(data)
+    .insert_resource(pilot)
+    .add_plugins((
+        BootstrapPlugin,
+        BoardPlugin,
+        // 单局推进要早于流程：它建的是 `Session`，而 `begin_battle`
+        // 第一件事就是读当前该打哪一波。
+        //
+        // 它同时要 `Route`：开局只装第一站，其余十一站由玩家在图上选。
+        // `RoutePlugin` 因此排在它前面——`init_resource::<Route>` 是
+        // **构建期**插的，排在后面也能用，但那样"谁先谁后"就成了
+        // 一条隐含依赖，而不是读一眼注册顺序就能确认的事。
+        route::RoutePlugin,
+        run::RunPlugin,
+        FlowPlugin,
+        // 结算屏排在流程之后：它两个系统的运行条件都读 `State<AppState>`，
+        // 而那个资源是 `FlowPlugin` 的 `init_state` 插的。
+        settle::SettlePlugin,
+        // 菜单排在 `FlowPlugin` 之后：`init_state::<AppState>()` 在那里，
+        // 而菜单的 `Startup` 要读 `State<AppState>` 定初始显隐。
+        // 顺序反了的话，读的是一个还不存在的资源（Bevy 会跳过整个系统，
+        // 于是菜单永远不显示——而它不会报错）。
+        menu::MenuPlugin,
+        // 序章：夹在主菜单与整备之间。排在 menu 之后是因为两者都可能
+        // 在同一帧写 NextState，而 menu 的按钮 observer 要先决定去哪。
+        intro::IntroPlugin,
+        HudPlugin,
+        inspect::InspectPlugin,
+        CardPlugin,
+        DeployPlugin,
+        sale::SalePlugin,
+        GearPlugin,
+        // 装备的鼠标交互排在 `GearPlugin` 之后：它只读写 `GearPool` 与
+        // `GearDrag`，不参与装配；注册顺序在这里只影响可读性。
+        gear_ui::GearUiPlugin,
+    ))
+    // 插件元组上限 16 个，多出来的单独挂一批。顺序仍是运行期注册顺序。
+    .add_plugins((
+        // 铸造台排在装备之后：它写 `GearPool`，而 `GearPlugin` 的
+        // `auto_equip` 排在同一帧的 `SimSet::Equip`——顺序由 `SimSet` 决定，
+        // 插件注册先后不影响。放在这里只是为了读起来"先有装备、再谈铸造"。
+        // 角色生命周期：整备 → 战斗 → 阵亡 → 下一波重生。
+        // 它要读 `Roster` 与 `BoardShape`，两者在 Board 的 `PreStartup`
+        // 插入——插件注册顺序不决定系统顺序，但读起来必须能解释。
+        LifecyclePlugin,
+        // 卡牌视图投影：把实体重算成 `Hand.slots` / `Shop.offers`。
+        // 它自己注册在 `PostUpdate`，所以插件顺序只影响"资源插入先后"；
+        // 放在这里是因为第一批已经满 16 个了。
+        CardViewPlugin,
+        ForgePlugin,
+        // 单位牌与特效都只画"场上有什么"，不参与任何推进判定，
+        // 所以挪到这批不影响别的插件。两者的先后仍然固定：
+        // 它们都在 Update 末尾写 UI / 3D 变换，顺序不定的话
+        // "飘字压在血条上还是下面"会变成随机的。
+        unit_plate::UnitPlatePlugin,
+        vfx::VfxPlugin,
+        // 音效排在表现层之后：它只消费别处排好的队列，
+        // 注册顺序只影响"这一帧的声音晚一帧"还是"早一帧"。
+        sfx::SfxPlugin,
+        // 常规设置：只有两项资源与一个"落到窗口上"的系统。
+        // 排在音效之后是因为设置页要读写 `SfxBank.cfg`——`SfxBank`
+        // 由 `SfxPlugin` 的 `Startup` 建，而这里只登记 `Update`，
+        // 顺序其实不影响；写在这儿是为了让"设置和音频有关"看得见。
+        settings::SettingsPlugin,
+        // ESC 的层表。必须排在 `MenuPlugin` 之后：它读 `MenuPage`，
+        // 而那个资源是 `MenuPlugin` 的 `init_resource` 插的。
+        // 反了的话读的是一个还不存在的资源（Bevy 会跳过整个系统，
+        // 于是 ESC 全线失效——而它不会报错）。
+        esc::EscPlugin,
+        // 敌方棋手的经验账本。它的回合结算读 `Session::round_no`，
+        // 而那个字段由 `FlowPlugin` 的结算写——两者都在 `Update`/状态
+        // 切换上，注册先后不影响，放在这一批只是因为上一个元组满了。
+        enemy_pilot::EnemyPilotPlugin,
+        // 开发期指针模拟：只在 `TOG_SIM_INPUT` 存在时生效，
+        // 用来把"双击 / 拖拽出牌"跑成一条可复现的日志。
+        input_sim::InputSimPlugin,
+        DevCapturePlugin,
+    ))
+    .add_systems(Startup, setup_camera)
+    .run()
 }
 
 /// 开发期截图插件：启动 2 秒后把画面存到 `screenshots/`。

@@ -90,6 +90,38 @@ pub struct WarState;
 #[derive(Component)]
 pub struct DiedState;
 
+/// 已彻底退出战场视野的角色。**这是一个"禁用组件"，不是一个普通标记。**
+///
+/// # 它和 `DiedState` 差在哪
+///
+/// `DiedState` 是标记：它说"本波倒下了"，但**任何查询照样看得见这个实体**。
+/// 漏写 `Without<DiedState>` 的系统会去处理一具尸体——代价是"错误地看到"。
+///
+/// `Fallen` 在 `main` 里经 [`App::register_disabling_component`] 注册成
+/// **默认查询过滤器**（`bevy_ecs::entity_disabling`）：所有不显式提及它的查询
+/// 都看不见这个实体。漏写的代价是"看不到"——方向是安全的。
+///
+/// # 时间线（三档降级，不是一步到位）
+///
+/// 1. 规则层 `alive = false` → `sync_god_lifecycle` 换成 `DiedState`
+/// 2. `animate_deaths` 播倒下 + 化掉（**此时还没有 `Fallen`，看得见**）
+/// 3. 化完、`Visibility::Hidden` 之后 → 挂 `Fallen`，退出全部默认查询
+/// 4. 下一波开战 → `sync_god_lifecycle` **先移除 `Fallen`**，再切回 `PrepareState`
+///
+/// 第 4 步的"先移除"是硬约束：`sync_god_lifecycle` 自己的查询也带默认过滤器，
+/// 不显式提及 `Fallen` 的话，它**再也看不见**这具尸体，角色将永远无法复活。
+/// 所以它的查询里必须有 `Option<&Fallen>`（`Option<&T>` 算显式提及）。
+///
+/// # 为什么不是"销毁再重建"
+///
+/// 销毁会丢掉 `GodRoot{id}` 与模型实体的绑定，重建要重新 spawn 三层子实体、
+/// 重新贴材质、重新算等级缩放。而"倒下的角色"和"活着的角色"**组件组合本来就
+/// 只差一个标记**——用禁用组件表达，零分配、零重算。
+///
+/// 卖出仍然走 `despawn`：`EntityCommands` 不经查询过滤，对 `Fallen` 实体同样有效。
+#[derive(Component, Debug)]
+pub struct Fallen;
+
 /// 阵亡表现的进度。
 ///
 /// # 为什么记 `age` 和 `base`，不用 `Timer`
