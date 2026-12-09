@@ -34,12 +34,12 @@
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 
-use crate::board::{BoardShape, GodEntry, Roster};
 use crate::cards::{CardPool, GearCard, Hand, HandCard, Shop};
 use crate::data::GameData;
 use crate::gear::GearPool;
 use crate::hud::{INK, INK_DIM, INK_HOT, text_style};
 use crate::pilot::Pilot;
+use crate::resources::board::{BoardShape, GodEntry, Roster};
 use crate::run::Session;
 use crate::state::{AppState, SimSet};
 use tog_core::combat::{DamageKind, Stats};

@@ -29,9 +29,11 @@ use bevy::window::PrimaryWindow;
 use std::collections::VecDeque;
 use tog_core::combat::{BattleEvent, Side};
 
-use crate::board::{BoardShape, GodRoot, March, Roster};
-use crate::enemy_preview::{EnemyMarker, EnemyPreview};
+use crate::components::enemy::EnemyMarker;
+use crate::components::god::{GodRoot, March};
 use crate::hud::text_style;
+use crate::resources::board::{BoardShape, Roster};
+use crate::resources::enemy::EnemyPreview;
 use crate::state::{AppState, BattleSession};
 
 // ── 视觉事件 ────────────────────────────────────────────────────────────

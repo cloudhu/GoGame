@@ -1,7 +1,8 @@
 //! 组件（Component）层。
 //!
 //! 组件只描述"这个实体现在是什么样"，**不含行为**。任何"该做什么"都写在
-//! `systems/` 里，任何"怎么拼出来"都写在 `entities/` 里。
+//! `systems/` 里。**实体之间的差别全部在这里**：`Entity(u64)` 只是个编号，
+//! 挂 `HeroFace` 还是 `GearFace`，才决定它是英雄牌还是装备牌。
 //!
 //! # 命名
 //!
@@ -13,4 +14,5 @@
 //! `systems::lifecycle::sync_god_lifecycle` 独家维护，别处只读。
 
 pub(crate) mod card;
+pub(crate) mod enemy;
 pub(crate) mod god;

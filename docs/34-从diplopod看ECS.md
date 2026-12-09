@@ -262,3 +262,28 @@ fn fill_shop(commands, row, shop: &Shop)
 - `Toast::show/warn/awake`（72 处）是 `&mut self` 方法，应改实体 + `Lifetime`；
 - `refresh_card_ui` 是 100+ 行的"上帝系统"，应按动词拆开，用
   `resource_changed::<T>` 驱动，而不是在里面拼指纹。
+
+---
+
+## 6. 补记：`entities/` 被删掉了（2026-12-09 第四批）
+
+判据 1（身份用零尺寸标记组件）反过来读还有一层含义：**实体是 `Entity(u64)`，
+不带字段**。既然如此，"实体层"这个文件夹名就是错的——里面装的只能是
+Resource 和它们的值对象。这一批把那三份文件按"这东西到底是什么"拆了。
+
+| 原文件 | 拆成 |
+|---|---|
+| `entities/board.rs` 1643 行 | `resources/board.rs`（Roster/GodEntry/MergeBook/BoardShape/GodAssets）+ `components/god.rs`（+`spawn_god`）+ `systems/board.rs`（插件与装配）+ `ui/board_view.rs`（格子/河神/发光）+ `delegates/board_input.rs`（数字键选神） |
+| `entities/card.rs` 307 行 | `components/card.rs`（`Card`/`GearCard`/`EffectCard`/`HandCard` 作组件载荷）+ `resources/card.rs`（`CardPool`/`Hand`） |
+| `entities/enemy_preview.rs` 958 行 | `resources/enemy.rs`（数据）+ `systems/enemy_preview.rs`（生成）+ `components/enemy.rs`（标记）+ `ui/enemy_view.rs`（摆模型） |
+
+新增一层 `resources/`，与 `components/` 同层。规矩一句话：
+**数据挂在谁身上，就和谁住一起**——只作资源字段的（`GodEntry`）跟资源同文件，
+同时是组件载荷的（`Card`）跟组件同文件。不另开 `model/` 第六层。
+
+### 这一批**没有**动的
+
+`Roster.gods: Vec<GodEntry>` 还是 `Vec`。目录改名不等于真源转移：
+`GodRoot { id }` 仍然是一个"指向 Resource 行的句柄"，这正是 §5 第 1 项
+（191 处调用点）。**先把家安对，再动所有权**——两件事混在一次提交里，
+出问题就无法归因。

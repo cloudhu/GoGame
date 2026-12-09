@@ -54,7 +54,7 @@ use bevy::app::AppExit;
 use bevy::prelude::*;
 use bevy::ui::{Display, GlobalZIndex};
 
-use crate::board::GodRoot;
+use crate::components::god::GodRoot;
 use crate::ctx::Table;
 use crate::data::GameData;
 use crate::hud::{INK, INK_DIM, INK_HOT, text_style};

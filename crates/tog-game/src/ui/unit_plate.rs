@@ -31,9 +31,11 @@ use bevy::prelude::*;
 use bevy::transform::TransformSystems;
 use bevy::window::PrimaryWindow;
 
-use crate::board::{GodRoot, Roster};
-use crate::enemy_preview::{EnemyMarker, EnemyPreview};
+use crate::components::enemy::EnemyMarker;
+use crate::components::god::GodRoot;
 use crate::hud::{INK, text_style};
+use crate::resources::board::Roster;
+use crate::resources::enemy::EnemyPreview;
 use crate::state::BattleSession;
 
 /// 牌宽（像素）。要放得下 `关胜 Lv138 ●●○`——比只写名字等级宽一档，

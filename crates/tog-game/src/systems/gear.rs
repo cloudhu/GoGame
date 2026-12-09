@@ -74,7 +74,8 @@ use tog_config::Config;
 use tog_config::equipment::{GearCfg, GearSlotsCfg, TierCfg};
 use tog_core::gear::{GearTrigger, Standing};
 
-use crate::board::{GodRoot, Roster};
+use crate::components::god::GodRoot;
+use crate::resources::board::Roster;
 
 /// 一件装备在本局里的状态。
 ///

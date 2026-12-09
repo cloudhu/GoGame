@@ -41,10 +41,10 @@ use bevy::picking::pointer::{
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 
-use crate::board::{BoardShape, GodEntry, PantheonView, Roster};
 use crate::cards::{Card, CardPool, Hand, HandCard, SlotIndex, Toast};
 use crate::data::GameData;
 use crate::deploy::Deploy;
+use crate::resources::board::{BoardShape, GodEntry, PantheonView, Roster};
 use crate::run::Session;
 
 /// 模拟脚本里的一步。
@@ -665,7 +665,7 @@ struct SimScreen<'w, 's> {
         ),
     >,
     /// 己方格（点哪一格）。
-    tiles: Query<'w, 's, Entity, With<crate::board::CellTile>>,
+    tiles: Query<'w, 's, Entity, With<crate::components::god::CellTile>>,
     /// 上阵英雄头顶牌（查属性）。
     plates: Query<'w, 's, &'static UiGlobalTransform, With<crate::unit_plate::UnitPlate>>,
     /// 开战按钮。

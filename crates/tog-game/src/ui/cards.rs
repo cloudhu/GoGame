@@ -90,7 +90,11 @@ const AWAKE_GOLD: Color = Color::srgb(1.00, 0.96, 0.74);
 const DEPLOYED_EDGE: Color = Color::srgb(0.55, 0.94, 0.95);
 const DEPLOYED_EDGE_W: f32 = 2.6;
 
-pub(crate) use crate::entities::card::{Card, CardPool, EffectCard, GearCard, Hand, HandCard};
+// 卡牌域的三个家，在这里汇成一个门面——`crate::cards::X` 的历史路径全部照旧。
+// 值对象与 Face 组件同住 `components::card`（它们是组件的载荷），
+// 全局唯一的两份状态（卡池、手牌投影）在 `resources::card`。
+pub(crate) use crate::components::card::{Card, EffectCard, GearCard, HandCard};
+pub(crate) use crate::resources::card::{CardPool, Hand};
 
 /// 商店。
 ///
@@ -4773,7 +4777,7 @@ mod tests {
     /// 货架高光只认"名字已经在场上"，不认手里有没有同名。
     #[test]
     fn 货架高光认已上阵的同名英雄() {
-        use crate::board::{GodEntry, PantheonView, Roster};
+        use crate::resources::board::{GodEntry, PantheonView, Roster};
 
         let god = |name: &str| GodEntry {
             id: 1,
@@ -5235,7 +5239,7 @@ mod tests {
     /// 同一套规则两个价，而玩家只会觉得"返还时有时无"。
     #[test]
     fn 自然经验也享受升级返还() {
-        use crate::board::{GodEntry, PantheonView};
+        use crate::resources::board::{GodEntry, PantheonView};
 
         let c = Config::load_dir(&Config::default_dir()).expect("配置应能加载");
         let mut pool: Vec<Card> = (0..8)

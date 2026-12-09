@@ -19,11 +19,12 @@ use tog_config::party::{PartyFile, UnitSnap};
 use tog_core::combat::{Battle, BattleEvent, BattleResult, BoardPos, Side, Unit};
 use tog_core::run::{Outcome, WaveSpec};
 
-use crate::board::{BoardShape, GodEntry, GodRoot, March, Roster};
+use crate::components::god::{GodRoot, March};
 use crate::ctx::{Sources, Table};
 use crate::data::GameData;
 use crate::gear::GearPool;
 use crate::pilot::Pilot;
+use crate::resources::board::{BoardShape, GodEntry, Roster};
 use crate::run::Session;
 
 /// 单局的大阶段。
@@ -260,7 +261,7 @@ impl Plugin for FlowPlugin {
             .add_systems(
                 OnEnter(AppState::Battle),
                 (
-                    crate::enemy_preview::prepare_enemy_preview,
+                    crate::systems::enemy_preview::prepare_enemy_preview,
                     crate::gear::fill_gear,
                     begin_battle,
                 )
@@ -269,7 +270,7 @@ impl Plugin for FlowPlugin {
             .add_systems(
                 OnEnter(AppState::Ready),
                 (
-                    crate::enemy_preview::prepare_enemy_preview,
+                    crate::systems::enemy_preview::prepare_enemy_preview,
                     spawn_ready_enemies,
                 )
                     .chain(),
@@ -703,7 +704,7 @@ fn begin_battle(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     enemy: Res<crate::enemy_preview::EnemyPreview>,
-    enemies: Query<(Entity, &crate::enemy_preview::EnemyMarker)>,
+    enemies: Query<(Entity, &crate::components::enemy::EnemyMarker)>,
     mut sfx: ResMut<crate::sfx::SfxQueue>,
 ) {
     // 开战鼓点。放在 `begin_battle` 而不是 `click_battle`：空格键与
@@ -869,7 +870,7 @@ fn begin_battle(
     // `TOG_AUTOBATTLE` 跳过整备时没有模型，则现生成一批带 March 的。
     // 两条路径共用同一个生成函数，起点就不会出现两套坐标。
     if enemies.is_empty() {
-        crate::enemy_preview::spawn_enemy_views(
+        crate::ui::enemy_view::spawn_enemy_views(
             &mut commands,
             &mut meshes,
             &mut materials,
@@ -1555,7 +1556,7 @@ fn spawn_ready_enemies(
     mut materials: ResMut<Assets<StandardMaterial>>,
     enemy: Res<crate::enemy_preview::EnemyPreview>,
     shape: Res<BoardShape>,
-    existing: Query<Entity, With<crate::enemy_preview::EnemyView>>,
+    existing: Query<Entity, With<crate::components::enemy::EnemyView>>,
 ) {
     for entity in &existing {
         commands.entity(entity).despawn();
@@ -1563,7 +1564,7 @@ fn spawn_ready_enemies(
     if enemy.units.is_empty() {
         return;
     }
-    crate::enemy_preview::spawn_enemy_views(
+    crate::ui::enemy_view::spawn_enemy_views(
         &mut commands,
         &mut meshes,
         &mut materials,
@@ -1579,7 +1580,7 @@ fn spawn_ready_enemies(
 /// 玩家会以为敌人数量在累加。实体和状态必须同生同灭。
 fn cleanup_battle(
     mut commands: Commands,
-    enemies: Query<Entity, With<crate::enemy_preview::EnemyView>>,
+    enemies: Query<Entity, With<crate::components::enemy::EnemyView>>,
 ) {
     for entity in &enemies {
         commands.entity(entity).despawn();

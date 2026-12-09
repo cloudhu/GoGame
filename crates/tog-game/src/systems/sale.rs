@@ -17,10 +17,11 @@
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 
-use crate::board::{BoardShape, CellTile, GodRoot, Roster};
 use crate::cards::{Shop, Stamina, Toast};
+use crate::components::god::{CellTile, GodRoot};
 use crate::deploy::{DRAG_SLOP, cell_at_screen, trace};
 use crate::inspect::{Inspector, Target};
+use crate::resources::board::{BoardShape, Roster};
 use crate::state::{AppState, SimSet};
 
 /// 一次"把上阵英雄挪到某格"的请求。

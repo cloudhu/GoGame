@@ -19,11 +19,10 @@ use bevy::window::PrimaryWindow;
 
 use tog_config::combat::ProtoKeyCfg;
 
-use crate::board::{
-    BoardShape, CELL, CellTile, GodEntry, MergeKey, PantheonView, Roster, spawn_god,
-};
 use crate::cards::{CardPool, Hand, HandCard};
+use crate::components::god::{CellTile, spawn_god};
 use crate::ctx::Deployer;
+use crate::resources::board::{BoardShape, CELL, GodEntry, MergeKey, PantheonView, Roster};
 use crate::run::Session;
 use crate::state::AppState;
 

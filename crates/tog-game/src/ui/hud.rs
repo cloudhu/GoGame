@@ -23,10 +23,10 @@ use bevy::text::TextLayoutInfo;
 use tog_core::Rules;
 use tog_core::combat::Side;
 
-use crate::board::{GodEntry, Roster};
 use crate::ctx::HudWorld;
 use crate::data::GameData;
 use crate::gear::GearPool;
+use crate::resources::board::{GodEntry, Roster};
 use crate::state::{AppState, BattleLog, BattleSession, TurnPhase};
 
 /// 中文字体族回退链。前两款 Windows 自带，后两款覆盖 macOS / Linux 常见发行版。

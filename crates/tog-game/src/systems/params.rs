@@ -38,15 +38,16 @@
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 
-use crate::board::{BoardShape, GodAssets, GodRoot, Roster};
 use crate::cards::{CardPool, Hand, Shop, Stamina, Toast};
 use crate::components::card::{InHand, SlotIndex};
+use crate::components::god::GodRoot;
 use crate::data::GameData;
 use crate::deploy::Deploy;
 use crate::forge::Forge;
 use crate::gear::GearPool;
 use crate::inspect::Inspector;
 use crate::pilot::Pilot;
+use crate::resources::board::{BoardShape, GodAssets, Roster};
 use crate::route::Route;
 use crate::run::Session;
 use crate::state::{AppState, BattleLog, BattleSession, TurnPhase};

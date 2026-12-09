@@ -529,7 +529,7 @@ tools/sim/           八流派千局模拟器（workspace 成员，与实机共�
 | 31 | [阵亡生命周期与敌我等级同尺](docs/31-阵亡生命周期与敌我等级同尺.md) | **全员必读** | 两个"数字没错、读法错了"的 bug：阵亡补齐成**倒下 → 化掉 → 隐藏 → 下一波原位重生**（规则层 `alive` 一直是对的，坏在 `March`/`Lunge` 没掐、模型没退场）；敌方等级原来按**单兵**战力反查、玩家按**整队**定，差一个 `n` 与一个余量 → 整队 110 一律夹成 Lv1，于是"Lv1 弓手打赢 Lv18"。修法：`run::level_of_team_pv` 一个出口 + 等级改成**结果的标签**（所有加成落定后才算） |
 | 34 | [从 diplopod 看 ECS：实体是事实，系统是推理，表现是反应](docs/34-从diplopod看ECS.md) | **全员必读** | 拿一个 1568 行的 Bevy 参考实现逐行对照本仓，提炼六条判据（零尺寸标记组件 / `On<Add<T>>` 表现反应 / 集合归 World / 状态即组件 / 消息代替返回值 / run_if 组合）；落地：卡面改由四个 observer 建，spawn 点不再知道版式 |
 | 33 | [ECS 编程模式：数据归实体，行为归系统](docs/33-ECS编程模式.md) | **全员必读** | 从官方三案例提炼五条判据（数据与行为分离 / 集合归 World / 传身份不传 `&mut` / 状态迁移靠增删组件 / 变化用 `Changed<T>`），逐条对照本项目真实反例；落地记录见 §7（手牌真源已搬到实体，`Shop.offers` 与 `Toast` 待办） |
-| 32 | [ECS 代码规范与目录重构](docs/32-ECS代码规范.md) | **全员必读** | 把 28 个平铺模块改为 `entities / components / systems / ui / delegates` 五层；角色生命周期做成第一个完整样板（`PrepareState` / `WarState` / `DiedState` + `sync_god_lifecycle`，状态从规则层派生、单写者、可 grep 日志）；卡牌拆成"模板 vs 实体"（`Card` + `CardRoot` / `InShop` / `InHand`）；含旧→新路径对照、兼容别名与四项待还债务 |
+| 32 | [ECS 代码规范与目录重构](docs/32-ECS代码规范.md) | **全员必读** | 把 28 个平铺模块改为 `components / resources / systems / ui / delegates` 五层（`entities/` 已删——实体是 `Entity(u64)`，差别全在组件上）；角色生命周期做成第一个完整样板（`PrepareState` / `WarState` / `DiedState` + `sync_god_lifecycle`，状态从规则层派生、单写者、可 grep 日志）；卡牌拆成"模板 vs 实体"（`Card` + `CardRoot` / `InShop` / `InHand`）；含两轮搬家的完整对照表、兼容别名与六项待还债务 |
 | — | **[数值速查页](docs/数值速查.html)** | 全员 | 单页速查 + 战力计算器（输入等级/装备阶，实时算出能打通哪一房） |
 
 ## 配置数据（可直接喂给 Bevy）

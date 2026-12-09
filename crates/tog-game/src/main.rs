@@ -18,14 +18,14 @@
 //!
 //! # 模块（ECS 五层，规范见 `docs/32-ECS代码规范.md`）
 //!
-//! - [`entities`]：一尊神 / 一张牌 / 一块棋盘由哪些组件拼出来
-//! - [`components`]：纯数据与状态标记（`PrepareState` / `WarState` / `DiedState`）
+//! - [`components`]：**实体之间的差别全在这里**——挂什么组件就是什么实体
+//! - [`resources`]：全局唯一的状态（`Roster` / `Hand` / `EnemyPreview`）与它们的值对象
 //! - [`systems`]：每帧推进——战斗、布阵、装备、棋手、敌方 AI、生命周期
 //! - [`ui`]：把资源投影成界面；点击只发请求，不直接改规则数据
 //! - [`delegates`]：键盘 / ESC / 自动演示 / 调试注入的唯一入口
 //!
 //! 迁移期在 crate 根保留了 `board` / `cards` 等旧模块名的 re-export，
-//! 新代码请写 `entities::board` / `ui::cards` 这类新路径。
+//! 新代码请写 `resources::board` / `ui::cards` 这类新路径。
 
 // ── ECS 分层（规范见 `docs/32-ECS代码规范.md`）────────────────────
 //
@@ -35,12 +35,13 @@
 mod components;
 mod data;
 mod delegates;
-mod entities;
+mod resources;
 mod systems;
 mod ui;
 
 pub(crate) use delegates::{esc, flags, input_sim};
-pub(crate) use entities::{board, enemy_preview};
+pub(crate) use resources::board;
+pub(crate) use resources::enemy as enemy_preview;
 pub(crate) use systems::{
     deploy, enemy_ai, enemy_pilot, forge, gear, params as ctx, pilot, route, run, sale, settle,
     sfx, state, vfx,
@@ -51,7 +52,6 @@ use bevy::camera::Hdr;
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{Screenshot, save_to_disk};
-use board::BoardPlugin;
 use cards::CardPlugin;
 use data::GameData;
 use deploy::DeployPlugin;
@@ -59,6 +59,7 @@ use forge::ForgePlugin;
 use gear::GearPlugin;
 use hud::HudPlugin;
 use state::FlowPlugin;
+use systems::board::BoardPlugin;
 use systems::card_view::CardViewPlugin;
 use systems::lifecycle::LifecyclePlugin;
 

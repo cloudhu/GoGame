@@ -24,9 +24,9 @@ use bevy::prelude::*;
 
 use tog_core::combat::Side;
 
-use crate::board::{BoardShape, Roster};
 use crate::components::god::{DeadGod, DiedState, GodRoot, March, PrepareState, WarState};
 use crate::data::GameData;
+use crate::resources::board::{BoardShape, Roster};
 use crate::state::{AppState, BattleSession};
 
 /// 倒下速度（每秒插值比例）。
@@ -276,10 +276,10 @@ fn animate_deaths(
             Option<&DiedState>,
             Option<&mut DeadGod>,
         ),
-        Without<crate::enemy_preview::EnemyMarker>,
+        Without<crate::components::enemy::EnemyMarker>,
     >,
     mut enemies: Query<
-        (&crate::enemy_preview::EnemyMarker, &mut Transform),
+        (&crate::components::enemy::EnemyMarker, &mut Transform),
         (Without<GodRoot>, Without<DeadGod>),
     >,
 ) {
@@ -348,7 +348,9 @@ fn animate_deaths(
                 .find(root.id)
                 .and_then(|i| roster.gods.get(i))
                 .map_or(1.0, |g| f32::from(g.level));
-            t.scale = Vec3::splat(crate::board::GOD_BASE_SCALE * (1.0 + level / max_level * 0.35));
+            t.scale = Vec3::splat(
+                crate::components::god::GOD_BASE_SCALE * (1.0 + level / max_level * 0.35),
+            );
             println!(
                 "▶ 复活：{} 站回阵位（Lv{:.0} · 满血）",
                 god_name(&roster, root.id),

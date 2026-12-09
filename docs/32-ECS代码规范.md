@@ -23,7 +23,16 @@
 
 ---
 
-## 2. 五层职责
+## 2. 分层：为什么没有 `entities/`
+
+ECS 的实体是 `Entity(u64)`——**一个编号，不带字段**。区分两尊神的不是
+"两个不同的结构体"，而是挂在同一个编号上的**组件组合**。所以"实体层"
+这个说法本身就是误解：`entities/` 里从来没有实体，只有 `#[derive(Resource)]`
+和它们内部的值对象。
+
+拆之前那三份文件正好印证了这一点：`board.rs` 1643 行、`enemy_preview.rs` 958、
+`card.rs` 307，每一份都是"Resource + 值对象 + 一堆系统 + 一段 UI 构造"的混合物。
+名字说实体，装的却是别的东西——这是最后拆掉的一处错层。
 
 ```text
 delegates/   外部事件 → 世界内意图（键盘、ESC、调试注入、截图）
@@ -32,21 +41,34 @@ ui/          资源 → 界面；点击 → 请求（不改规则数据）
      ↓
 systems/     每帧推进：读组件/资源，写组件/资源
      ↓
-components/  纯数据：这个实体现在是什么
-     ↑
-entities/    装配：一尊神/一张牌/一块棋盘由哪些组件拼出来
+components/  每实体一份：**实体之间的差别全在这里**
+resources/   全局唯一一份：Roster / Hand / CardPool / EnemyPreview
 ```
 
-依赖方向**自上而下**，`components` 不被任何层依赖（它只依赖 Bevy）。
-`tog-core` 仍然零依赖，`tog-game` 单向依赖它——ECS 分层不改变规则层的位置。
+`components` 与 `resources` 同层，都只依赖 Bevy。唯一的反向引用是
+`components::god::spawn_god` 要读 `&GodEntry` / `&BoardShape`——那是
+`Roster` 还没实体化的直接后果（§9 债务 1），不是设计。
 
 | 层 | 回答的问题 | 允许做 | 禁止做 |
 |---|---|---|---|
-| `entities/` | 它生下来是什么 | 读配置、一次性算派生字段、`spawn` | 每帧逻辑、读输入、布局 |
-| `components/` | 它现在是什么 | 数据、标记、状态 | 行为、查询、写别的组件 |
+| `components/` | 这个实体是什么 | 数据、标记、状态、装配函数 | 每帧逻辑、查询别的实体 |
+| `resources/` | 全局现在是什么 | 数据、值对象、纯查询 | 每帧推进、`spawn`、建 UI |
 | `systems/` | 它每帧变成什么 | 查询、读写资源、发命令 | 持有跨帧状态、直接建 UI 树 |
 | `ui/` | 玩家看到什么 | 建节点、切 `Display`、发请求 | 直接改规则数据（如 `Stamina`） |
 | `delegates/` | 外部怎么进来 | 读按键、转发、注入 | 绕过域系统直接改数据 |
+
+`tog-core` 仍然零依赖，`tog-game` 单向依赖它——ECS 分层不改变规则层的位置。
+
+### 2.1 值对象放哪儿
+
+`GodEntry` / `Card` / `EnemyUnit` 既不是组件也不是资源，它们是资源的**行**。
+规矩一句话：**数据挂在谁身上，就和谁住一起。**
+
+- 只作为资源字段存在（`GodEntry` 是 `Roster.gods` 的元素）→ 跟资源同文件；
+- 同时是组件载荷（`Card` 是 `HeroFace` 的载荷）→ 跟组件同文件。
+
+不另开 `model/` 之类的第六层：那只会把"这个类型到底谁在用"这个问题
+从文件系统里抹掉。
 
 ---
 
@@ -56,32 +78,37 @@ entities/    装配：一尊神/一张牌/一块棋盘由哪些组件拼出来
 crates/tog-game/src/
 ├── main.rs                  应用装配（插件顺序、兼容别名）
 ├── data.rs                  配置加载与规则参数包
-├── entities/
-│   ├── board.rs             GodEntry / Roster / MergeBook / BoardShape / spawn_god
-│   ├── card.rs              Card / CardPool / HandCard / Hand（模板与手牌数据）
-│   └── enemy_preview.rs     敌方编成预览与敌方实体
-├── components/
+├── components/              ← 实体之间的差别全在这里
 │   ├── god.rs               GodRoot / GodPart / CellTile / March /
-│   │                        PrepareState / WarState / DiedState / DeadGod
-│   └── card.rs              CardRoot / InShop / InHand / CardUi / ShopRoot /
-│                            HandSlot / CardBorder / UiSig …
+│   │                        PrepareState / WarState / DiedState / DeadGod / spawn_god
+│   ├── card.rs              Card / GearCard / EffectCard / HandCard（载荷）+
+│   │                        CardRoot / InShop / InHand / SlotIndex /
+│   │                        HeroFace / GearFace / EffectFace / TrickFace / CardUi
+│   └── enemy.rs             EnemyView / EnemyMarker
+├── resources/               ← 全局唯一的状态
+│   ├── board.rs             Roster / GodEntry / MergeKey / MergeState / MergeBook /
+│   │                        BoardShape / GodAssets / PantheonView + 棋盘几何常数
+│   ├── card.rs              CardPool / Hand（手牌投影）
+│   └── enemy.rs             EnemyPreview / EnemyUnit / FormationShape / PreviewLog
 ├── systems/
+│   ├── board.rs             BoardPlugin：建 Roster / BoardShape / 演示阵容
 │   ├── lifecycle.rs         **样板**：状态投影 + 行军 + 阵亡 + 复活
+│   ├── card_view.rs         实体 → Hand.slots 单向投影（PostUpdate）
+│   ├── enemy_preview.rs     敌情生成：Session + 配置 → EnemyPreview
 │   ├── state.rs             AppState / TurnPhase / 战斗推进
 │   ├── deploy.rs            布阵与撤回
-│   ├── gear.rs              装备穿脱与战斗接入
-│   ├── pilot.rs             棋手等级、人口、天赋
-│   ├── run.rs               单局推进与结算
-│   ├── enemy_ai.rs          敌方棋手打牌
-│   ├── enemy_pilot.rs       敌方棋手经验账本
-│   ├── route.rs             三幕地图
-│   ├── forge.rs / sale.rs / settle.rs / sfx.rs / vfx.rs
+│   ├── gear.rs / pilot.rs / run.rs / enemy_ai.rs / enemy_pilot.rs
+│   ├── route.rs / forge.rs / sale.rs / settle.rs / sfx.rs / vfx.rs
 │   └── params.rs            跨系统的 SystemParam 包（原 ctx.rs）
 ├── ui/
+│   ├── board_view.rs        棋盘格子 / 河界 / 神像模型 / 等级发光 / 选择环
+│   ├── enemy_view.rs        敌方阵列模型
 │   ├── cards.rs             商店 / 手牌 / 卡面 / 天赋册（**待继续拆分**）
+│   ├── card_text.rs         卡面文案（纯函数，不是数据的方法）
 │   ├── hud.rs / inspect.rs / unit_plate.rs
-│   ├── menu.rs / intro.rs / settings.rs / gear_ui.rs
+│   └── menu.rs / intro.rs / settings.rs / gear_ui.rs
 └── delegates/
+    ├── board_input.rs       数字键 1–6 选神
     ├── input_sim.rs         键鼠与自动演示的注入
     ├── esc.rs               ESC 键
     └── flags.rs             环境变量开关
@@ -140,7 +167,7 @@ phase_of(session, roster, id) -> Prepare | War | Died
 
 ---
 
-## 5. 实体规范
+## 5. 装配规范
 
 ### 5.1 一个角色由什么组成
 
@@ -153,14 +180,14 @@ GodRoot{id}
 └─ Transform / Visibility                 表现
 ```
 
-生成只有一个入口：`entities::board::spawn_god`。起手阵容与"打出上阵"
+生成只有一个入口：`components::god::spawn_god`。起手阵容与"打出上阵"
 共用它——分开写两份的后果不是多几行，而是有一处加了新部件、另一处没加，
 玩家会看到两种长得不一样的神。
 
 ### 5.2 卡牌：模板与实例分开
 
 ```text
-Card（模板，entities/card.rs）
+Card（模板，components/card.rs）
   名字 / 阵营 / 阶位 / 价格 / 词条 / 战技
         │  进入手牌或货架时 spawn
         ▼
@@ -174,9 +201,11 @@ CardRoot（实体）
 而模板只有一份。把模板做成实体，就必须在"第二张同名卡"出现时复制一份，
 而复制出来的两份配置迟早不一致。
 
-**为什么 `Card` 还不在 `components/`**：它没有"每帧变化"的字段，是配置的
-只读投影。等商店 / 手牌真正改成实体查询（§9 第 2 项）后，模板会降级成
-`CardTemplate` 资源，实体只留 `CardFace` 与位置状态。
+**为什么 `Card` 是值对象而不是组件**：它没有"每帧变化"的字段，是配置的
+只读投影。它作为 `HeroFace` 的**载荷**住在 `components/card.rs`，
+而"这一局有几张、在哪一格"由 `CardRoot` + `InHand`/`InShop` + `SlotIndex`
+表达。等商店也改成实体查询（§9 第 2 项）后，`Card` 会进一步降级成
+`CardTemplate` 资源，实体只留 `HeroFace` 与位置状态。
 
 ### 5.3 生成函数只做三件事
 
@@ -260,31 +289,41 @@ app.add_systems(Update, (sync_god_lifecycle, march, animate_deaths).chain())
 
 ## 8. 迁移对照表
 
-| 旧路径 | 新路径 | 说明 |
+两轮搬家的完整账。**左列都还能用**（兼容别名），但新代码一律写右列。
+
+| 最初路径 | 现在的位置 | 说明 |
 |---|---|---|
-| `board.rs` | `entities/board.rs` | 生成、Roster、棋盘几何；阵亡/行军已抽出 |
-| `cards.rs` | `ui/cards.rs` | 卡面与商店 UI；卡牌模型已抽出 |
-| `Card` 等模型 | `entities/card.rs` | 模板、手牌、四态牌 |
+| `board.rs` 的数据 | `resources/board.rs` | `Roster` / `GodEntry` / `MergeBook` / `BoardShape` / `GodAssets` |
+| `board.rs` 的组件 | `components/god.rs` | `GodRoot` / `GodPart` / `CellTile` / `March` / `spawn_god` |
+| `board.rs` 的装配 | `systems/board.rs` | `BoardPlugin` / `build_roster` / `build_shape` |
+| `board.rs` 的界面 | `ui/board_view.rs` | `setup_board` / `apply_level_visuals` / `update_selection_ring` |
+| `board.rs` 的输入 | `delegates/board_input.rs` | `handle_input` + `report` |
+| `card.rs` 的模型 | `components/card.rs` | `Card` / `GearCard` / `EffectCard` / `HandCard` |
+| `card.rs` 的状态 | `resources/card.rs` | `CardPool` / `Hand` |
+| `enemy_preview.rs` 的数据 | `resources/enemy.rs` | `EnemyPreview` / `EnemyUnit` / `FormationShape` / `PreviewLog` |
+| `enemy_preview.rs` 的生成 | `systems/enemy_preview.rs` | `build_enemy_preview` / `prepare_enemy_preview` / `formation_order` |
+| `enemy_preview.rs` 的模型 | `ui/enemy_view.rs` + `components/enemy.rs` | `spawn_enemy_views` / `EnemyView` / `EnemyMarker` |
+| `cards.rs` | `ui/cards.rs` | 卡面与商店 UI |
 | `ctx.rs` | `systems/params.rs` | 跨系统 `SystemParam` |
-| `state.rs` | `systems/state.rs` | 状态机与战斗推进 |
-| `deploy.rs` / `gear.rs` / `pilot.rs` / `run.rs` | `systems/…` | 域系统 |
-| `enemy_ai.rs` / `enemy_pilot.rs` / `enemy_preview.rs` | `systems/…`、`entities/enemy_preview.rs` | 敌方 |
+| `state.rs` / `deploy.rs` / `gear.rs` / `pilot.rs` / `run.rs` | `systems/…` | 域系统 |
 | `hud.rs` / `inspect.rs` / `unit_plate.rs` / `menu.rs` / `intro.rs` / `settings.rs` / `gear_ui.rs` | `ui/…` | 界面 |
 | `input_sim.rs` / `esc.rs` / `flags.rs` | `delegates/…` | 外部入口 |
-| `board::GodRoot` 等 | `components/god.rs` | `board` 仍 re-export，旧路径可用 |
 
 ### 兼容别名
 
 `main.rs` 在 crate 根保留了旧模块名的 re-export：
 
 ```rust
-pub(crate) use entities::{board, enemy_preview};
+pub(crate) use resources::board;               // crate::board::Roster
+pub(crate) use resources::enemy as enemy_preview;
 pub(crate) use systems::{deploy, gear, params as ctx, …};
 pub(crate) use ui::{cards, hud, inspect, …};
 ```
 
-全仓几百处 `crate::board::Roster` 不必和"文件搬家"在同一次改动里完成。
-**新代码一律写新路径**；旧路径只在迁移期存在。
+注意 `crate::board` 现在指向 **`resources::board`**，里面**没有** `GodRoot` /
+`March` / `CellTile` / `spawn_god`——组件在 `components::god`。
+这些引用已经在搬家时全部改到新路径，别名只兜住 `Roster` / `GodEntry` /
+`BoardShape` 这类真正的资源类型。
 
 ---
 
@@ -300,12 +339,16 @@ pub(crate) use ui::{cards, hud, inspect, …};
    货架侧仍用 `Shop.offers` 推进，`fill_shop` 还在整排重建。下一步照抄手牌那套，
    但 `buy` / `reroll` / `refill_slot` 三个写点必须一起改。
    具体方案见 `docs/34 §5`。
-3. **`entities/board.rs` 仍带 `setup_board` / `handle_input`**。
-   前者是 UI 装配、后者是输入代理，各自应搬到 `ui/board.rs` 与
-   `delegates/board_input.rs`。
-4. **旧路径别名**：等 `crate::board::` / `crate::cards::` 的引用清零后删除，
-   并把 `pub(crate)` 收紧到实际需要。
-5. **`Table` / `CardWorld` / `CardNodes` 这些 SystemParam 包**：
+3. ~~`entities/board.rs` 仍带 `setup_board` / `handle_input`~~ **已还清**
+   （2026-12-09 第四批）：前者搬到 `ui/board_view.rs`，后者搬到
+   `delegates/board_input.rs`，`systems/board.rs` 只剩装配与插件。
+4. **旧路径别名**：`crate::board` 现在指向 `resources::board`。
+   剩余引用清零后删除别名，并把 `pub(crate)` 收紧到实际需要。
+   别名的存在意义只是"文件搬家"与"改三百处路径"不同时发生。
+5. **`resources/board.rs` 仍有 1124 行**（含 335 行测试）。它现在只有
+   `Roster` / `MergeBook` / `BoardShape` 三块，是同一域的三种状态，
+   暂不拆；等 `Roster` 实体化后自然消失。
+6. **`Table` / `CardWorld` / `CardNodes` 这些 SystemParam 包**：
    `params.rs` 只放跨域共享的；单域用的应该留在域文件里。
 
 ---

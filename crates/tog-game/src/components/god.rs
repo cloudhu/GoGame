@@ -24,6 +24,11 @@
 
 use bevy::prelude::*;
 
+use tog_core::combat::Side;
+
+use crate::gear::WornGearVisual;
+use crate::resources::board::{BoardShape, GodAssets, GodEntry};
+
 /// 神祇根实体。部件通过 `ChildOf` 挂在它下面。
 #[derive(Component)]
 pub struct GodRoot {
@@ -100,4 +105,89 @@ pub(crate) struct DeadGod {
     pub(crate) base: Vec3,
     /// 倒下瞬间的缩放（含等级放大）。恢复时按等级重算，不用它。
     pub(crate) base_scale: f32,
+}
+
+/// 神像的基准缩放（**表现参数**）。
+///
+/// 0.45：角色高 1.3 × 0.45 = 0.585 世界单位，约等于 0.45 个格宽。
+/// 再大前后排就会互相遮挡，站位读不出来；再小则看不清等级带来的放大。
+pub const GOD_BASE_SCALE: f32 = 0.45;
+
+/// 生成一尊神祇的表现体，返回根实体。
+///
+/// 起手阵容与"打出上阵"共用这一个函数。分开写两份的后果不是多几行代码，
+/// 而是有一处加了新部件、另一处没加——玩家会看到两种长得不一样的神，
+/// 而且只有其中一种会随等级发光。
+pub(crate) fn spawn_god(
+    commands: &mut Commands,
+    assets: &GodAssets,
+    materials: &mut Assets<StandardMaterial>,
+    shape: &BoardShape,
+    god: &GodEntry,
+) -> Entity {
+    let base = shape.seat(Side::Player, god.row, god.col);
+    let color = god.pantheon.color;
+
+    let root = commands
+        .spawn((
+            GodRoot { id: god.id },
+            // 身上画着哪几件装备。默认空，`sync_gear_visuals` 会在第一帧
+            // 按 `GearPool` 补齐——上阵时已经穿着装备的那一尊不会裸着出现。
+            WornGearVisual::default(),
+            // 初始就按基准缩放：`apply_level_visuals` 只在 `Roster` 变化时跑，
+            // 第一帧之前若不设，会闪一下"人跟格子一样高"的原尺寸。
+            Transform::from_translation(base).with_scale(Vec3::splat(GOD_BASE_SCALE)),
+            Visibility::default(),
+        ))
+        .id();
+
+    // 躯干
+    //
+    // 三个部件的 `Pickable::IGNORE` 不是省事：网格拾取默认**所有网格都可拾取且遮挡**，
+    // 于是站在格子上的神会把脚下的格子挡掉——点他身上什么都收不到，
+    // 而"点单位 = 查看属性"这条规则就永远触发不了。让射线穿过去、落到格子上，
+    // 点击语义就统一成"点格子"：左键放置/查看，右键拖拽换位/出售。
+    commands.spawn((
+        Mesh3d(assets.body.clone()),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: color,
+            perceptual_roughness: 0.7,
+            ..default()
+        })),
+        Transform::from_xyz(0.0, 0.65, 0.0),
+        GodPart::Body,
+        Pickable::IGNORE,
+        ChildOf(root),
+    ));
+
+    // 头
+    commands.spawn((
+        Mesh3d(assets.head.clone()),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: Color::srgb(0.90, 0.82, 0.68),
+            perceptual_roughness: 0.8,
+            ..default()
+        })),
+        Transform::from_xyz(0.0, 1.58, 0.0),
+        GodPart::Head,
+        Pickable::IGNORE,
+        ChildOf(root),
+    ));
+
+    // 冠：唯一随等级发光的部件，作为"变强"的视觉锚点
+    commands.spawn((
+        Mesh3d(assets.crown.clone()),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: Color::srgb(0.95, 0.84, 0.45),
+            emissive: LinearRgba::rgb(0.0, 0.0, 0.0),
+            perceptual_roughness: 0.3,
+            ..default()
+        })),
+        Transform::from_xyz(0.0, 2.02, 0.0),
+        GodPart::Crown,
+        Pickable::IGNORE,
+        ChildOf(root),
+    ));
+
+    root
 }

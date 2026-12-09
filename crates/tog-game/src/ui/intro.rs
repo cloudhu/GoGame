@@ -262,7 +262,7 @@ fn intro_input(
     mut next: ResMut<NextState<AppState>>,
     mut sfx: ResMut<SfxQueue>,
     mut table: Table,
-    roots: Query<Entity, With<crate::board::GodRoot>>,
+    roots: Query<Entity, With<crate::components::god::GodRoot>>,
 ) {
     let key = keys
         .get_just_pressed()

@@ -9,6 +9,7 @@
 //! 自动演示（`TOG_AUTOPLAY`）与真人操作必须走同一条路径。把按键处理塞回
 //! 各业务模块，就会出现"手动能买、自动买不了"这类只在一条路径上复现的 bug。
 
+pub(crate) mod board_input;
 pub(crate) mod esc;
 pub(crate) mod flags;
 pub(crate) mod input_sim;
