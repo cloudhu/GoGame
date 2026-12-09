@@ -218,6 +218,54 @@ pub(crate) enum ClickOutcome {
     Idle,
 }
 
+/// 一次打牌对**手牌**造成的变化。纯函数只描述，系统施加。
+///
+/// # 为什么不再用 `&mut Hand`
+///
+/// [`play_card`] 以前同时做两件事：判定（能不能打）与记账（牌从手里消失）。
+/// 后者是**写**，而写应该只有一个地方——系统。于是它需要 `&mut Hand`，
+/// 而 `&mut` 一进签名，编译器就不再帮我们回答"这个函数有权改手牌吗"：
+/// 它有权，于是它可以顺手改点别的，而没有人会发现。
+///
+/// 改成返回变更清单之后，`play_card` 变成可断言输入输出的纯函数，
+/// "牌到底有没有真的消失"由 [`apply_hand_ops`] 一处保证。
+/// 这是 `docs/33` 判据 3 的直接体现：**跨系统传身份，不传 `&mut` 容器**。
+#[derive(Debug, Clone)]
+pub(crate) enum HandOp {
+    /// 从这一格取走一张牌（打出 / 合成消耗）。
+    Take(usize),
+    /// 往手牌追加一张（合成契约发的锦囊、上阵失败退回的牌）。
+    Push(Box<HandCard>),
+}
+
+/// 打牌结果：判定 + 手牌变更清单。
+///
+/// 两个字段是**分开**的，因为它们的消费者不同：`outcome` 给玩家看（提示、
+/// 生成模型），`ops` 给世界看（增删实体）。混成一个枚举会让"被拒绝了但
+/// 锦囊发了"这种组合无处安放——而它真的会发生（觉醒回手不消耗牌）。
+#[derive(Debug)]
+pub(crate) struct PlayResult {
+    /// 判定结果。
+    pub(crate) outcome: ClickOutcome,
+    /// 要施加到手牌上的变更，按顺序执行。
+    pub(crate) ops: Vec<HandOp>,
+}
+
+impl PlayResult {
+    /// 只判定、不改手牌。
+    fn pure(outcome: ClickOutcome) -> Self {
+        Self {
+            outcome,
+            ops: Vec::new(),
+        }
+    }
+
+    /// 被拒绝，附带原因。手牌不动。
+    fn rejected(why: &'static str) -> Self {
+        Self::pure(ClickOutcome::Rejected(why))
+    }
+}
+
 /// 打出时需要的几个数：来自配置（同名规则）与单局（全队等级）。
 ///
 /// 打成一包传，而不是给 [`click_cell`] 再加三个散参数——它已经有五个了，
@@ -273,19 +321,21 @@ pub(crate) struct DeployCtx {
 /// 差别只在"格子从哪来"。三条通路共用一份规则，是这个函数存在的理由。
 pub(crate) fn click_cell(
     roster: &mut Roster,
-    hand: &mut Hand,
+    hand: &Hand,
     _pool: &CardPool,
     deploy: &mut Deploy,
     row: u8,
     col: u8,
     ctx: DeployCtx,
-) -> ClickOutcome {
+) -> PlayResult {
     match deploy.selected {
         Some(slot) => play_card(roster, hand, deploy, slot, (row, col), ctx),
         // 上阵不再直接撤下；点单位等价于"我要看它"。
-        None => roster
-            .occupant(row, col)
-            .map_or(ClickOutcome::Idle, |g| ClickOutcome::InspectGod(g.id)),
+        None => PlayResult::pure(
+            roster
+                .occupant(row, col)
+                .map_or(ClickOutcome::Idle, |g| ClickOutcome::InspectGod(g.id)),
+        ),
     }
 }
 
@@ -297,13 +347,17 @@ pub(crate) fn click_cell(
 /// 第二条忘了加，玩家会遇到"双击能升级、拖过去不能"这种只在特定操作下复现的 bug。
 fn play_card(
     roster: &mut Roster,
-    hand: &mut Hand,
+    hand: &Hand,
     deploy: &mut Deploy,
     slot: usize,
     cell: (u8, u8),
     ctx: DeployCtx,
-) -> ClickOutcome {
+) -> PlayResult {
     let (row, col) = cell;
+    // 手牌的变更只往这里记，最后由 [`apply_hand_ops`] 一次施加。
+    // 中途任何一条拒绝路径都直接 `return`，`ops` 随之丢弃——
+    // 这就是"要么全做、要么全不做"，不需要手写回滚。
+    let mut ops = Vec::new();
     // ① 同名卡：转化为等级；**叠满的那一张同时觉醒**，不新增单位。
     //
     // 这条**必须在"格子已占"检查之前**。顺序反过来的话，玩家想把同名卡
@@ -329,14 +383,14 @@ fn play_card(
         // 让玩家看到"我明明没合这尊，它却自己金了"。
         let target = &roster.gods[idx];
         if target.rank != card.rank || target.proto != card.proto {
-            return ClickOutcome::Rejected("同名但不是同一形态，不能合成");
+            return PlayResult::rejected("同名但不是同一形态，不能合成");
         }
         let key = Roster::merge_key(target);
         let before = roster.book.state(&key);
         if before.merges() >= ctx.merge_max {
             // 叠满即觉醒，也不会再有第 5 张（持有上限 = 1 + max）。
             // 这个分支实际进不来，但它是"上限写错"时唯一不会静默的地方。
-            return ClickOutcome::Rejected("已觉醒：这张同名卡不再生效");
+            return PlayResult::rejected("已觉醒：这张同名卡不再生效");
         }
         // 觉醒点只由"这一张记完账之后是否叠满"决定。
         // **记录只做一次**：曾经在这里记一次、普通合成分支再记一次，
@@ -360,7 +414,7 @@ fn play_card(
             // 觉醒这一下同样算一次合成：锦囊照常结算。
             roster.book.bump_pact();
             if roster.book.take_pact(ctx.pact_need) {
-                hand.push(HandCard::Trick);
+                ops.push(HandOp::Push(Box::new(HandCard::Trick)));
                 println!("▶ 锦囊：累计 {} 次合成 → 得一张锦囊牌", ctx.pact_need);
             }
             let own =
@@ -380,17 +434,23 @@ fn play_card(
             // 统一做——纯函数不碰 ECS，也不依赖装备池。
             let _ = roster.undeploy(id);
             deploy.selected = None;
-            return ClickOutcome::AwakenedToHand {
-                id,
-                name,
-                mult: ctx.awake_mult,
+            return PlayResult {
+                outcome: ClickOutcome::AwakenedToHand {
+                    id,
+                    name,
+                    mult: ctx.awake_mult,
+                },
+                ops,
             };
         }
 
-        if hand.take(slot).is_none() {
+        if hand.slots.get(slot).and_then(Option::as_ref).is_none() {
             deploy.selected = None;
-            return ClickOutcome::Rejected("这张牌已经打出去了");
+            return PlayResult::rejected("这张牌已经打出去了");
         }
+        // 牌在这一刻离手。写进 ops 而不是立刻改，是为了让"合成了"与
+        // "牌真的没了"由同一个施加点保证——中间任何一步 panic，世界不变。
+        ops.push(HandOp::Take(slot));
         let state = roster.book.record_copy(key, ctx.merge_max);
         // ── 合成契约：攒够 `pact_need` 次合成，换一张锦囊牌 ──
         //
@@ -403,7 +463,7 @@ fn play_card(
         // 这里恰好不会满——同名牌刚从槽里被 `take` 走，至少空出一格。
         roster.book.bump_pact();
         if roster.book.take_pact(ctx.pact_need) {
-            hand.push(HandCard::Trick);
+            ops.push(HandOp::Push(Box::new(HandCard::Trick)));
             // 自动路径靠这一行回答"锦囊到底有没有发出来"；
             // 玩家看到的是手牌栏里多了一张金色的「锦囊」。
             println!("▶ 锦囊：累计 {} 次合成 → 得一张锦囊牌", ctx.pact_need);
@@ -438,33 +498,33 @@ fn play_card(
             max: ctx.merge_max,
         };
         deploy.selected = None;
-        return out;
+        return PlayResult { outcome: out, ops };
     }
 
     if roster.occupant(row, col).is_some() {
-        return ClickOutcome::Rejected("该格已有单位");
+        return PlayResult::rejected("该格已有单位");
     }
     if !roster.has_room() {
         // 提示必须带**下一步动作**。Lv1 的人口上限是 3，而开局正好站着 3 尊——
         // 也就是说这张牌在开局必然打不出去，玩家会遇到的第一件事就是被拒绝。
         // 只说"已满"他会以为按钮坏了；说出三条出路（凑四张同名觉醒回手 /
         // 选中后按 S 卖一尊 / 按 E 升棋手）他才知道这是规则，不是故障。
-        return ClickOutcome::Rejected(
+        return PlayResult::rejected(
             "上阵已满：凑四张同名觉醒回手，或按 S 出售，或按 E 升棋手涨人口",
         );
     }
-    let Some(taken) = hand.take(slot) else {
+    let Some(taken) = hand.slots.get(slot).and_then(Option::as_ref).cloned() else {
         // 选中的槽位被别处清空了：状态自愈，不要让玩家卡在"手上没牌却说要放置"
         deploy.selected = None;
-        return ClickOutcome::Rejected("这张牌已经打出去了");
+        return PlayResult::rejected("这张牌已经打出去了");
     };
     let HandCard::Hero(card) = taken else {
         // 兜底。上面的 `as_hero` 已经把它挡住了，正常走不到这里。
         // **放回去而不是吞掉**：吞掉会让一张牌凭空消失，
         // 而玩家看到的是"我点了它，然后它就没了"——查不到任何日志。
-        hand.slots[slot] = Some(taken);
+        // 没有 ops：牌本来就没被拿走，`return` 丢弃清单即等于"什么都没发生"。
         deploy.selected = None;
-        return ClickOutcome::Rejected("这张牌直接点它就能用，不用选格子");
+        return PlayResult::rejected("这张牌直接点它就能用，不用选格子");
     };
     // 这尊神本局可能已经打过牌（撤下、换位、再上阵）：账本里记着进度。
     // 这一张同样算"又打出一张同名卡"，进度继续走——否则玩家换个位置
@@ -508,9 +568,13 @@ fn play_card(
     match roster.deploy(god) {
         Some(id) => {
             deploy.selected = None;
+            // 上阵成功：牌离手。放在这里而不是更早，是因为 `deploy` 可能失败——
+            // 失败那条分支要把牌放回去，先 Take 再 Push 会让中间那一帧
+            // 手牌里凭空少一张（投影是每帧重算的，玩家会看到牌闪一下）。
+            ops.push(HandOp::Take(slot));
             // 按 id 回查而不是取 `last()`：`deploy` 把新单位追加到末尾是当前实现细节，
             // 一旦以后改成按行排序，`last()` 就会拿到别的单位。
-            match roster.find(id).and_then(|i| roster.gods.get(i)) {
+            let outcome = match roster.find(id).and_then(|i| roster.gods.get(i)) {
                 // 这一张既是上阵又是最后一次合成：两件事都要发生，
                 // 所以交给 `Awakened`（它会先补模型再播提示）。
                 Some(placed) if placed.awake => ClickOutcome::Awakened {
@@ -519,7 +583,8 @@ fn play_card(
                 },
                 Some(placed) => ClickOutcome::Deployed(placed.clone()),
                 None => ClickOutcome::Idle,
-            }
+            };
+            PlayResult { outcome, ops }
         }
         None => {
             // 前两道检查已经拦过，走到这里说明 `Roster::deploy` 的不变量变了。
@@ -529,8 +594,12 @@ fn play_card(
                 &MergeKey::of(&card.name, card.rank, card.proto),
                 ctx.merge_max,
             );
-            hand.push(HandCard::Hero(card));
-            ClickOutcome::Rejected("上阵失败")
+            // `ops` 里此刻还是空的（Take 只在成功分支压入），所以这里
+            // 只描述"把牌放回手牌"，净效果与过去 `hand.push` 一致。
+            PlayResult {
+                outcome: ClickOutcome::Rejected("上阵失败"),
+                ops: vec![HandOp::Push(Box::new(HandCard::Hero(card)))],
+            }
         }
     }
 }
@@ -544,11 +613,11 @@ fn play_card(
 /// 而这一次明明是升级——升级不需要空位。
 fn merge_if_present(
     roster: &mut Roster,
-    hand: &mut Hand,
+    hand: &Hand,
     deploy: &mut Deploy,
     slot: usize,
     ctx: DeployCtx,
-) -> Option<ClickOutcome> {
+) -> Option<PlayResult> {
     let card = hand.slots.get(slot).and_then(Option::as_ref)?.as_hero()?;
     if !roster.gods.iter().any(|g| g.name == card.name) {
         return None;
@@ -570,17 +639,17 @@ fn merge_if_present(
 /// 那个问题由 [`play_card_by_plan`] 回答，两者刻意不共用选位策略。
 fn play_card_auto(
     roster: &mut Roster,
-    hand: &mut Hand,
+    hand: &Hand,
     deploy: &mut Deploy,
     shape: &BoardShape,
     slot: usize,
     ctx: DeployCtx,
-) -> ClickOutcome {
+) -> PlayResult {
     if let Some(out) = merge_if_present(roster, hand, deploy, slot, ctx) {
         return out;
     }
     let Some(cell) = random_free_cell(roster, shape, &mut deploy.rng) else {
-        return ClickOutcome::Rejected("棋盘上没有空位了");
+        return PlayResult::rejected("棋盘上没有空位了");
     };
     play_card(roster, hand, deploy, slot, cell, ctx)
 }
@@ -597,12 +666,12 @@ fn play_card_auto(
 /// [`play_card`]——分叉的只有"打哪一格"。
 fn play_card_by_plan(
     roster: &mut Roster,
-    hand: &mut Hand,
+    hand: &Hand,
     deploy: &mut Deploy,
     shape: &BoardShape,
     slot: usize,
     ctx: DeployCtx,
-) -> ClickOutcome {
+) -> PlayResult {
     if let Some(out) = merge_if_present(roster, hand, deploy, slot, ctx) {
         return out;
     }
@@ -615,10 +684,10 @@ fn play_card_by_plan(
     else {
         // 槽位在手牌被别处清空后才轮到：与 `play_card` 里同一条自愈路径。
         deploy.selected = None;
-        return ClickOutcome::Rejected("这张牌已经打出去了");
+        return PlayResult::rejected("这张牌已经打出去了");
     };
     let Some(cell) = planned_free_cell(roster, shape, proto) else {
-        return ClickOutcome::Rejected("棋盘上没有空位了");
+        return PlayResult::rejected("棋盘上没有空位了");
     };
     play_card(roster, hand, deploy, slot, cell, ctx)
 }
@@ -729,7 +798,65 @@ pub(crate) struct PlayRequest {
 ///
 /// 参数从七个收成两个（`ex` 是 [`Deployer`]，见 `ctx.rs`）：这七个里有五个
 /// 是"把结果画出来"要用的同一组东西，而它们的来源永远是同一个系统。
-fn apply_outcome(outcome: ClickOutcome, ex: &mut Deployer, shape: &BoardShape) {
+/// 把手牌变更施加到世界。**这是手牌唯一的写入口。**
+///
+/// # 为什么写在这里而不是散在 `play_card` 里
+///
+/// `play_card` 有三个调用点（点击 / 双击 / 拖拽）与三个测试入口。过去每处
+/// 都直接 `hand.take()` / `hand.push()`，于是"打出去要扣牌"这条规则要在
+/// 六个地方各写一遍——漏一个就是"拖过去能白嫖一张"。现在纯函数只描述意图，
+/// 施加只有这一处。
+///
+/// # 视图先行
+///
+/// `Take` 会**同时** despawn 实体并清掉 `Hand.slots` 那一格。两者都做，是因为
+/// 同一帧里后面的逻辑（自动布阵的下一张、`Shop` 的持有上限判定）读的是视图，
+/// 而界面画的是实体。只改一个就会出现"牌在界面上没了、判定却以为还在"。
+/// 下一帧 `project_hand_view` 从实体重算，两者重新对齐。
+fn apply_hand_ops(ex: &mut Deployer, ops: Vec<HandOp>) {
+    if ops.is_empty() {
+        return;
+    }
+    let Deployer {
+        commands,
+        hand,
+        hand_cards,
+        ..
+    } = ex;
+    for op in ops {
+        match op {
+            HandOp::Take(slot) => {
+                if let Some((entity, _)) = hand_cards.iter().find(|(_, s)| s.0 == slot) {
+                    commands.entity(entity).despawn();
+                }
+                if let Some(cell) = hand.slots.get_mut(slot) {
+                    *cell = None;
+                }
+            }
+            HandOp::Push(card) => {
+                let Some(slot) = hand.append_slot() else {
+                    // 手牌满：牌真的发不出来。打一行日志而不是静默丢弃——
+                    // 玩家看到的是"说好的锦囊呢"，而这是他唯一能查的线索。
+                    println!("▶ 手牌已满：{} 未能发出", card.name());
+                    continue;
+                };
+                // 只写视图。实体的补建交给 `ui::cards::sync_hand_entities`——
+                // 它每帧把"视图里有、实体里没有"的牌补上，比在这里
+                // 跨模块 spawn 卡面干净：布阵系统不该知道一张牌画多宽。
+                hand.slots[slot] = Some(*card);
+            }
+        }
+    }
+}
+
+fn apply_outcome(result: PlayResult, ex: &mut Deployer, shape: &BoardShape) {
+    // **先施加手牌变更，再处理表现。**
+    //
+    // 顺序不能反：`Deployed` 分支要 spawn 模型，而模型生成失败时玩家该看到的是
+    // "牌没了、人也没了"还是"牌还在、可以重试"？后者才是可解释的。先改世界、
+    // 再改表现，意味着任何一处表现层 panic 都不会让手牌停在"半张"状态。
+    let PlayResult { outcome, ops } = result;
+    apply_hand_ops(ex, ops);
     match outcome {
         ClickOutcome::Deployed(god) => {
             spawn_god(&mut ex.commands, &ex.assets, &mut ex.materials, shape, &god);
@@ -806,7 +933,7 @@ fn handle_play_requests(
         let outcome = match req.at {
             DropAt::Anywhere => play_card_auto(
                 &mut ex.roster,
-                &mut ex.hand,
+                &ex.hand,
                 &mut ex.deploy,
                 &shape,
                 req.slot,
@@ -814,7 +941,7 @@ fn handle_play_requests(
             ),
             DropAt::Cell(row, col) => play_card(
                 &mut ex.roster,
-                &mut ex.hand,
+                &ex.hand,
                 &mut ex.deploy,
                 req.slot,
                 (row, col),
@@ -1058,13 +1185,13 @@ pub(crate) fn auto_deploy_step(roster: &Roster, hand: &Hand, shape: &BoardShape)
 /// return 的路径上留下脏选中态，那种脏状态玩家看到的是"没点过牌，却有一张亮着"。
 fn push_card_anywhere(
     roster: &mut Roster,
-    hand: &mut Hand,
+    hand: &Hand,
     deploy: &mut Deploy,
     shape: &BoardShape,
     ctx: DeployCtx,
-) -> ClickOutcome {
+) -> PlayResult {
     let Some(slot) = first_hand_slot(hand) else {
-        return ClickOutcome::Rejected("手牌已空");
+        return PlayResult::rejected("手牌已空");
     };
     play_card_auto(roster, hand, deploy, shape, slot, ctx)
 }
@@ -1089,7 +1216,7 @@ fn hotkey_deploy(
         return;
     }
     let ctx = session.deploy_ctx();
-    let outcome = push_card_anywhere(&mut ex.roster, &mut ex.hand, &mut ex.deploy, &shape, ctx);
+    let outcome = push_card_anywhere(&mut ex.roster, &ex.hand, &mut ex.deploy, &shape, ctx);
     apply_outcome(outcome, &mut ex, &shape);
 }
 
@@ -1132,17 +1259,10 @@ fn auto_deploy(
         return;
     };
     let ctx = session.deploy_ctx();
-    let outcome = play_card_by_plan(
-        &mut ex.roster,
-        &mut ex.hand,
-        &mut ex.deploy,
-        &shape,
-        slot,
-        ctx,
-    );
+    let outcome = play_card_by_plan(&mut ex.roster, &ex.hand, &mut ex.deploy, &shape, slot, ctx);
     // `TOG_DEBUG_INPUT=1` 时把落点打出来：排位规则是"看得见才敢信"的那一类，
     // 而无声的自动布阵只能靠"结果不对再去查"发现问题。
-    if let ClickOutcome::Deployed(god) | ClickOutcome::Awakened { god, .. } = &outcome {
+    if let ClickOutcome::Deployed(god) | ClickOutcome::Awakened { god, .. } = &outcome.outcome {
         trace(format!(
             "自动布阵：{} {:?} → ({}, {})",
             god.name, god.proto, god.row, god.col
@@ -1191,7 +1311,7 @@ fn click_tile(
     let ctx = session.deploy_ctx();
     let outcome = click_cell(
         &mut ex.roster,
-        &mut ex.hand,
+        &ex.hand,
         &pool,
         &mut ex.deploy,
         row,
@@ -1201,7 +1321,7 @@ fn click_tile(
     trace(format!("tile ({row},{col}) → {outcome:?}"));
     // 单击场上英雄 = 钉住属性面板。走 Inspector 的同一条 toggle 通路，
     // 与点头顶牌一致：第二次点同一尊收起，点别人换目标。
-    if let ClickOutcome::InspectGod(id) = outcome {
+    if let ClickOutcome::InspectGod(id) = outcome.outcome {
         let target = crate::inspect::Target::God(id);
         ex.insp.toggle(target);
         if let Some(i) = ex.roster.find(id) {
@@ -1214,6 +1334,90 @@ fn click_tile(
 
 #[cfg(test)]
 mod tests {
+    // ── 测试侧的"施加器" ──────────────────────────────────────────────
+    //
+    // 生产环境里 `apply_hand_ops` 做这件事（它还要 despawn 实体）。
+    // 测试没有 World，只改视图——断言的对象仍是同一份 `hand.slots`，
+    // 于是"打出去的牌有没有离开手牌"这类断言一个字都不用改。
+    fn apply_ops_to_view(hand: &mut Hand, ops: Vec<HandOp>) {
+        for op in ops {
+            match op {
+                HandOp::Take(slot) => {
+                    if let Some(cell) = hand.slots.get_mut(slot) {
+                        *cell = None;
+                    }
+                }
+                HandOp::Push(card) => {
+                    if let Some(slot) = append_slot_of(hand) {
+                        hand.slots[slot] = Some(*card);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 与 `Hand::append_slot` 同一口径：最右一张之后，右边没位置再回填。
+    fn append_slot_of(hand: &Hand) -> Option<usize> {
+        match hand.slots.iter().rposition(Option::is_some) {
+            None => (!hand.slots.is_empty()).then_some(0),
+            Some(last) if last + 1 < hand.slots.len() => Some(last + 1),
+            Some(_) => hand.slots.iter().position(Option::is_none),
+        }
+    }
+
+    fn click_cell_t(
+        roster: &mut Roster,
+        hand: &mut Hand,
+        pool: &CardPool,
+        deploy: &mut Deploy,
+        row: u8,
+        col: u8,
+        ctx: DeployCtx,
+    ) -> ClickOutcome {
+        let r = click_cell(roster, hand, pool, deploy, row, col, ctx);
+        apply_ops_to_view(hand, r.ops);
+        r.outcome
+    }
+
+    fn play_card_t(
+        roster: &mut Roster,
+        hand: &mut Hand,
+        deploy: &mut Deploy,
+        slot: usize,
+        cell: (u8, u8),
+        ctx: DeployCtx,
+    ) -> ClickOutcome {
+        let r = play_card(roster, hand, deploy, slot, cell, ctx);
+        apply_ops_to_view(hand, r.ops);
+        r.outcome
+    }
+
+    fn auto_t(
+        roster: &mut Roster,
+        hand: &mut Hand,
+        deploy: &mut Deploy,
+        shape: &BoardShape,
+        slot: usize,
+        ctx: DeployCtx,
+    ) -> ClickOutcome {
+        let r = play_card_auto(roster, hand, deploy, shape, slot, ctx);
+        apply_ops_to_view(hand, r.ops);
+        r.outcome
+    }
+
+    fn plan_t(
+        roster: &mut Roster,
+        hand: &mut Hand,
+        deploy: &mut Deploy,
+        shape: &BoardShape,
+        slot: usize,
+        ctx: DeployCtx,
+    ) -> ClickOutcome {
+        let r = play_card_by_plan(roster, hand, deploy, shape, slot, ctx);
+        apply_ops_to_view(hand, r.ops);
+        r.outcome
+    }
+
     use super::*;
     use crate::cards::{Card, Toast};
 
@@ -1276,7 +1480,7 @@ mod tests {
             selected: Some(0),
             ..Deploy::default()
         };
-        let outcome = click_cell(&mut roster, &mut hand, &pool, &mut deploy, 0, 3, ctx());
+        let outcome = click_cell_t(&mut roster, &mut hand, &pool, &mut deploy, 0, 3, ctx());
         assert!(matches!(outcome, ClickOutcome::Deployed(_)));
         assert_eq!(roster.gods.len(), 1);
         assert_eq!(roster.gods[0].row, 0);
@@ -1328,7 +1532,7 @@ mod tests {
         let Some(slot) = next_deployable(roster, hand, shape) else {
             return ClickOutcome::Idle;
         };
-        play_card_by_plan(roster, hand, deploy, shape, slot, ctx())
+        plan_t(roster, hand, deploy, shape, slot, ctx())
     }
 
     /// 自动布阵要把新单位放进**空列**，不往已经站人的列上加。
@@ -1409,7 +1613,7 @@ mod tests {
         hand.slots[2] = Some(HandCard::Hero(card_with("关胜", ProtoKeyCfg::Warrior)));
         let mut deploy = Deploy::default();
         // 先按正常路径上一尊，占满容量 1。
-        let first = play_card_by_plan(&mut roster, &mut hand, &mut deploy, &shape, 0, ctx());
+        let first = plan_t(&mut roster, &mut hand, &mut deploy, &shape, 0, ctx());
         assert!(matches!(first, ClickOutcome::Deployed(_)), "{first:?}");
         assert!(!roster.has_room(), "夹具本身要处于人口满的状态");
 
@@ -1447,13 +1651,13 @@ mod tests {
             ..Deploy::default()
         };
         assert!(matches!(
-            click_cell(&mut roster, &mut hand, &pool, &mut deploy, 0, 0, ctx()),
+            click_cell_t(&mut roster, &mut hand, &pool, &mut deploy, 0, 0, ctx()),
             ClickOutcome::Deployed(_)
         ));
 
         // 容量 1，再放一尊（不同的格子）→ 超编
         deploy.selected = Some(1);
-        let full = click_cell(&mut roster, &mut hand, &pool, &mut deploy, 1, 1, ctx());
+        let full = click_cell_t(&mut roster, &mut hand, &pool, &mut deploy, 1, 1, ctx());
         assert_eq!(
             full,
             ClickOutcome::Rejected(
@@ -1468,9 +1672,9 @@ mod tests {
             selected: Some(0),
             ..Deploy::default()
         };
-        click_cell(&mut roster, &mut hand, &pool, &mut deploy, 0, 0, ctx());
+        click_cell_t(&mut roster, &mut hand, &pool, &mut deploy, 0, 0, ctx());
         deploy.selected = Some(1);
-        let taken = click_cell(&mut roster, &mut hand, &pool, &mut deploy, 0, 0, ctx());
+        let taken = click_cell_t(&mut roster, &mut hand, &pool, &mut deploy, 0, 0, ctx());
         assert_eq!(taken, ClickOutcome::Rejected("该格已有单位"));
     }
 
@@ -1490,7 +1694,7 @@ mod tests {
 
         // 手上没牌 → 这一下是查看
         deploy.selected = None;
-        let outcome = click_cell(&mut roster, &mut hand, &pool, &mut deploy, 2, 4, ctx());
+        let outcome = click_cell_t(&mut roster, &mut hand, &pool, &mut deploy, 2, 4, ctx());
         assert_eq!(outcome, ClickOutcome::InspectGod(id));
         assert_eq!(roster.gods.len(), 1, "点单位绝不能把它撤下来");
         assert_eq!(hand.len(), hand_len, "点单位也不能凭空多出一张牌");
@@ -1510,7 +1714,7 @@ mod tests {
                 *slot = Some(HandCard::Hero(card(&format!("填充{i}"))));
             }
         }
-        let outcome = click_cell(&mut roster, &mut hand, &pool, &mut deploy, 1, 1, ctx());
+        let outcome = click_cell_t(&mut roster, &mut hand, &pool, &mut deploy, 1, 1, ctx());
         assert!(matches!(outcome, ClickOutcome::InspectGod(_)));
         assert_eq!(roster.gods.len(), 1, "任何情况下都不能普通撤下");
     }
@@ -1520,7 +1724,7 @@ mod tests {
     fn 点空格无操作() {
         let (mut roster, mut hand, pool) = fixture(6, 1);
         let mut deploy = Deploy::default();
-        let outcome = click_cell(&mut roster, &mut hand, &pool, &mut deploy, 0, 0, ctx());
+        let outcome = click_cell_t(&mut roster, &mut hand, &pool, &mut deploy, 0, 0, ctx());
         assert_eq!(outcome, ClickOutcome::Idle);
         assert!(roster.gods.is_empty());
     }
@@ -1533,7 +1737,7 @@ mod tests {
             selected: Some(5),
             ..Deploy::default()
         };
-        let outcome = click_cell(&mut roster, &mut hand, &pool, &mut deploy, 0, 0, ctx());
+        let outcome = click_cell_t(&mut roster, &mut hand, &pool, &mut deploy, 0, 0, ctx());
         assert_eq!(outcome, ClickOutcome::Rejected("这张牌已经打出去了"));
         assert!(!deploy.pending());
     }
@@ -1549,7 +1753,7 @@ mod tests {
         col: u8,
     ) -> ClickOutcome {
         deploy.selected = Some(slot);
-        click_cell(roster, hand, pool, deploy, row, col, ctx())
+        click_cell_t(roster, hand, pool, deploy, row, col, ctx())
     }
 
     #[test]
@@ -1770,7 +1974,7 @@ mod tests {
     fn 自动出牌落在空格上并消耗手牌() {
         let (mut roster, mut hand, _pool) = fixture(6, 2);
         let mut deploy = Deploy::default();
-        let out = play_card_auto(&mut roster, &mut hand, &mut deploy, &shape8(), 0, ctx());
+        let out = auto_t(&mut roster, &mut hand, &mut deploy, &shape8(), 0, ctx());
         assert!(matches!(out, ClickOutcome::Deployed(_)));
         assert_eq!(roster.gods.len(), 1);
         assert!(hand.slots[0].is_none(), "打出去的牌必须离开手牌");
@@ -1790,12 +1994,12 @@ mod tests {
     fn 满员时同名卡仍能升级() {
         let (mut roster, mut hand, _pool) = fixture(1, 2);
         let mut deploy = Deploy::default();
-        play_card(&mut roster, &mut hand, &mut deploy, 0, (0, 0), ctx());
+        play_card_t(&mut roster, &mut hand, &mut deploy, 0, (0, 0), ctx());
         assert_eq!(roster.gods.len(), 1);
 
         // 第二张也是"神0"：容量 1 已满，但这是一次升级。
         hand.slots[1] = Some(HandCard::Hero(card("神0")));
-        let out = play_card_auto(&mut roster, &mut hand, &mut deploy, &shape8(), 1, ctx());
+        let out = auto_t(&mut roster, &mut hand, &mut deploy, &shape8(), 1, ctx());
         match out {
             ClickOutcome::Merged { stacks, level, .. } => {
                 assert_eq!(stacks, 1);
@@ -1813,10 +2017,10 @@ mod tests {
     fn 同名拖到已占格是升级() {
         let (mut roster, mut hand, _pool) = fixture(6, 2);
         let mut deploy = Deploy::default();
-        play_card(&mut roster, &mut hand, &mut deploy, 0, (1, 2), ctx());
+        play_card_t(&mut roster, &mut hand, &mut deploy, 0, (1, 2), ctx());
 
         hand.slots[1] = Some(HandCard::Hero(card("神0")));
-        let out = play_card(&mut roster, &mut hand, &mut deploy, 1, (1, 2), ctx());
+        let out = play_card_t(&mut roster, &mut hand, &mut deploy, 1, (1, 2), ctx());
         assert!(
             matches!(out, ClickOutcome::Merged { .. }),
             "同名卡拖到已站人的格子应该升级，实际 {out:?}"

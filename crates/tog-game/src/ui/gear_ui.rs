@@ -326,11 +326,19 @@ pub(crate) fn return_worn_to_hand(
     });
     // 空位刚查过，这里失败只可能是这一帧里别人也动了手牌：
     // 那就把这一份还回库存，装备不丢，玩家再按 `G` 穿。
-    if !hand.push(card) {
-        pool.grant(idx, tier, tiers);
-        return Err(ReturnErr::HandFull(hand.slots.len()));
+    // 只写视图：卡面实体由 `cards::sync_hand_entities` 下一帧补建。
+    // 拆装备是低频操作，晚一帧上屏看不出来；而在这里 spawn 卡面
+    // 意味着 gear_ui 要懂卡面版式，那是 `cards.rs` 的知识。
+    match hand.append_slot() {
+        Some(slot) => {
+            hand.slots[slot] = Some(card);
+            Ok(tier)
+        }
+        None => {
+            pool.grant(idx, tier, tiers);
+            Err(ReturnErr::HandFull(hand.slots.len()))
+        }
     }
-    Ok(tier)
 }
 
 /// 拆下一份并给提示。返回**是否真的拆下来了**。

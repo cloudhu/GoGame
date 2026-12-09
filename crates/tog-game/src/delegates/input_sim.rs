@@ -42,7 +42,7 @@ use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 
 use crate::board::{BoardShape, GodEntry, PantheonView, Roster};
-use crate::cards::{Card, CardPool, Hand, HandCard, HandSlot, Toast};
+use crate::cards::{Card, CardPool, Hand, HandCard, SlotIndex, Toast};
 use crate::data::GameData;
 use crate::deploy::Deploy;
 use crate::run::Session;
@@ -599,7 +599,7 @@ fn script(mode: &str) -> Vec<Step> {
             // **但截不到图**：`TOG_CAPTURE_DELAY` 是墙钟秒，而脚本按帧推进，
             // 实测 6.2s / 8.5s / 10.5s 三张图逐字节相同——都还停在上一段静止窗口里。
             // 于是这一帧的证据改为日志与断言：`ToHand(1)` 能解析出坐标本身就说明
-            // 卡牌节点在屏幕上（它按 `HandSlot(1)` 查 UI 节点），
+            // 卡牌节点在屏幕上（它按 `SlotIndex(1)` 查 UI 节点），
             // 而拖到英雄身上打出"穿上"说明这张牌真的被拖到了。
             acts.extend(std::iter::repeat_n(Step::Wait, 120));
             // ③ 把那张牌拖回第一尊身上。
@@ -659,7 +659,7 @@ struct SimScreen<'w, 's> {
         'w,
         's,
         (
-            &'static HandSlot,
+            &'static SlotIndex,
             &'static ComputedNode,
             &'static UiGlobalTransform,
         ),

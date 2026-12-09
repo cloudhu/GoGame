@@ -1,0 +1,522 @@
+//! 角色生命周期：整备 → 战斗 → 阵亡 → 下一波重生。
+//!
+//! # 谁在管什么
+//!
+//! | 系统 | 职责 | 写什么 |
+//! |---|---|---|
+//! | [`sync_god_lifecycle`] | 把规则层的 `alive` 翻译成实体上的状态组件 | `PrepareState` / `WarState` / `DiedState` |
+//! | [`march`] | 行军靠近目标 | `Transform.translation` |
+//! | [`animate_deaths`] | 倒下 / 化掉 / 复活 | `Transform`、`Visibility`、`DeadGod` |
+//! | [`march_home`] | 收兵瞬移回阵位 | `Transform.translation` |
+//!
+//! 四个系统都碰 `Transform`，所以必须**串行**：`march` 把人往前推，
+//! `animate_deaths` 把死者放倒，`march_home` 把活人拉回阵位。并行执行时
+//! 谁最后写谁生效，症状是"偶尔有人死在不同位置"。
+//!
+//! # 状态为什么从规则层派生，而不是各自维护
+//!
+//! 规则层的 `BattleSession.battle.units[].alive` 是唯一判据。表现层若自己
+//! 记一份"我死了"，两份数据一旦错位，就会出现"规则说活着、画面躺着"。
+//! 这里每帧只做一次投影，代价是几次线性查找（场上最多 9 个单位），
+//! 换来的是**不可能不一致**。
+
+use bevy::prelude::*;
+
+use tog_core::combat::Side;
+
+use crate::board::{BoardShape, Roster};
+use crate::components::god::{DeadGod, DiedState, GodRoot, March, PrepareState, WarState};
+use crate::data::GameData;
+use crate::state::{AppState, BattleSession};
+
+/// 倒下速度（每秒插值比例）。
+///
+/// 7.0 是"0.15 秒倒下去"的手感：比一次出手（约 1 秒）短得多，
+/// 但长到能看见过程——瞬间归位的话，玩家会分不清"倒下了"和"掉帧了"。
+const DOWN_SPEED: f32 = 7.0;
+
+/// 倒下阶段时长（秒）。到点才开始化掉。
+const FALL_SECS: f32 = 0.22;
+
+/// 化掉阶段时长（秒）。
+const GONE_SECS: f32 = 0.34;
+
+/// 化掉时下沉的深度（世界单位）。
+///
+/// 0.45 略小于一格（1.3）的三分之一：看得见"沉下去"，又不会穿过棋盘。
+const SINK_DEPTH: f32 = 0.45;
+
+/// 行军速度（世界单位/秒）。一格 1.3 单位，约 0.4 秒一格——
+/// 足够让玩家看清"他们冲出去了"，又不至于等它走完才开打。
+const MARCH_SPEED: f32 = 3.2;
+
+/// 角色在表现层的三种状态。
+///
+/// 组件是真相，这个枚举只用于**日志与测试**：把三个 `Option<&…>` 折成
+/// 一个可比较的值，断言才写得出来。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum GodPhase {
+    /// 整备：可布阵、可查看。
+    Prepare,
+    /// 战斗：可出手、可被击。
+    War,
+    /// 本波阵亡：不出手、不被选靶。
+    Died,
+}
+
+impl GodPhase {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Prepare => "整备",
+            Self::War => "战斗",
+            Self::Died => "阵亡",
+        }
+    }
+}
+
+/// 规则层判据 → 表现层状态。纯函数，可脱开 Bevy 单测。
+///
+/// # 三种输入各自的含义
+///
+/// - 没有 `BattleSession`：还没开打（或已收兵），一律整备；
+/// - 有会话但查不到这一尊：**算战斗中**。查不到只可能是装配映射缺失，
+///   把它当"死了"会让一尊活人躺下，当"整备"会让它不倒下却也不出手；
+/// - 查到且 `alive == false`：阵亡。
+#[must_use]
+pub(crate) fn phase_of(session: Option<&BattleSession>, roster: &Roster, id: u32) -> GodPhase {
+    let Some(session) = session else {
+        return phase_from(false, None);
+    };
+    let alive = roster
+        .find(id)
+        .and_then(|i| session.player_ids.get(i).copied())
+        .and_then(|uid| session.battle.units.iter().find(|u| u.id == uid))
+        .map(|u| u.alive);
+    phase_from(true, alive)
+}
+
+/// 判据的三值折叠：会话在不在 × 单位活没活。
+///
+/// 单独抽出来是为了让三个分支都能被单测覆盖——`BattleSession` 有私有字段，
+/// 在测试里造一个完整的会话要跨模块改可见性，而这段逻辑本来就不需要它。
+#[must_use]
+pub(crate) fn phase_from(session_present: bool, alive: Option<bool>) -> GodPhase {
+    if !session_present {
+        return GodPhase::Prepare;
+    }
+    match alive {
+        Some(false) => GodPhase::Died,
+        // 查不到这一尊算战斗中：映射缺失不该让一个活人躺下。
+        Some(true) | None => GodPhase::War,
+    }
+}
+
+/// 把规则层的存活判据投影成三个互斥的状态组件。
+///
+/// 只在状态真正变化时改组件：每帧先 `remove` 再 `insert` 会让 Archetype
+/// 每帧搬一次实体，几百帧下来就是一次可观测的卡顿。
+// 查询元组有 5 项、且三个 `Option<&…State>` 是"同一实体的三选一"，
+// 抽成 SystemParam 反而会把互斥关系藏起来。与 `animate_deaths` 同一处理。
+#[allow(clippy::type_complexity)]
+fn sync_god_lifecycle(
+    session: Option<Res<BattleSession>>,
+    roster: Res<Roster>,
+    mut commands: Commands,
+    gods: Query<(
+        Entity,
+        &GodRoot,
+        Option<&PrepareState>,
+        Option<&WarState>,
+        Option<&DiedState>,
+    )>,
+) {
+    for (entity, root, prepare, war, died) in &gods {
+        let want = phase_of(session.as_deref(), &roster, root.id);
+        let have = if died.is_some() {
+            GodPhase::Died
+        } else if war.is_some() {
+            GodPhase::War
+        } else if prepare.is_some() {
+            GodPhase::Prepare
+        } else {
+            // 刚 spawn、还没挂任何状态：按"待补 Prepare"处理。
+            GodPhase::Prepare
+        };
+        let bare = prepare.is_none() && war.is_none() && died.is_none();
+        if want == have && !bare {
+            continue;
+        }
+
+        commands
+            .entity(entity)
+            .remove::<PrepareState>()
+            .remove::<WarState>()
+            .remove::<DiedState>();
+        match want {
+            GodPhase::Prepare => commands.entity(entity).insert(PrepareState),
+            GodPhase::War => commands.entity(entity).insert(WarState),
+            GodPhase::Died => commands.entity(entity).insert(DiedState),
+        };
+
+        // 状态切换是这一轮唯一的可观测面之一。只在真的变了时打一行：
+        // 刚 spawn 的那一帧 `have` 也是 Prepare，打出来会是"整备 → 整备"。
+        if have != want {
+            println!(
+                "▶ 状态：{} {} → {}",
+                god_name(&roster, root.id),
+                have.label(),
+                want.label()
+            );
+        }
+    }
+}
+
+/// 把模型放倒或扶正。用 `slerp` 而不是按欧拉角插值：后者在 ±π 附近会绕一圈，
+/// 模型原地转一整圈才站起，看起来像卡住了。
+///
+/// `dt` 而不是 `&Time`：把"过了多久"变成入参，这条动画就能脱开 Bevy 单测——
+/// 而"倒下必须恰好 90°"是一个可以直接断言的事实，不该只能靠截图认。
+pub(crate) fn tilt(t: &mut Transform, down: bool, dt: f32) {
+    let target = if down {
+        Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)
+    } else {
+        Quat::IDENTITY
+    };
+    let step = (dt * DOWN_SPEED).clamp(0.0, 1.0);
+    t.rotation = t.rotation.slerp(target, step);
+}
+
+/// 阵亡表现第 `age` 秒的姿态：`(位置, 缩放, 是否已消失)`。
+///
+/// 抽成纯函数是为了让"到点必须消失"能被直接断言。这条动画只活
+/// `FALL_SECS + GONE_SECS`（0.56 秒），截图撞不到，而"死了不消失"、
+/// "尸体沉到棋盘外"这两个症状都只在实机上半秒内可见。
+///
+/// `base` 是倒下瞬间的位置与缩放。**不读 `Transform` 的当前值**：
+/// 每帧按当前值再插一次会逐帧累积，最后模型沉到棋盘外面去。
+#[must_use]
+pub(crate) fn death_pose(age: f32, base: Vec3, base_scale: f32) -> (Vec3, Vec3, bool) {
+    if age <= FALL_SECS {
+        return (base, Vec3::splat(base_scale), false);
+    }
+    let p = ((age - FALL_SECS) / GONE_SECS).clamp(0.0, 1.0);
+    (
+        base - Vec3::Y * (SINK_DEPTH * p),
+        Vec3::splat(base_scale * (1.0 - p)),
+        p >= 1.0,
+    )
+}
+
+/// 一尊神在布阵表里的家。**收兵与复活时唯一的位置来源**。
+///
+/// 不读战斗单位的位置：规则层允许它为了够不着目标往前推，那是这一场的事；
+/// 布阵表里的 `row/col` 才是玩家亲手摆出来的阵型，跨回合不该被战斗改写。
+#[must_use]
+pub(crate) fn home_seat(roster: &Roster, shape: &BoardShape, id: u32) -> Option<Vec3> {
+    let god = roster.find(id).and_then(|i| roster.gods.get(i))?;
+    Some(shape.seat(Side::Player, god.row, god.col))
+}
+
+/// 神祇的显示名。查不到就报编号。
+///
+/// 日志里宁可见一个 `#7`，也不要因为少一个名字而整行不打印——
+/// "阵亡/复活"这两行是这一轮唯一的验收面。
+fn god_name(roster: &Roster, id: u32) -> String {
+    roster
+        .find(id)
+        .and_then(|i| roster.gods.get(i))
+        .map_or_else(|| format!("#{id}"), |g| g.name.clone())
+}
+
+/// 朝目标匀速靠近。用 `move_towards` 而不是 `lerp`：
+/// 后者每帧按比例逼近，帧率一变速度就变，而且永远到不了终点。
+fn march(time: Res<Time>, mut units: Query<(&March, &mut Transform)>) {
+    let step = MARCH_SPEED * time.delta_secs();
+    for (target, mut transform) in &mut units {
+        transform.translation = transform.translation.move_towards(target.0, step);
+    }
+}
+
+/// 阵亡 → 化掉 → 下一波原位重生。
+///
+/// # 为什么表现层要单独做这件事
+///
+/// 规则层每波都从 `Roster` 重建单位（等级、觉醒、装备、词条全部保留），
+/// 所以"死亡"在数据上只属于一场战斗——下一波就是满血重生。
+/// 但如果画面上什么都不发生，玩家读到的信息是"我的人明明还站着，
+/// 却打不出伤害"，那会被归因成数值 bug，而不是"这一波打输了"。
+/// **倒下 + 消失 + 复活是这个机制唯一的可观测面**。
+///
+/// # 死亡瞬间先掐掉动作
+///
+/// `March`（开战行军）与 `Lunge`（出手前冲）都会每帧直接写 `Transform`。
+/// 不掐的话，一个死在半路上的单位会继续朝对面走——画面上就是
+/// "尸体还在往前冲"，玩家会以为死亡判定没生效。规则层早在
+/// `Battle::step` 里把死者从选靶与出手里剔掉了（`alive` 过滤），
+/// 所以这里要做的只是**让表现跟上规则**。
+///
+/// # 为什么不改缩放以外的任何东西
+/// `apply_level_visuals` 按 `roster.is_changed()` 管缩放（等级越高越大）。
+/// 这里只在化掉阶段动 `scale`，复活时按等级重算一次再交还给它——
+/// 两个系统同时改同一个字段，症状是"人一会儿大一会儿小"。
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn animate_deaths(
+    session: Option<Res<BattleSession>>,
+    roster: Res<Roster>,
+    shape: Res<BoardShape>,
+    data: Res<GameData>,
+    time: Res<Time>,
+    mut commands: Commands,
+    mut gods: Query<
+        (
+            Entity,
+            &GodRoot,
+            &mut Transform,
+            &mut Visibility,
+            Option<&DiedState>,
+            Option<&mut DeadGod>,
+        ),
+        Without<crate::enemy_preview::EnemyMarker>,
+    >,
+    mut enemies: Query<
+        (&crate::enemy_preview::EnemyMarker, &mut Transform),
+        (Without<GodRoot>, Without<DeadGod>),
+    >,
+) {
+    let dt = time.delta_secs();
+    let max_level = f32::from(data.rules.level.range().max).max(1.0);
+
+    for (entity, root, mut t, mut vis, died, dead) in &mut gods {
+        if died.is_some() {
+            let (age, base, base_scale) = match dead {
+                Some(mut d) => {
+                    d.age += dt;
+                    (d.age, d.base, d.base_scale)
+                }
+                None => {
+                    // 第一次发现阵亡：掐掉行军与前冲，从当前站姿开始倒。
+                    // `base` 记的是**这一刻**的位置——之后所有插值都以它为锚。
+                    crate::vfx::cancel_motion(&mut commands, entity);
+                    commands.entity(entity).remove::<March>();
+                    let base = t.translation;
+                    let base_scale = t.scale.x;
+                    commands.entity(entity).insert(DeadGod {
+                        age: 0.0,
+                        base,
+                        base_scale,
+                    });
+                    // 这一行是**验收面**：倒下的动画只有 0.5 秒，截图撞不到，
+                    // 而"死了还站着"正是这一轮用户报的症状。日志能 grep。
+                    println!(
+                        "▶ 阵亡：{} 倒下 · {:.2}s 后消失 · 下一波原位复活",
+                        god_name(&roster, root.id),
+                        FALL_SECS + GONE_SECS
+                    );
+                    (0.0, base, base_scale)
+                }
+            };
+
+            // ① 倒下：`tilt` 自己收敛到 90°，不需要按进度手算角度。
+            tilt(&mut t, true, dt);
+
+            // ② 化掉：缩小 + 下沉。姿态由 `death_pose` 这个纯函数给出，
+            //    以 `base` 为锚而不是读当前值——否则每帧再乘一次 (1-p)，
+            //    模型会指数级塌陷，最后一帧直接从棋盘上"弹"没。
+            let (at, scale, gone) = death_pose(age, base, base_scale);
+            t.translation = at;
+            t.scale = scale;
+            if gone {
+                // 化完了：这一帧起"销毁"。实体留着（见 `DeadGod` 的注释），
+                // 但不可见、不占屏幕。
+                *vis = Visibility::Hidden;
+            }
+            continue;
+        }
+
+        // ── 活着（或整备期）──
+        if dead.is_some() {
+            // 复活：**下一波开战前**回到阵位、站直、按等级重新定尺寸。
+            //
+            // 位置不读"死在哪"，读布阵表（`home_seat`）——战斗里推进到哪、
+            // 前冲到哪，都是这一场的事，跨回合不该继承。
+            commands.entity(entity).remove::<DeadGod>();
+            if let Some(home) = home_seat(&roster, &shape, root.id) {
+                t.translation = home;
+            }
+            t.rotation = Quat::IDENTITY;
+            let level = roster
+                .find(root.id)
+                .and_then(|i| roster.gods.get(i))
+                .map_or(1.0, |g| f32::from(g.level));
+            t.scale = Vec3::splat(crate::board::GOD_BASE_SCALE * (1.0 + level / max_level * 0.35));
+            println!(
+                "▶ 复活：{} 站回阵位（Lv{:.0} · 满血）",
+                god_name(&roster, root.id),
+                level
+            );
+        } else {
+            // 没死过也不该歪：收兵、复活、换阵容都走这一条，
+            // 保证"只有 `DiedState` 才允许躺着"。
+            tilt(&mut t, false, dt);
+        }
+        *vis = Visibility::Visible;
+    }
+
+    // 敌方模型每场重新生成（`spawn_ready_enemies`），死亡由 `vfx` 的
+    // `Dissolve` 收尾；这里只管"倒下"，不管销毁。
+    let is_down = |uid: u32| {
+        session.as_ref().is_some_and(|s| {
+            s.battle
+                .units
+                .iter()
+                .find(|u| u.id == uid)
+                .is_some_and(|u| !u.alive)
+        })
+    };
+    for (mark, mut t) in &mut enemies {
+        tilt(&mut t, is_down(mark.0), dt);
+    }
+}
+
+/// 收兵：全部**立即**退回布阵时的阵位。
+///
+/// # 为什么是瞬移，不是走回去
+///
+/// 旧版只插一个 `March` 让模型慢慢走，结果有两处会把它带偏：
+/// 尚未播完的 `Lunge` 每帧直接写 `Transform`，结束后还会插回过期的
+/// `March(home)`；多个攻击交错时，"回家"与"探身"最终停在哪取决于时序。
+/// 收兵是**状态切换**而不是战斗动作，落点必须一步到位：
+/// 先掐掉动画，再把位置钉在 `home_seat`，并清空残留行军令。
+fn march_home(
+    roster: Res<Roster>,
+    shape: Res<BoardShape>,
+    mut roots: Query<(Entity, &GodRoot, &mut Transform)>,
+    mut commands: Commands,
+) {
+    for (entity, root, mut transform) in &mut roots {
+        let Some(home) = home_seat(&roster, &shape, root.id) else {
+            continue;
+        };
+        crate::vfx::cancel_motion(&mut commands, entity);
+        commands.entity(entity).remove::<March>();
+        transform.translation = home;
+    }
+}
+
+/// 生命周期插件。
+///
+/// 注册顺序即执行顺序：先把状态对齐，再行军，最后播倒下/复活。
+/// 反过来的话，一帧内刚死的人会先被 `march` 推一步再躺下。
+pub struct LifecyclePlugin;
+
+impl Plugin for LifecyclePlugin {
+    fn build(&self, app: &mut App) {
+        app.add_systems(Update, (sync_god_lifecycle, march, animate_deaths).chain())
+            .add_systems(OnExit(AppState::Battle), march_home);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 三个状态组件必须互斥，且由规则层唯一决定。
+    ///
+    /// 这条钉的是 `phase_from` 的三个分支：没有会话 → 整备；
+    /// 有会话且活着 → 战斗；有会话但已死 → 阵亡。
+    /// 少一个分支，就会出现"死亡状态永远不触发"这种只有实机才看得出的错。
+    #[test]
+    fn 状态由规则层唯一决定() {
+        assert_eq!(phase_from(false, None), GodPhase::Prepare, "没有会话＝整备");
+        assert_eq!(phase_from(true, Some(true)), GodPhase::War, "活着＝战斗");
+        assert_eq!(phase_from(true, Some(false)), GodPhase::Died, "死了＝阵亡");
+        assert_eq!(
+            phase_from(true, None),
+            GodPhase::War,
+            "查不到单位算战斗中：映射缺失不该让活人躺下"
+        );
+    }
+
+    /// 倒下 → 化掉 → 消失的边界必须严丝合缝。
+    #[test]
+    fn 阵亡姿态到点消失() {
+        let base = Vec3::ZERO;
+        let (_, _, gone) = death_pose(FALL_SECS + GONE_SECS, base, 1.0);
+        assert!(gone, "到点必须消失");
+        let (_, _, gone) = death_pose(FALL_SECS + GONE_SECS - 0.001, base, 1.0);
+        assert!(!gone, "差一毫秒不能提前消失");
+    }
+
+    /// 倒下恰好 90°，站起回到原来的朝向。
+    ///
+    /// 钉两件事：① 角度不是"差不多躺下"，而是绕 Z 轴 π/2；
+    /// ② 扶正之后 `rotation` 必须精确回到单位四元数——留一点残余角的话，
+    /// 每打一场就多歪一点，十场之后英雄会斜着站在棋盘上。
+    #[test]
+    fn 倒下九十度且能站直() {
+        let mut t = Transform::IDENTITY;
+        // dt 给足（10 秒），`slerp` 的步长被 clamp 到 1，一步到位。
+        tilt(&mut t, true, 10.0);
+        let angle = t.rotation.to_euler(EulerRot::XYZ).2.abs();
+        assert!(
+            (angle - std::f32::consts::FRAC_PI_2).abs() < 1e-4,
+            "倒下应当是 90°，实际 {angle}"
+        );
+
+        tilt(&mut t, false, 10.0);
+        assert!(
+            t.rotation.angle_between(Quat::IDENTITY) < 1e-4,
+            "站起必须回到原朝向，不能留下残余角"
+        );
+    }
+
+    /// 同一帧连调两次不会越转越多：`slerp` 的目标是绝对朝向，不是增量。
+    #[test]
+    fn 重复倒下不会转过头() {
+        let mut t = Transform::IDENTITY;
+        for _ in 0..5 {
+            tilt(&mut t, true, 10.0);
+        }
+        let angle = t.rotation.to_euler(EulerRot::XYZ).2.abs();
+        assert!((angle - std::f32::consts::FRAC_PI_2).abs() < 1e-4);
+    }
+
+    /// 阵亡姿态三段：先倒（位置不动）→ 再沉（缩放到 0）→ 到点消失。
+    ///
+    /// 这条动画只活 0.56 秒，截图撞不到；而用户报的症状恰恰是
+    /// "死了还站着、还在挨打"。把姿态抽成纯函数之后，"到点必须消失"
+    /// 才是一个可以直接断言的事实。
+    #[test]
+    fn 阵亡姿态先倒再沉最后消失() {
+        let base = Vec3::new(1.0, 0.0, 2.0);
+        let s = 0.45;
+
+        let (at, scale, gone) = death_pose(0.0, base, s);
+        assert_eq!(at, base, "刚倒下时位置不该动");
+        assert!(!gone, "刚倒下不能立刻消失");
+        assert!((scale.x - s).abs() < 1e-6, "还没开始缩");
+
+        let (at, scale, gone) = death_pose(FALL_SECS + GONE_SECS * 0.5, base, s);
+        assert!(at.y < base.y, "后半段要往下沉");
+        assert!(
+            (scale.x - s * 0.5).abs() < 1e-3,
+            "半程应当缩到一半，实得 {}",
+            scale.x
+        );
+        assert!(!gone, "半程不能消失");
+
+        let (at, scale, gone) = death_pose(FALL_SECS + GONE_SECS, base, s);
+        assert!(gone, "到点必须消失");
+        assert!(scale.x.abs() < 1e-6, "消失前要缩到 0");
+        assert!(
+            (at.y - (base.y - SINK_DEPTH)).abs() < 1e-6,
+            "下沉是有限的一小段，不是每帧累加"
+        );
+
+        // 超时之后再问一次：姿态必须钉在终点，不能继续往下沉。
+        let (late, late_scale, late_gone) = death_pose(FALL_SECS + GONE_SECS * 5.0, base, s);
+        assert!(late_gone);
+        assert!((late.y - at.y).abs() < 1e-6, "超时后位置必须钉住");
+        assert!(late_scale.x.abs() < 1e-6);
+    }
+}

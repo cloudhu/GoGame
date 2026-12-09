@@ -16,47 +16,36 @@
 //! 2. `PreStartup` 由配置生成阵容与棋盘形状
 //! 3. `Startup` 跑规则层自检、建 3D 场景
 //!
-//! # 模块
-//! - [`board`]：8×8 双半场棋盘、神祇组装体、等级视觉、选择交互
-//! - [`cards`]：卡牌栏、卡牌商店、体力（回合内的数量决策）
-//! - [`deploy`]：把手牌打到棋盘上（布阵 / 撤回）
-//! - [`gear`]：装备池、穿脱、把 20 件成装接进战斗
-//! - [`pilot`]：棋手 1–6 级、人口上限、天赋记录（等级的唯一来源）
-//! - [`data`]：配置加载与规则参数包
-//! - [`state`]：`AppState` + `TurnPhase` 双层状态机、战斗推进、战报缓冲
-//! - [`route`]：三幕十五位次的地图——走哪条路，以及那一段装什么波次
-//! - [`settle`]：战后结算与结局结算两屏
-//! - [`hud`]：把等级 / 倍率 / 档位 / 战报搬上屏幕
-//! - [`unit_plate`]：每个上阵单位头顶的名称 / 等级 / 血条 / 蓝条
+//! # 模块（ECS 五层，规范见 `docs/32-ECS代码规范.md`）
+//!
+//! - [`entities`]：一尊神 / 一张牌 / 一块棋盘由哪些组件拼出来
+//! - [`components`]：纯数据与状态标记（`PrepareState` / `WarState` / `DiedState`）
+//! - [`systems`]：每帧推进——战斗、布阵、装备、棋手、敌方 AI、生命周期
+//! - [`ui`]：把资源投影成界面；点击只发请求，不直接改规则数据
+//! - [`delegates`]：键盘 / ESC / 自动演示 / 调试注入的唯一入口
+//!
+//! 迁移期在 crate 根保留了 `board` / `cards` 等旧模块名的 re-export，
+//! 新代码请写 `entities::board` / `ui::cards` 这类新路径。
 
-mod board;
-mod cards;
-mod ctx;
+// ── ECS 分层（规范见 `docs/32-ECS代码规范.md`）────────────────────
+//
+// 文件按「实体 / 组件 / 系统 / UI / 代理」五层存放。迁移期在 crate 根
+// 保留旧模块名的 re-export：全仓几百处 `crate::board::Roster` 这类路径
+// 不必和"文件搬家"在同一次改动里完成，两步各自可编译、可回滚。
+mod components;
 mod data;
-mod deploy;
-mod enemy_ai;
-mod enemy_pilot;
-mod enemy_preview;
-mod esc;
-mod flags;
-mod forge;
-mod gear;
-mod gear_ui;
-mod hud;
-mod input_sim;
-mod inspect;
-mod intro;
-mod menu;
-mod pilot;
-mod route;
-mod run;
-mod sale;
-mod settings;
-mod settle;
-mod sfx;
-mod state;
-mod unit_plate;
-mod vfx;
+mod delegates;
+mod entities;
+mod systems;
+mod ui;
+
+pub(crate) use delegates::{esc, flags, input_sim};
+pub(crate) use entities::{board, enemy_preview};
+pub(crate) use systems::{
+    deploy, enemy_ai, enemy_pilot, forge, gear, params as ctx, pilot, route, run, sale, settle,
+    sfx, state, vfx,
+};
+pub(crate) use ui::{cards, gear_ui, hud, inspect, intro, menu, settings, unit_plate};
 
 use bevy::camera::Hdr;
 use bevy::post_process::bloom::Bloom;
@@ -70,6 +59,8 @@ use forge::ForgePlugin;
 use gear::GearPlugin;
 use hud::HudPlugin;
 use state::FlowPlugin;
+use systems::card_view::CardViewPlugin;
+use systems::lifecycle::LifecyclePlugin;
 
 fn main() -> AppExit {
     // 配置缺失/写错必须在开窗前就失败：玩家看不到窗口，开发者看得到错误链。
@@ -163,6 +154,14 @@ fn main() -> AppExit {
             // 铸造台排在装备之后：它写 `GearPool`，而 `GearPlugin` 的
             // `auto_equip` 排在同一帧的 `SimSet::Equip`——顺序由 `SimSet` 决定，
             // 插件注册先后不影响。放在这里只是为了读起来"先有装备、再谈铸造"。
+            // 角色生命周期：整备 → 战斗 → 阵亡 → 下一波重生。
+            // 它要读 `Roster` 与 `BoardShape`，两者在 Board 的 `PreStartup`
+            // 插入——插件注册顺序不决定系统顺序，但读起来必须能解释。
+            LifecyclePlugin,
+            // 卡牌视图投影：把实体重算成 `Hand.slots` / `Shop.offers`。
+            // 它自己注册在 `PostUpdate`，所以插件顺序只影响"资源插入先后"；
+            // 放在这里是因为第一批已经满 16 个了。
+            CardViewPlugin,
             ForgePlugin,
             // 单位牌与特效都只画"场上有什么"，不参与任何推进判定，
             // 所以挪到这批不影响别的插件。两者的先后仍然固定：

@@ -45,6 +45,7 @@ use crate::hud::{INK, INK_DIM, INK_HOT, LINE, PANEL, text_style};
 use crate::pilot::Pilot;
 use crate::run::Session;
 use crate::state::AppState;
+use crate::ui::card_text::{card_subtitle, gear_subtitle};
 use tog_config::Config;
 use tog_config::combat::ProtoKeyCfg;
 use tog_config::shop::EffectKind;
@@ -89,325 +90,7 @@ const AWAKE_GOLD: Color = Color::srgb(1.00, 0.96, 0.74);
 const DEPLOYED_EDGE: Color = Color::srgb(0.55, 0.94, 0.95);
 const DEPLOYED_EDGE_W: f32 = 2.6;
 
-/// 一张可招募的神祇卡。
-///
-/// 字段全是**卡面要显示的东西**，不是规则数据：等级、血量、倍率都不在这里，
-/// 那些在 `tog-core` 与 `config/*.ron`。卡是"招募入口"，不是单位快照。
-#[derive(Clone, Debug)]
-pub struct Card {
-    /// 神名。
-    pub name: String,
-    /// 行 id（`Metal` / `Wood` / `Water` / `Fire` / `Earth`）。
-    ///
-    /// 卡面显示的是单字名，但"打出到棋盘"要构造 `PantheonView`（需要 id 查配色），
-    /// 单字名反查会撞名——8 个阵营的单字在改动后不一定唯一。
-    pub pantheon_id: String,
-    /// 阵营单字名（儒 / 释 / 道 …）。
-    pub pantheon: String,
-    /// 阵营全名（礼乐·儒门）——底部色带用。
-    pub pantheon_full: String,
-    /// 角色（核心 / 辅助 / 战术）。
-    pub role: String,
-    /// 属性原型（战士/法师/坦克/刺客/游侠/辅助）。
-    ///
-    /// 这是**卡面要写的第二个身份**，也是唯一一个会进战斗的身份：
-    /// 角色（核心/辅助/战术）决定它在阵营里的位置，原型决定它怎么打。
-    pub proto: ProtoKeyCfg,
-    /// 原型的展示名，形如 `法师 · 法术`。
-    ///
-    /// 伤害类型目前在原型表里（`combat.ron` 的 `damage`），不在这里再存一份枚举：
-    /// 卡面只需要一句话，存成渲染好的字符串比存两个字段少一次同步。
-    pub proto_label: String,
-    /// 本命词条名（礼序 / 轮转 / 丹成 …）。
-    pub tag: String,
-    /// 机制说明（一句话，来自配置的 `note`）。
-    pub note: String,
-    /// 所属共鸣名。没有配对时为空串。
-    pub resonance: String,
-    /// 立绘底色（跟随阵营）。
-    pub color: Color,
-    /// 战技（`tog_core::Art`）：这尊神"什么时候来一下"。
-    ///
-    /// 它进战斗、也上卡面。在它之前，同阶同原型的两尊神在战斗中逐位可互换：
-    /// 卡面写着两个名字、两句不同的机制说明，打起来是一个人。
-    /// 这里存**运行时类型**而不是配置枚举：卡是给玩家看的东西，
-    /// 它上面的每一句文案都要能直接从同一个值生成（`Art::label`），
-    /// 另存一份字符串就等于允许卡面与战斗各说一套。
-    pub art: tog_core::Art,
-    /// 商店阶位 1..=6（`docs/16 §4.2`）。
-    ///
-    /// 阶位是**门**，不是坡：它只决定"这个等级能不能刷到"，
-    /// 不参与战力换算，也不改价格（一律 3 体力）。
-    /// 卡面必须写出来——否则玩家升到 Lv5 看到 OODIN 与看到海姆达尔
-    /// 的反应是一样的，而这两张牌的稀缺度差 20 倍。
-    pub rank: u8,
-    /// 价格（体力）。
-    pub cost: u32,
-    /// 是否中立（「江湖客」）。
-    ///
-    /// 这张卡打出棋盘后要变成 `PantheonView`，而中立的所有特殊结算
-    /// （不吃相克、不计羁绊、借势吃最高档）都以这一位为开关。
-    /// 在这里存一份而不是打出时再回查配置：卡池构造已经握有
-    /// `pantheon.is_neutral`，回查只多一次可能查空的 id 匹配。
-    pub is_neutral: bool,
-    /// 是不是本行的「核心」。
-    ///
-    /// 与 `role` 那一行同时算出来，因为它们是同一个 `god.role` 的两种表达：
-    /// `role` 给人看（"核心"两个字），`is_core` 给规则用（薪火加成、
-    /// 将来的"核心阵亡全队崩溃"）。只存字符串的话，每个要判断它的地方
-    /// 都得自己比中文字面量——那种代码第一次改文案就会静默失效。
-    pub is_core: bool,
-    /// 这尊英雄**在场**时，棋手每升一级额外返还多少经验（`docs/29 §7`）。
-    ///
-    /// 0 = 没有这条被动（108 尊里绝大多数）。在场判定按名字查
-    /// [`Roster`](crate::board::Roster)——与 `CardPool::by_name` 同一条口径，
-    /// 不为它另建一张"谁有被动"的表。
-    ///
-    /// 为什么是**在场**而不是**持有**：手牌是暂存区，玩家随时会卖掉它。
-    /// 让一张躺在手里的牌持续给经验，等于"买了不用的牌也在打工"，
-    /// 那条规则没法向玩家解释，也没法在界面上表示。
-    pub xp_on_level_up: u32,
-}
-
-impl Card {
-    /// 卡面副行：`儒 · 核心 · 5 阶`。
-    ///
-    /// 中立卡不写角色位：`客 · 客卿 · 3 阶` 里"客"与"客卿"是同一个意思，
-    /// 并列只会让玩家以为漏看了某个字段。它真正需要说的是**它不在座次上**——
-    /// 那是它全部特殊规则的来源（不吃相克、不计羁绊、借势）。
-    fn subtitle(&self) -> String {
-        if self.is_neutral {
-            return format!("{} · 不在石碣 · {} 阶", self.pantheon, self.rank);
-        }
-        if self.rank == 0 {
-            return format!("{} · {}", self.pantheon, self.role);
-        }
-        format!("{} · {} · {} 阶", self.pantheon, self.role, self.rank)
-    }
-}
-
-/// 卡池：配置里全部 8 阵营 × 4 尊神。
-///
-/// 不预先分池、不按流派过滤——阵营锁定（`factions.ron` 的 `faction_lock`）落地时
-/// 再加过滤器，现在多加一层只会让"为什么商店里只有这几张"变成需要解释的问题。
-#[derive(Resource)]
-pub struct CardPool(Vec<Card>);
-
-impl CardPool {
-    /// 整池的只读切片。
-    ///
-    /// `start_round` 要给 `reroll_offers` 一份池子，而它只读——开一个
-    /// 只读出口，比把 `Vec` 字段改成 `pub(crate)` 更不容易被误改。
-    pub(crate) fn cards(&self) -> &[Card] {
-        &self.0
-    }
-
-    /// 按神名反查原始卡。
-    ///
-    /// 下阵要把单位还原成卡，而 `GodEntry` 只留了上阵必需字段（名字/阵营/等级/位置）。
-    /// 卡面要显示的词条、共鸣、说明都在卡池里——不在这里查，就得把卡的全部字段
-    /// 复制进 `GodEntry`，两处副本迟早不一致。
-    pub(crate) fn by_name(&self, name: &str) -> Option<&Card> {
-        self.0.iter().find(|c| c.name == name)
-    }
-}
-
-#[cfg(test)]
-impl CardPool {
-    pub(crate) fn for_test(cards: Vec<Card>) -> Self {
-        Self(cards)
-    }
-}
-
-/// 一张装备牌。
-///
-/// # 它不复制装备数据，只指向库存里的下标
-///
-/// 卡面要写的名字、适配原型、适配神系，`GearPool` 里那一条全都有。
-/// 存一份副本就等于允许"牌上写着破军、打出来给的是天书"——
-/// 而这种错不会报错，它只会让玩家觉得"我记错了"。
-#[derive(Clone, Debug)]
-pub struct GearCard {
-    /// `GearPool.entries` 的下标。
-    pub idx: usize,
-    /// 装备名（从配置抄一份，只为了不必每次都查库存）。
-    pub name: String,
-    /// 淬炼阶。起手一律 T1：给 T2 等于让开局白送一次淬炼。
-    pub tier: u8,
-    /// 适配原型：卡面要回答"给谁穿"。
-    pub target_proto: ProtoKeyCfg,
-    /// 适配神系（`factions.ron` 的 pantheon id）。
-    pub pantheon: String,
-}
-
-impl GearCard {
-    /// 卡面副行：`战士件 · 儒 · T1`。
-    fn subtitle(&self) -> String {
-        format!(
-            "{}件 · {} · T{}",
-            self.target_proto.name(),
-            self.pantheon,
-            self.tier
-        )
-    }
-}
-
-/// 一张效果牌。**只装已经有落点的那些**（见 `EffectKind`）。
-#[derive(Clone, Debug)]
-pub struct EffectCard {
-    /// 配置 id。
-    pub id: String,
-    /// 中文名。
-    pub name: String,
-    /// 一句话说明（卡面用）。
-    pub desc: String,
-    /// 真正会做的事。
-    pub kind: tog_config::shop::EffectKind,
-}
-
-/// 手牌上的一张牌。四态。
-///
-/// # 为什么不是一个带 `kind` 字段的大结构体
-///
-/// `Card` 有 15 个字段（名字、阵营、原型、战技、阶位……），装备牌要的是
-/// 另一组（指向库存哪一件、适配原型），锦囊**一个字段都不需要**。
-/// 塞进同一个结构体就必须给每一组都写 `Option`，于是"英雄牌没有 idx"
-/// 这种事只能靠 `expect` 或注释保证——而那正是本项目已经推翻过两次的形状
-/// （`PilotEffect` 的 7 个空转变体）。
-///
-/// # 锦囊为什么是 unit 变体
-///
-/// 它不带任何字段，因为"开出什么"由**开的那一刻的玩家等级**决定
-/// （1–2 阶 / 3–4 阶 / 5–6 阶对应三档效果牌）。若在发出时就定死档位，
-/// 玩家攒到 Lv5 才开的锦囊会退化成一张 Lv1 的牌——
-/// 而攒着不开本来就是"策略"，不该被惩罚。
-#[derive(Clone, Debug)]
-pub enum HandCard {
-    /// 英雄牌：上阵或同名转化。
-    Hero(Card),
-    /// 装备牌：打出即到手，并尝试穿给点中的那尊神。
-    Gear(GearCard),
-    /// 锦囊牌：打出翻成一张随机效果牌（同格替换，不消耗手牌位）。
-    Trick,
-    /// 效果牌：打出立即结算。
-    Effect(EffectCard),
-}
-
-impl HandCard {
-    /// 名字。手牌指纹与提示文案共用。
-    pub(crate) fn name(&self) -> &str {
-        match self {
-            Self::Hero(c) => &c.name,
-            Self::Gear(g) => &g.name,
-            Self::Trick => "锦囊",
-            Self::Effect(e) => &e.name,
-        }
-    }
-
-    /// 英雄牌就取出它，其余返回 `None`。
-    pub(crate) fn as_hero(&self) -> Option<&Card> {
-        match self {
-            Self::Hero(c) => Some(c),
-            _ => None,
-        }
-    }
-
-    /// 这一类牌的名字（提示文案用）。
-    pub(crate) fn kind_label(&self) -> &'static str {
-        match self {
-            Self::Hero(_) => "英雄",
-            Self::Gear(_) => "装备",
-            Self::Trick => "锦囊",
-            Self::Effect(_) => "效果",
-        }
-    }
-}
-
-/// 卡牌栏。固定 `hand_slots` 格，空格用 `None` 表示。
-///
-/// 存储仍是定长槽位：**槽位是规则，卡面是表现**。玩家看得见的只有手里那几张，
-/// 但"还能不能再拿一张"必须有个确定的上限，否则 `buy()` 的判定就没有依据。
-/// 空槽不上屏（见 [`spawn_hand_row`]），这是表现层的选择，不是规则层的。
-///
-/// # 手牌从左到右
-///
-/// 槽位顺序就是玩家看到的左右顺序（[`fill_hand`] 从小到大铺）。
-/// 新牌一律追加到**现有最右一张的右边**，而不是去填左边刚打出去留下的洞——
-/// 否则"打掉第一张、买一张"会让新牌闪到最左边，玩家以为货架顺序乱了。
-/// 只有右边已经顶到上限时才回退填最早的空位（此时画面仍然是从左到右连续的一排）。
-#[derive(Resource)]
-pub struct Hand {
-    /// 槽位。四态见 [`HandCard`]。
-    pub slots: Vec<Option<HandCard>>,
-}
-
-impl Hand {
-    /// 从左往右第一个空槽。**只回答"有没有地方"**，不决定新牌放哪儿。
-    pub(crate) fn free_slot(&self) -> Option<usize> {
-        self.slots.iter().position(Option::is_none)
-    }
-
-    /// 新牌该落的槽位：最右一张之后；右边没位置时再回到最早的空格。
-    ///
-    /// 与 [`Self::free_slot`] 分开，是因为"能不能放"与"放在哪儿"是两个问题：
-    /// 前者关心空位总数，后者关心玩家看到的左右顺序。
-    pub(crate) fn append_slot(&self) -> Option<usize> {
-        match self.slots.iter().rposition(|s| s.is_some()) {
-            // 空手牌从最左格开始，和过去一致。
-            None => (!self.slots.is_empty()).then_some(0),
-            Some(last) if last + 1 < self.slots.len() => Some(last + 1),
-            Some(_) => self.free_slot(),
-        }
-    }
-
-    /// 手里的全部牌，按槽位顺序。
-    pub(crate) fn cards(&self) -> impl Iterator<Item = &HandCard> {
-        self.slots.iter().filter_map(Option::as_ref)
-    }
-
-    /// 手里的**英雄牌**。
-    ///
-    /// 手牌指纹与"同名转化"都只关心英雄：装备牌同名不该被当成合成，
-    /// 而锦囊连名字都一样（都叫"锦囊"）——把它们的名字放进指纹，
-    /// 会让"打出一张锦囊"看起来像"手里的牌没变"。
-    pub(crate) fn heroes(&self) -> impl Iterator<Item = &Card> {
-        self.cards().filter_map(HandCard::as_hero)
-    }
-
-    /// 已占用的格数（含装备牌与锦囊）。
-    pub(crate) fn len(&self) -> usize {
-        self.cards().count()
-    }
-
-    /// 取走某一槽的卡（打出）。
-    pub(crate) fn take(&mut self, slot: usize) -> Option<HandCard> {
-        self.slots.get_mut(slot).and_then(Option::take)
-    }
-
-    /// 放回一张卡（下阵回收）。满时返回 `false`，卡不落地。
-    pub(crate) fn push(&mut self, card: HandCard) -> bool {
-        match self.append_slot() {
-            Some(slot) => {
-                self.slots[slot] = Some(card);
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// 能不能再塞一张。给"发牌前先问一句"的地方用，避免先把牌造出来又丢掉。
-    pub(crate) fn has_room(&self) -> bool {
-        self.free_slot().is_some()
-    }
-
-    /// 手牌的内容指纹。变了才重建卡面。
-    fn signature(&self) -> String {
-        self.cards()
-            .map(|c| format!("{}:{}", c.kind_label(), c.name()))
-            .collect::<Vec<_>>()
-            .join("|")
-    }
-}
+pub(crate) use crate::entities::card::{Card, CardPool, EffectCard, GearCard, Hand, HandCard};
 
 /// 商店。
 ///
@@ -523,95 +206,11 @@ impl Toast {
     }
 }
 
-/// 卡牌 UI 的文本格子。
-///
-/// 与 `hud.rs` 的 `HudSlot` 同构：一个枚举 + 一次查询，避开 N 个 `Without<…>` 链。
-/// 卡面里的字**不在这里**——卡是动态重建的实体树，字随卡走，
-/// 不需要每帧比字符串（见 [`spawn_card`]）。
-#[derive(Component, Clone, Copy, PartialEq, Eq, Debug)]
-enum CardUi {
-    /// 体力数字。
-    Stamina,
-    /// 体力说明（下回合 +N）。
-    StaminaHint,
-    /// 商店标题右侧的提示行。
-    Toast,
-    /// 「升级棋手」按钮文字（能量 → 经验）。
-    XpButton,
-    /// 按钮下方的等级/经验进度。
-    XpHint,
-}
-
-/// 商店候选卡的背景，随"买得起 / 买不起"变色。
-#[derive(Component, Clone, Copy)]
-struct OfferBg(usize);
-
-/// 商店根节点：只切 `Display`，不重建整棵子树。
-///
-/// `pub(crate)` 是因为 `sale.rs` 要判断"右键拖到商店面板松手"：
-/// 判定读的是这块节点的屏幕矩形，不是重写一份坐标常量。
-#[derive(Component)]
-pub(crate) struct ShopRoot;
-
-/// 商店候选行。买完/刷新后整行重建——卡面内容变了，改文本没有意义。
-#[derive(Component)]
-struct ShopRow;
-
-/// 手牌行。有牌才建，牌变了就整行重建。
-///
-/// 为什么不保留 `hand_slots` 个空槽、只切换显隐：
-/// 空槽会把手牌栏撑成一排"还没抽到的位子"，玩家的第一眼是"我缺了 7 张"，
-/// 而不是"我手里有 1 张"。参考图里手牌是**按持有量生长**的，不是棋盘格。
-#[derive(Component)]
-struct HandRoot;
-
-/// 手牌卡根实体。重建时要按它清场——只清卡，不清栏。
-///
-/// 带槽位索引：点击要回写"哪一格被选中"，而卡面是按实牌顺序铺的，
-/// 中间可能有空槽，不能用铺排序号当槽位。
-#[derive(Component)]
-pub(crate) struct HandSlot(pub(crate) usize);
-
-/// 卡牌的"未选中"描边色。
-///
-/// 选中态以前靠整行重建来换颜色，代价是**实体换了**——而 picking 的连击计数
-/// 是按实体记的（`PointerState.clicking: EntityHashMap`）。重建之后第二次点击
-/// 落到新实体上，`count` 从 1 重新开始，于是双击永远被当成两次单击：
-/// 第一下选中、第二下取消，牌纹丝不动。症状就是"双击没反应"，且没有任何日志。
-///
-/// 所以描边必须原地改：把底色存进组件，选中/取消只是在两个色值之间来回写。
-#[derive(Component)]
-struct CardBorder(Color);
-
-/// 商店按钮。也是右键拖拽出售的落点之一（见 `sale.rs`）。
-#[derive(Component)]
-pub(crate) struct ShopButton;
-
-/// 「升级棋手」按钮。挂标记只为 observer 能挂在同一实体上。
-#[derive(Component)]
-struct PilotUpgradeButton;
-
-/// 「棋手天赋」按钮。
-#[derive(Component)]
-struct PilotBookButton;
-
-/// 天赋一览的根节点（全屏居中容器，常驻 + 切 `Display`）。
-///
-/// `pub(crate)`：`hud.rs` 的"三选一挂起时收起其他浮层"要按它关面板——
-/// 而那块面板与三选一抢的是同一片屏幕中央。
-#[derive(Component)]
-pub(crate) struct PilotBookRoot;
-
-/// 天赋一览的正文容器。每次打开重建，内容随 `Pilot` 变。
-#[derive(Component)]
-struct PilotBookBody;
-
-/// 上一次建卡面时用的内容指纹。变了才重建。
-#[derive(Resource, Default)]
-struct UiSig {
-    hand: Option<String>,
-    shop: Option<String>,
-}
+pub(crate) use crate::components::card::{
+    CardBorder, CardRoot, CardUi, EffectFace, GearFace, HandEmptyHint, HandRoot, HeroFace, InHand,
+    InShop, OfferBg, PilotBookBody, PilotBookButton, PilotBookRoot, PilotUpgradeButton, ShopButton,
+    ShopRoot, ShopRow, SlotIndex, TrickFace, UiSig,
+};
 
 // ── 系统参数 ──────────────────────────────────────────────────────────
 //
@@ -629,10 +228,6 @@ struct UiSig {
 struct CardWorld<'w> {
     /// 商店候选与开关。
     shop: Res<'w, Shop>,
-    /// 手牌栏。
-    hand: Res<'w, Hand>,
-    /// 待放置的槽位（手牌上的选中态）。
-    deploy: Res<'w, Deploy>,
     /// 上阵阵容：货架高光要读它，但不改它。
     roster: Res<'w, Roster>,
     /// 体力。
@@ -652,12 +247,8 @@ struct CardWorld<'w> {
 /// 只剩"读什么、改什么、发什么命令"，与业务顺序无关的东西不再占位置。
 #[derive(SystemParam)]
 struct CardNodes<'w, 's> {
-    /// 手牌行根节点。
-    hand_root: Query<'w, 's, Entity, With<HandRoot>>,
     /// 商店候选行的根节点。
     shop_row: Query<'w, 's, Entity, With<ShopRow>>,
-    /// 已生成的手牌实体（重建时要删）。
-    hand_cards: Query<'w, 's, Entity, With<HandSlot>>,
     /// 已生成的候选实体（重建时要删）。
     offer_cards: Query<'w, 's, Entity, With<OfferBg>>,
     /// 商店面板根节点（显隐）。
@@ -746,7 +337,11 @@ impl Plugin for CardPlugin {
                         .before(auto_refresh),
                     sync_talent_effects.in_set(crate::state::SimSet::Derive),
                     sync_roster_capacity.in_set(crate::state::SimSet::Derive),
-                    refresh_card_ui,
+                    // 手牌：先对齐实体（多退少补），再排布局，最后才轮到
+                    // 其他 UI 刷新。三者必须**串行**：布局要读到本帧补建的实体，
+                    // 而 `Commands` 是延迟的——`chain()` 会在中间插一次
+                    // `apply_deferred`，这就是它必须在这里而不是并列的原因。
+                    (sync_hand_entities, sync_hand_layout, refresh_card_ui).chain(),
                     refresh_pilot_book,
                     debug_open_talent_book,
                     sync_selection,
@@ -1717,7 +1312,7 @@ fn refill_slot(shop: &mut Shop, base: &DrawCtx<'_>, index: usize) {
         // 硬填一张已经拿满的牌，等于给玩家一张打不出去的卡。
         return;
     };
-    println!("补货 {}（{}）", card.name, card.subtitle());
+    println!("补货 {}（{}）", card.name, card_subtitle(&card));
     shop.offers[index] = Some(card);
 }
 
@@ -1799,7 +1394,7 @@ fn buy(shop: &mut Shop, hand: &mut Hand, stamina: &mut Stamina, toast: &mut Toas
     println!(
         "购入 {}（{}）· 体力 → {}",
         card.name,
-        card.subtitle(),
+        card_subtitle(&card),
         stamina.current
     );
 }
@@ -1912,6 +1507,7 @@ fn spawn_card(
                 accent
             }),
             CardBorder(accent),
+            CardRoot,
             Pickable::default(),
         ))
         .id();
@@ -2143,7 +1739,7 @@ fn spawn_plain_card(
 ) -> Entity {
     let m = CardMetrics::of(w);
     let (label, accent, title, sub) = match card {
-        HandCard::Gear(g) => ("装备", GEAR_TINT, g.name.clone(), g.subtitle()),
+        HandCard::Gear(g) => ("装备", GEAR_TINT, g.name.clone(), gear_subtitle(g)),
         HandCard::Trick => (
             "锦囊",
             TRICK_TINT,
@@ -2180,6 +1776,7 @@ fn spawn_plain_card(
             BackgroundColor(CARD_BG),
             BorderColor::all(if selected { INK_HOT } else { accent }),
             CardBorder(accent),
+            CardRoot,
             Pickable::default(),
         ))
         .id();
@@ -2230,6 +1827,29 @@ fn accent_of_hero(card: &HandCard) -> Color {
     card.as_hero().map_or(LINE, |c| shade(c.color, 0.95))
 }
 
+/// 把「这张牌是什么」挂成组件。
+///
+/// 四个 Face 互斥，这里按 `HandCard` 的变体分派。看起来只是把 enum
+/// 拆成四个组件，但查询侧的差别是实质的：
+/// "手里有几张英雄牌"从 `hand.cards().filter(|c| c.as_hero().is_some())`
+/// 变成 `Query<&HeroFace, With<InHand>>`——筛选交给 archetype，不写 match。
+fn attach_face(commands: &mut EntityCommands, card: &HandCard) {
+    match card {
+        HandCard::Hero(c) => {
+            commands.insert(HeroFace(c.clone()));
+        }
+        HandCard::Gear(g) => {
+            commands.insert(GearFace(g.clone()));
+        }
+        HandCard::Effect(e) => {
+            commands.insert(EffectFace(e.clone()));
+        }
+        HandCard::Trick => {
+            commands.insert(TrickFace);
+        }
+    }
+}
+
 /// 手牌栏里的一张卡：按类型分流到两套版式。
 fn spawn_hand_card(
     commands: &mut Commands,
@@ -2244,50 +1864,122 @@ fn spawn_hand_card(
     }
 }
 
-/// 把当前手牌铺进栏里。调用前必须先清掉旧的卡（见 [`refresh_card_ui`]）。
-fn fill_hand(commands: &mut Commands, root: Entity, hand: &Hand, selected: Option<usize>) {
-    let n = hand.len();
-    if n == 0 {
-        commands.spawn((
-            Text::new("手牌为空 · 按 B 打开商店"),
-            text_style(13.0, INK_DIM),
-            Pickable::IGNORE,
-            ChildOf(root),
-        ));
+/// 从手牌删掉某一格的实体。
+///
+/// 视图要**同时**清掉（或换成新牌）：投影的守卫是"只覆盖实体存在的槽位"，
+/// 所以视图与实体必须在同一个系统里一起改，否则会出现
+/// "实体没了、视图还在"（下一帧被投影保留，牌幽灵般留在手牌里）。
+fn drop_hand_entity(
+    commands: &mut Commands,
+    cards: &Query<(Entity, &SlotIndex), With<InHand>>,
+    slot: usize,
+) {
+    if let Some((entity, _)) = cards.iter().find(|(_, s)| s.0 == slot) {
+        commands.entity(entity).despawn();
+    }
+}
+
+/// 手牌实体与 `Hand.slots` 对齐：**多退少补，不动已经对的那几张**。
+///
+/// # 为什么不再整排重建
+///
+/// 旧版 `fill_hand` 每次内容变化都 despawn 整排再铺一遍。三个代价，
+/// 前两个已经各修过一次 bug（见 `CardBorder` 的注释）：
+///
+/// 1. 实体换了 → picking 的连击计数按实体记 → 双击退化成两次单击；
+/// 2. 实体换了 → 拖拽中的实体消失 → `PointerDragEnd` 不触发，拖拽丢失；
+/// 3. 每次买牌都重新分配一整排节点。
+///
+/// 现在只有"视图里多了一张 / 少了一张"才动实体，而且**只动那一张**。
+/// 这是 `docs/33` 判据 5 的落地：变化由数据本身表达，不靠序列化后比字符串。
+fn sync_hand_entities(
+    mut commands: Commands,
+    hand: Res<Hand>,
+    root: Query<Entity, With<HandRoot>>,
+    existing: Query<(Entity, &SlotIndex), With<InHand>>,
+    mut hints: Query<&mut Node, With<HandEmptyHint>>,
+) {
+    let Some(root) = root.iter().next() else {
         return;
+    };
+    let mut occupied: Vec<Option<Entity>> = vec![None; hand.slots.len()];
+    for (entity, slot) in &existing {
+        if let Some(cell) = occupied.get_mut(slot.0) {
+            *cell = Some(entity);
+        }
     }
 
-    let step = hand_step(n, HAND_CARD_W);
-    let mut shown = 0usize;
-    for (slot, card) in hand.slots.iter().enumerate() {
-        let Some(card) = card else {
-            continue;
-        };
-        // 折叠的落地方式是**负外边距**，不是把卡缩小：
-        // 卡宽一致，字就不会一张大一张小；叠起来只压住右缘，名字仍然露着。
-        let margin = if shown == 0 { 0.0 } else { step - HAND_CARD_W };
-        let card_e = spawn_hand_card(commands, card, HAND_CARD_W, margin, selected == Some(slot));
-        commands
-            .entity(card_e)
-            .insert((
-                ChildOf(root),
-                HandSlot(slot),
-                // 拖拽跟手用 `UiTransform::translation`，不改 `Node` 的 left/top：
-                // 那会让这张卡脱离 flex 流，兄弟卡当场重新排位，
-                // 拖到一半整行"哗"地散开。
-                UiTransform::IDENTITY,
-            ))
-            // 三条手势挂在同一张卡上。分开挂是因为它们回答三个不同的问题：
-            // 点了几下（click）、有没有按住拖走（drag）、拖到哪儿松手（drag end）。
-            .observe(click_hand_card)
-            .observe(start_drag)
-            .observe(update_drag)
-            .observe(end_drag);
-        crate::inspect::attach(
-            &mut commands.entity(card_e),
-            crate::inspect::Target::Hand(slot),
-        );
-        shown += 1;
+    let mut has_card = false;
+    for (slot, want) in hand.slots.iter().enumerate() {
+        match (want, occupied.get(slot).copied().flatten()) {
+            // 视图有、实体没有：补一张。初始 margin 交给 `sync_hand_layout`，
+            // 这里给 0 而不是算好的值——布局是"这一排有几张"的函数，
+            // 而"这一排有几张"要等这一帧的补建都做完才知道。
+            (Some(card), None) => {
+                has_card = true;
+                let entity = spawn_hand_card(&mut commands, card, HAND_CARD_W, 0.0, false);
+                commands
+                    .entity(entity)
+                    .insert((
+                        ChildOf(root),
+                        SlotIndex(slot),
+                        InHand,
+                        UiTransform::IDENTITY,
+                    ))
+                    // 三条手势挂在同一张卡上。分开挂是因为它们回答三个不同的问题：
+                    // 点了几下（click）、有没有按住拖走（drag）、拖到哪儿松手（drag end）。
+                    .observe(click_hand_card)
+                    .observe(start_drag)
+                    .observe(update_drag)
+                    .observe(end_drag);
+                attach_face(&mut commands.entity(entity), card);
+                crate::inspect::attach(
+                    &mut commands.entity(entity),
+                    crate::inspect::Target::Hand(slot),
+                );
+            }
+            // 实体有、视图没有：牌被打出 / 卖掉 / 替换。只删这一张。
+            (None, Some(entity)) => {
+                commands.entity(entity).despawn();
+            }
+            (Some(_), Some(_)) => has_card = true,
+            (None, None) => {}
+        }
+    }
+
+    // 空提示是一个常驻实体，只切显隐。不建/不删它，是为了让
+    // "手牌区有没有牌"只由这一处回答。
+    let want = if has_card {
+        Display::None
+    } else {
+        Display::Flex
+    };
+    for mut node in &mut hints {
+        if node.display != want {
+            node.display = want;
+        }
+    }
+}
+
+/// 手牌横向布局：按槽位顺序算折叠间距。
+///
+/// 与 [`sync_hand_entities`] 分开，因为触发条件不同：增删看**集合**，
+/// 布局看**数量**。一张牌从第 1 格挪到第 3 格，集合没变，布局要重算。
+///
+/// 折叠的落地方式是**负外边距**，不是把卡缩小：卡宽一致，字就不会
+/// 一张大一张小；叠起来只压住右缘，名字仍然露着。
+fn sync_hand_layout(mut cards: Query<(Entity, &SlotIndex, &mut Node), With<InHand>>) {
+    let mut list: Vec<(usize, Entity)> = cards.iter().map(|(e, s, _)| (s.0, e)).collect();
+    if list.is_empty() {
+        return;
+    }
+    list.sort_by_key(|(slot, _)| *slot);
+    let step = hand_step(list.len(), HAND_CARD_W);
+    for (rank, (_, entity)) in list.iter().enumerate() {
+        let margin = if rank == 0 { 0.0 } else { step - HAND_CARD_W };
+        if let Ok((_, _, mut node)) = cards.get_mut(*entity) {
+            node.margin.left = Val::Px(margin);
+        }
     }
 }
 
@@ -2325,7 +2017,12 @@ fn fill_shop(
                     offer_is_deployed(card, roster),
                     false,
                 );
-                commands.entity(card_e).insert(ChildOf(row));
+                commands.entity(card_e).insert((
+                    ChildOf(row),
+                    InShop,
+                    SlotIndex(i),
+                    HeroFace(card.clone()),
+                ));
                 crate::inspect::attach(
                     &mut commands.entity(card_e),
                     crate::inspect::Target::Offer(i),
@@ -2347,6 +2044,7 @@ fn fill_shop(
                         BackgroundColor(EMPTY_BG),
                         BorderColor::all(LINE),
                         OfferBg(i),
+                        SlotIndex(i),
                         Pickable::default(),
                         ChildOf(row),
                     ))
@@ -2370,22 +2068,34 @@ fn fill_shop(
 /// 手牌和货架的**内容**不在这里建——它们随买卖变化，由 [`refresh_card_ui`]
 /// 按内容指纹重建，骨架只建一次。
 fn setup_card_ui(mut commands: Commands) {
-    // ── 手牌栏：底部居中，空容器，卡由 refresh 填 ──
+    // ── 手牌栏：底部居中，空容器，卡由 `sync_hand_entities` 补 ──
+    let hand_root = commands
+        .spawn((
+            HandRoot,
+            Node {
+                position_type: PositionType::Absolute,
+                bottom: Val::Px(14.0),
+                left: Val::Px(0.0),
+                width: Val::Percent(100.0),
+                // 显式写 Row：默认布局若被全局样式改掉，卡会竖着叠，
+                // 而"从左到右"这件事没有任何断言挡得住——只能靠这一行写死。
+                flex_direction: FlexDirection::Row,
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::FlexEnd,
+                ..default()
+            },
+            Pickable::IGNORE,
+        ))
+        .id();
+    // 空手牌提示：**常驻**，由 `sync_hand_entities` 切显隐。
+    // 以前它在空手牌时被 spawn、有牌时不建，于是"手牌有没有牌"变成
+    // "那个实体建没建"——增量同步里这会变成第二套判据。
     commands.spawn((
-        HandRoot,
-        Node {
-            position_type: PositionType::Absolute,
-            bottom: Val::Px(14.0),
-            left: Val::Px(0.0),
-            width: Val::Percent(100.0),
-            // 显式写 Row：默认布局若被全局样式改掉，卡会竖着叠，
-            // 而"从左到右"这件事没有任何断言挡得住——只能靠这一行写死。
-            flex_direction: FlexDirection::Row,
-            justify_content: JustifyContent::Center,
-            align_items: AlignItems::FlexEnd,
-            ..default()
-        },
+        HandEmptyHint,
+        Text::new("手牌为空 · 按 B 打开商店"),
+        text_style(13.0, INK_DIM),
         Pickable::IGNORE,
+        ChildOf(hand_root),
     ));
 
     // ── 提示行：手牌栏正上方，居中 ──
@@ -3021,6 +2731,14 @@ pub(crate) struct EquipRequest {
 /// 同名到上限 / 这件没货），那张牌就得回滚——回滚路径一旦漏掉，
 /// 玩家看到的是"牌没了，装备也没穿上"。把判据放在前面，就没有回滚这回事；
 /// 仍保留一次 `revoke` 兜底，因为 `equip` 还可能在 grant 之后失败。
+///
+/// # 形参多的理由
+///
+/// 与 [`resolve_special_plays`] 同一条：它确实要动装备池、手牌、提示三处，
+/// 三者语义不在一处。这里多出来的 `commands` / `cards` 是"删掉手牌实体"
+/// 需要的——视图与实体必须一起改（见 `drop_hand_entity`）。
+/// 抽 SystemParam 只服务这一个系统，换来的是一层要单独维护的样板。
+#[allow(clippy::too_many_arguments)]
 fn resolve_equip_requests(
     mut requests: MessageReader<EquipRequest>,
     state: Res<State<AppState>>,
@@ -3029,6 +2747,8 @@ fn resolve_equip_requests(
     mut hand: ResMut<Hand>,
     mut gear: ResMut<GearPool>,
     mut toast: ResMut<Toast>,
+    mut commands: Commands,
+    cards: Query<(Entity, &SlotIndex), With<InHand>>,
 ) {
     // 与 `resolve_special_plays` 同一条：不在整备阶段就把队列读空。
     if *state.get() != AppState::Ready {
@@ -3069,7 +2789,9 @@ fn resolve_equip_requests(
         match gear.equip(idx, god_id, &roster, slots) {
             Ok(fit) => {
                 // 穿上了才消耗手牌。顺序反过来的话，equip 失败时牌已经没了。
-                hand.take(req.slot);
+                // 视图与实体一起清——只清视图的话，投影下一帧会把它救回来。
+                hand.slots[req.slot] = None;
+                drop_hand_entity(&mut commands, &cards, req.slot);
                 // 打一行日志：装备牌这条路**必须能被日志回答**。
                 // 自动局里没人按 G，若"装备牌到底上没上身"只写在 toast 里，
                 // 跑完一局也判不出来——`docs/18 §6.26` 记的就是这个坑。
@@ -3143,6 +2865,8 @@ fn resolve_special_plays(
     mut stamina: ResMut<Stamina>,
     mut deploy: ResMut<Deploy>,
     mut toast: ResMut<Toast>,
+    mut commands: Commands,
+    cards: Query<(Entity, &SlotIndex), With<InHand>>,
 ) {
     // 不在整备阶段就把队列读空：留着的话，下一轮整备会突然生效一张牌，
     // 玩家看到的是"我什么都没点，怎么多了件装备"。
@@ -3154,20 +2878,18 @@ fn resolve_special_plays(
     let tiers = &data.config.equipment.tiers;
 
     for req in requests.read() {
-        let Some(card) = hand.take(req.slot) else {
+        // **只读不取。** 以前这里是 `hand.take(slot)`，然后在"不该消耗"的分支
+        // 里再放回去——一次取出 + 一次放回，中间任何一条 `continue` 漏掉放回，
+        // 牌就没了。现在只有真正要消耗的分支才动实体，其余分支什么都不做。
+        let Some(card) = hand.slots.get(req.slot).and_then(Option::as_ref).cloned() else {
             continue;
         };
         match card {
-            // 英雄牌不该走这条路。**放回去**，不吞掉——吞掉就是一张牌
-            // 凭空消失，而玩家只记得自己点过它。
-            HandCard::Hero(c) => {
-                hand.slots[req.slot] = Some(HandCard::Hero(c));
-            }
-            HandCard::Gear(g) => {
+            // 英雄牌不该走这条路：什么都不做，牌留在原处。
+            HandCard::Hero(_) => {}
+            HandCard::Gear(_) => {
                 // 装备牌**不再"点一下就到手"**（2026-12-04）。
                 // 它必须拖到某个英雄身上——见 `end_drag` 与 `resolve_equip_requests`。
-                // 放回去而不是吞掉：玩家点过的那张牌不能凭空消失。
-                hand.slots[req.slot] = Some(HandCard::Gear(g));
                 toast.warn("装备要拖到英雄身上才穿得上");
             }
             HandCard::Trick => {
@@ -3184,13 +2906,11 @@ fn resolve_special_plays(
                 };
                 let Some(cfg) = picked else {
                     // `check_shop` 保证每档至少一张，走到这里说明校验被绕过了。
-                    // 把锦囊**放回去**：烧掉它等于"这张牌神秘消失"。
-                    hand.slots[req.slot] = Some(HandCard::Trick);
+                    // 锦囊留在原处：烧掉它等于"这张牌神秘消失"。
                     toast.warn("这一档没有可用的效果牌（check_shop 本应拦住）");
                     continue;
                 };
                 let Some(kind) = cfg.effect else {
-                    hand.slots[req.slot] = Some(HandCard::Trick);
                     toast.warn("这张效果牌还没有落点");
                     continue;
                 };
@@ -3204,8 +2924,15 @@ fn resolve_special_plays(
                     desc: cfg.desc.clone(),
                     kind,
                 }));
+                // 同格换牌：删掉锦囊的卡面实体，`sync_hand_entities`
+                // 下一帧看到"视图里有、实体里没有"，会补建一张效果牌的卡面。
+                drop_hand_entity(&mut commands, &cards, req.slot);
             }
             HandCard::Effect(e) => {
+                // 打出即消耗：**先清账再结算**。顺序反过来（先结算再清账）的话，
+                // 结算里任何一条 `continue` 都会留下一张"已经用过但还在手里"的牌。
+                hand.slots[req.slot] = None;
+                drop_hand_entity(&mut commands, &cards, req.slot);
                 let line = match e.kind {
                     EffectKind::Faith(n) => {
                         session.run.add_faith(u64::from(n));
@@ -3295,10 +3022,12 @@ fn resolve_special_plays(
                         match picked {
                             Some(c) => {
                                 let name = c.name.clone();
-                                if hand.push(HandCard::Hero(c.clone())) {
-                                    format!("{name} 入袋")
-                                } else {
-                                    format!("{name} 无处安放：手牌已满")
+                                match hand.append_slot() {
+                                    Some(slot) => {
+                                        hand.slots[slot] = Some(HandCard::Hero(c.clone()));
+                                        format!("{name} 入袋")
+                                    }
+                                    None => format!("{name} 无处安放：手牌已满"),
                                 }
                             }
                             None => "没有可征募的英雄".to_string(),
@@ -3339,7 +3068,7 @@ fn resolve_special_plays(
 #[allow(clippy::too_many_arguments)]
 fn click_hand_card(
     event: On<PointerClick>,
-    cards: Query<&HandSlot>,
+    cards: Query<&SlotIndex>,
     state: Res<State<AppState>>,
     hand: Res<Hand>,
     mut deploy: ResMut<Deploy>,
@@ -3407,7 +3136,7 @@ fn click_hand_card(
 /// 按住一张牌开始拖。
 fn start_drag(
     event: On<PointerDragStart>,
-    cards: Query<&HandSlot>,
+    cards: Query<&SlotIndex>,
     state: Res<State<AppState>>,
     hand: Res<Hand>,
     mut deploy: ResMut<Deploy>,
@@ -3637,8 +3366,6 @@ fn refresh_card_ui(
 ) {
     let CardWorld {
         shop,
-        hand,
-        deploy,
         roster,
         stamina,
         pilot,
@@ -3646,9 +3373,7 @@ fn refresh_card_ui(
         toast,
     } = world;
     let CardNodes {
-        hand_root,
         shop_row,
-        hand_cards,
         offer_cards,
         mut root,
         mut texts,
@@ -3672,26 +3397,16 @@ fn refresh_card_ui(
     // 重建换掉了卡实体，而 picking 的连击计数与"按下的实体"都是按实体记的：
     // 第二下点击落到一张新实体上，`count` 从 1 重来，`>= 2` 的分支永远进不去。
     // 选中只是一圈描边，改它不需要动实体树（见 [`sync_selection`]）。
-    let hand_sig = hand.signature();
-    // **拖拽期间冻结重建。**
+    // ② 手牌：**不在这里重建**。
     //
-    // 重建会 despawn 旧卡实体，而正在被拖的那张也在其中：实体一消失，
-    // `PointerDragEnd` 的目标就没了，observer 不触发——这次拖拽永久丢失
-    // （牌从手里消失了，或者飞出去什么都没发生）。
+    // 增删由 `sync_hand_entities` 负责（它比对 `Hand.slots` 与实体，只动
+    // 差异的那几张），布局由 `sync_hand_layout` 负责（它按槽位算折叠间距）。
+    // 这里曾经是一段"拼指纹 → 变了就整排 despawn 重铺"的代码，它的三个代价
+    // 写在 `sync_hand_entities` 的文档里。
     //
-    // 这个坑有个具体的触发路径：`begin_drag` 会清掉选中态（拖拽优先），
-    // 于是"先单击选中 A、再拖 A"会**因为选中态变化**触发一次重建，
-    // 正好把手上这张炸掉。拖拽只有几百毫秒，期间不重建没有任何副作用。
-    let dragging = deploy.dragging().is_some();
-    if !dragging && sig.hand.as_deref() != Some(hand_sig.as_str()) {
-        for entity in &hand_cards {
-            commands.entity(entity).despawn();
-        }
-        if let Some(root_entity) = hand_root.iter().next() {
-            fill_hand(&mut commands, root_entity, &hand, deploy.selected);
-            sig.hand = Some(hand_sig);
-        }
-    }
+    // 拖拽期间的"冻结重建"也随之消失：不再重建，就没有"把正在拖的那张炸掉"
+    // 这条路径。这比加一个 `if dragging` 的守卫更根本——守卫只是在绕开
+    // 重建的副作用，而不是消灭重建本身。
 
     // ③ 货架：同上。指纹只看"哪几张、还剩几张"，
     //    买得起买不起不进指纹——那只改底色，进指纹会让每次体力变化都重建整排。
@@ -3832,7 +3547,7 @@ fn refresh_card_ui(
 /// 所以循环里必须"值不同才写"：无脑写 `Node.border` 会把整棵 UI 树每帧标脏。
 fn sync_selection(
     deploy: Res<Deploy>,
-    mut cards: Query<(&HandSlot, &CardBorder, &mut BorderColor, &mut Node)>,
+    mut cards: Query<(&SlotIndex, &CardBorder, &mut BorderColor, &mut Node)>,
 ) {
     if !deploy.is_changed() {
         return;
@@ -4628,6 +4343,20 @@ fn sync_roster_capacity(
 
 #[cfg(test)]
 mod tests {
+    /// 测试侧的"塞一张进手牌"：与 `append_slot` 同一条规则。
+    ///
+    /// 生产代码里这条路径有两条（`RecruitHero` 与拆装备），都只写视图，
+    /// 卡面实体由 `sync_hand_entities` 补建。测试没有实体，所以只断言视图。
+    fn push_t(hand: &mut Hand, card: HandCard) -> bool {
+        match hand.append_slot() {
+            Some(slot) => {
+                hand.slots[slot] = Some(card);
+                true
+            }
+            None => false,
+        }
+    }
+
     use super::*;
 
     fn card(cost: u32) -> Card {
@@ -4916,7 +4645,7 @@ mod tests {
         let mut h = hand(4, 0);
         h.slots[0] = Some(HandCard::Hero(card(9)));
         h.slots[2] = Some(HandCard::Hero(card(10)));
-        assert!(h.push(HandCard::Hero(card(11))));
+        assert!(push_t(&mut h, HandCard::Hero(card(11))));
         assert!(h.slots[3].is_some(), "应落在第 3 格，不是空的第 1 格");
         assert!(
             h.slots[1].is_none(),
@@ -4927,7 +4656,7 @@ mod tests {
         let mut full_right = hand(3, 0);
         full_right.slots[0] = Some(HandCard::Hero(card(9)));
         full_right.slots[2] = Some(HandCard::Hero(card(10)));
-        assert!(full_right.push(HandCard::Hero(card(11))));
+        assert!(push_t(&mut full_right, HandCard::Hero(card(11))));
         assert!(full_right.slots[1].is_some());
     }
 

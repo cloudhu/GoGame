@@ -1,0 +1,333 @@
+# 33 · ECS 编程模式：数据归实体，行为归系统
+
+> 上一篇 `32-ECS代码规范.md` 立的是**目录**：`entities/` `components/` `systems/`。
+> 这一篇立的是**代码**：同一个功能，为什么 OOP 那样写就不对。
+>
+> 立目录是分文件，立模式是分**所有权**。前者一晚上能做完，后者要动真源。
+
+## 0. 一句话
+
+**ECS 不是"把类改名叫 Component"，而是"把数据的所有权从对象搬到 World，把行为从方法搬到系统"。**
+
+判断一段代码有没有真的 ECS 化，只看一个问题：
+
+> 这个数据，谁拥有它？是一个 Resource 里的 `Vec`，还是 World 里的一组实体？
+
+前者是对象容器，后者是实体集合。这一条决定了后面所有写法。
+
+## 1. 从官方三案例提炼的五条判据
+
+| # | 判据 | 反例（OOP） | 正例（ECS） |
+|---|---|---|---|
+| 1 | **数据与行为分离** | `impl Card { fn subtitle(&self) }` | `fn card_subtitle(card: &Card) -> String` |
+| 2 | **集合归 World，不归 Resource** | `struct Hand { slots: Vec<Option<HandCard>> }` | `Query<(&SlotIndex, &HeroFace), With<InHand>>` |
+| 3 | **跨系统传身份，不传引用** | `fn buy(shop: &mut Shop, hand: &mut Hand, ...)` | `fn buy_offer(offer: Entity, commands: Commands, ...)` |
+| 4 | **状态迁移 = 增删组件** | `hand.take(slot); shop.offers[i] = None;` | `entity.remove::<InShop>().insert(InHand)` |
+| 5 | **变化用 `Changed<T>` 检测** | 字符串指纹 `hand.signature() != sig` | `Query<&SlotIndex, Changed<SlotIndex>>` |
+
+下面逐条用**本项目的真实代码**对照。
+
+### 判据 1：数据与行为分离
+
+官方 `breakout.rs` 里也有 `impl`——但都是**构造**和**纯换算**：
+
+```rust
+// 官方：Wall::new 只是拼一个组件元组，不持有状态、不修改 self
+impl Wall {
+    fn new(location: WallLocation) -> (Wall, Sprite, Transform) { ... }
+}
+```
+
+而本项目的 `impl` 是**对象自己改自己**：
+
+```rust
+// entities/card.rs（重构前）
+impl Hand {
+    pub(crate) fn take(&mut self, slot: usize) -> Option<HandCard> {
+        self.slots.get_mut(slot).and_then(Option::take)
+    }
+    pub(crate) fn push(&mut self, card: HandCard) -> bool { ... }
+}
+```
+
+`take` / `push` 不是数据，是**规则**。规则应该住在系统里，因为它需要知道"谁有权改"——而 `&mut self` 把这条信息抹掉了：任何拿到 `&mut Hand` 的人都能改，编译器帮不上忙。
+
+**判据**：`impl` 里只允许出现
+- `fn new(..) -> (A, B, C)` 这类**组件元组构造**（`Wall::new`）
+- 纯换算（`WallLocation::position`）
+- 常量派生（`Card::subtitle` 若只依赖自身字段，可以留，但**属于表现层，不该住在 `entities/`**）
+
+不允许出现：`&mut self`、跨字段的规则判定、IO、日志。
+
+### 判据 2：集合归 World
+
+这是本项目最严重的一条。
+
+```rust
+// ui/cards.rs（重构前）
+#[derive(Resource)]
+pub struct Shop {
+    pub offers: Vec<Option<Card>>,   // ← 货架上的牌，住在 Resource 里的数组
+    ...
+}
+
+#[derive(Resource)]
+pub struct Hand {
+    pub slots: Vec<Option<HandCard>>, // ← 手里的牌，住在 Resource 里的数组
+}
+```
+
+对比官方 `alien_cake_addict`：
+
+```rust
+#[derive(Resource, Default)]
+struct Game {
+    board: Vec<Vec<Cell>>,     // 棋盘地形：纯数据，没有身份，可以留
+    player: Player,            // 玩家位置：单个对象，可以留
+    bonus: Bonus,              // 蛋糕位置：同上
+}
+
+// 但"棋盘格子"本身是实体：
+commands.spawn((Transform::from_xyz(i as f32, height - 0.2, j as f32), WorldAssetRoot(cell_scene.clone())));
+```
+
+区别在哪？**格子有身份（可以被相机聚焦、被销毁），所以是实体；棋盘高度表只是查询表，所以留 Resource。**
+
+映射到卡牌：
+
+- 一张牌**有身份**：它被点击、被拖拽、被 inspect、被高亮。它有生命周期（买、打出、卖掉）。→ **必须是实体**。
+- `Vec<Option<Card>>` 把身份抹掉了，只剩下标。于是所有交互只能回到"第几格"，再通过下标反查实体——这就是 `OfferBg(i)` / `HandSlot(i)` 存在的原因，它们是**给丢失的身份打的补丁**。
+
+**判据**：如果一个集合的元素会被单独操作（点、拖、删、加状态），它必须是实体集合，不能是 `Vec`。
+
+### 判据 3：跨系统传身份，不传引用
+
+```rust
+// ui/cards.rs（重构前）
+fn buy(
+    shop: &mut Shop,
+    hand: &mut Hand,
+    stamina: &mut Stamina,
+    toast: &mut Toast,
+    index: usize,
+) { ... }
+```
+
+四个 `&mut` + 一个下标。这个签名在说："我能改这四样东西里的任何一样，而且我只知道第几格。"
+
+官方 `breakout` 的碰撞系统：
+
+```rust
+fn check_for_collisions(
+    mut commands: Commands,
+    mut score: ResMut<Score>,
+    ball_query: Single<(&mut Velocity, &Transform), With<Ball>>,
+    collider_query: Query<(Entity, &Transform, Option<&Brick>), With<Collider>>,
+) {
+    for (collider_entity, collider_transform, maybe_brick) in &collider_query {
+        if maybe_brick.is_some() {
+            commands.entity(collider_entity).despawn();   // 用 Entity 定位，不用下标
+        }
+    }
+}
+```
+
+差别：`Entity` 是**编译器校验过的身份**，下标是**运行时可能越界的猜测**。`buy(index)` 里每个 `shop.offers[index]` 都可能 `None`，于是每处都要 `if let Some`——这些分支不是为了处理业务，是为了弥补"身份丢了"。
+
+### 判据 4：状态迁移 = 增删组件
+
+这是 ECS 最漂亮的地方，也是 OOP 版本根本做不到的。
+
+OOP 版本，"牌从货架到手牌"是两次写：
+
+```rust
+shop.offers[index] = None;              // 从 A 数组删
+hand.slots[slot] = Some(HandCard::Hero(card));  // 往 B 数组插
+```
+
+两次写之间，如果中途 return（体力不足、手牌满），就必须**回滚**——本项目 `deploy.rs:465` 真的在回滚：
+
+```rust
+let Some(taken) = hand.take(slot) else { ... };
+// ... 中间一堆校验 ...
+hand.slots[slot] = Some(taken);   // 校验失败，放回去
+```
+
+ECS 版本：
+
+```rust
+commands.entity(offer_entity)
+    .remove::<InShop>()
+    .insert((InHand, SlotIndex(slot)));
+```
+
+**同一个实体，换一个位置组件**。没有"删了再插"，也就没有"插失败要回滚"——因为 `Commands` 是延迟执行的，整批命令要么都排上、要么都没排上。
+
+### 判据 5：变化用 `Changed<T>`
+
+```rust
+// ui/cards.rs（重构前）
+let hand_sig = hand.signature();          // 拼一个字符串
+if sig.hand.as_deref() != Some(hand_sig.as_str()) {
+    for entity in &hand_cards { commands.entity(entity).despawn(); }   // 全量重建
+    fill_hand(&mut commands, root_entity, &hand, deploy.selected);
+}
+```
+
+这是 **React 式的 diff**：序列化 → 比较 → 重建。它的三个代价，本项目注释里都记着：
+
+1. 重建换掉了实体 → picking 的连击计数丢失 → 双击失效（`CardBorder` 的注释就是在讲这个）；
+2. 重建换掉了实体 → 拖拽中的实体消失 → `PointerDragEnd` 不触发，拖拽永久丢失；
+3. 重建是 O(n) 分配，每买一张牌重铺一整排。
+
+ECS 的写法是**实体常驻**，只同步变了的字段：
+
+```rust
+fn sync_hand_layout(
+    mut cards: Query<(&SlotIndex, &mut Node), (With<InHand>, Changed<SlotIndex>)>,
+) {
+    for (slot, mut node) in &mut cards {
+        node.margin.left = px(hand_step(slot.0));
+    }
+}
+```
+
+`Changed<SlotIndex>` 由 Bevy 在写入时自动打标，不需要序列化、不需要存指纹、不会误判。
+
+## 2. 本项目最严重的三处 OOP 残留
+
+按危害排序，不是按行数。
+
+### ① 集合内嵌 Resource（危害最大）
+
+`Shop.offers: Vec<Option<Card>>`、`Hand.slots: Vec<Option<HandCard>>`。
+
+后果：所有交互回到下标，实体沦为投影，每帧 diff 重建。
+
+### ② 行为挂在数据上
+
+`Hand::take/push`、`Shop::affordable`、`Toast::show/warn/awake`。
+
+后果：`&mut` 权限无法被编译器约束，任何系统都能改任何东西；测试只能测"对象方法"，测不了"系统在某组组件下的行为"。
+
+### ③ UI 全量重建
+
+`fill_hand` / `fill_shop` 每次 despawn 整排再 spawn。
+
+后果：见判据 5 的三条，其中两条已经是修过的 bug。
+
+## 3. 目标形态（卡牌域）
+
+```text
+CardRoot                         一张牌的根
+├─ HeroFace(Card)                数据：英雄牌的配置投影
+│  或 GearFace(GearCard)         数据：装备牌
+│  或 EffectFace(EffectCard)     数据：效果牌
+│  或 TrickFace                  数据：锦囊（零尺寸）
+├─ InShop / InHand               位置状态：二选一，由系统迁移
+├─ SlotIndex(usize)              槽位：手牌第几格 / 货架第几格
+├─ CardBorder(Color)             表现：描边色（原地改）
+└─ CardUi::*                     表现：卡面文字槽位
+```
+
+Resource 退到只放**过程参数**：
+
+```rust
+#[derive(Resource)]
+pub struct Hand {
+    /// 手牌容量。规则参数，不是数据。
+    pub capacity: usize,
+    /// 派生视图：由 `project_card_view` 从实体投影，**生产代码不写**。
+    pub(crate) slots: Vec<Option<HandCard>>,
+}
+
+#[derive(Resource)]
+pub struct Shop {
+    pub open: bool,
+    pub turn: u32,
+    pub reroll_count: u32,
+    pub refills: u32,
+    pub held: HashMap<String, u8>,
+    // ... 全是过程参数 ...
+    /// 派生视图：同上。
+    pub(crate) offers: Vec<Option<Card>>,
+}
+```
+
+**为什么保留派生视图**：`deploy` / `pilot` / `route` 里有一批纯函数只吃 `&Hand` / `&Shop`，它们不碰 World，也不该为了一次判定开 `Query`。投影让"真源在实体"和"纯函数好测"同时成立——**方向是单向的：实体 → 视图，绝不反向**。
+
+单向这条要写进代码里，不能只写进文档：投影系统每帧覆盖视图字段，谁写视图谁的数据下一秒就没了。
+
+## 4. 迁移手法
+
+1. **先立组件，再删字段**。新增 `HeroFace` 等组件，实体先挂上；此时真源仍是旧字段，程序行为不变。
+2. **改生产写点**。`buy` / `reroll` / `refill` / `deploy` 逐个从"写数组"改成"改组件"。每改一个，跑一次测试。
+3. **开投影**。投影系统上线，旧字段变成只读派生；此时真源已经转移，但消费方没动。
+4. **删旧方法**。`Hand::take/push` 等确认无生产调用后删除，测试改用构造器。
+
+每一步都能编译、能回滚。这是绞杀式重构的全部要义：**不让"编译通过"和"玩法没坏"混在一次提交里**。
+
+## 5. 新代码检查清单
+
+写任何新模块前，先回答：
+
+- [ ] 这个数据类型，会被单独操作吗？会 → 实体；不会 → 组件或 Resource。
+- [ ] 这个 `impl` 里有 `&mut self` 吗？有 → 它应该是系统。
+- [ ] 这个函数参数里有 `&mut` 吗？有 → 能不能换成 `Entity` + `Commands`？
+- [ ] 这段逻辑需要知道"谁有权改"吗？需要 → 写成系统，让签名声明权限。
+- [ ] 这个 UI 是"重建"还是"同步"？重建 → 想想能不能 `Changed<T>`。
+- [ ] 这个集合住在 Resource 里吗？住 → 元素有身份吗？有 → 搬进 World。
+
+## 6. 与 `32` 的关系
+
+| | `32-ECS代码规范.md` | 本篇 |
+|---|---|---|
+| 管什么 | 文件放哪儿 | 代码怎么写 |
+| 判据 | 目录名 | 数据所有权 |
+| 失效表现 | 找不到文件 | 编译过、逻辑对、但不可扩展 |
+| 修复成本 | 一次 `git mv` | 一次真源迁移 |
+
+`32` 是这一篇的前置。只做 `32`，会得到"看起来像 ECS 的 OOP 项目"——这正是重构前的状态。
+
+---
+
+## 7. 落地记录（2026-12-09 第二批）
+
+这一节只记**已经改完的**与**明确没改的**，避免下一篇文档又变成"看起来改了"。
+
+### 已改
+
+| 位置 | 改前 | 改后 |
+|---|---|---|
+| `entities/card.rs` | `impl Card { subtitle }`、`impl GearCard { subtitle }` | 搬到 `ui/card_text.rs` 的自由函数 |
+| `entities/card.rs` | `impl Hand { take, push }`（`&mut self`） | 删除。`play_card` 返回 `Vec<HandOp>`，`deploy::apply_hand_ops` 唯一施加 |
+| `entities/card.rs` | `impl Hand { signature }`（字符串指纹） | 删除 |
+| `components/card.rs` | `HandSlot(usize)` | `SlotIndex(usize)`，手牌与货架共用 |
+| `components/card.rs` | 无 Face 组件 | `HeroFace` / `GearFace` / `EffectFace` / `TrickFace` |
+| `systems/deploy.rs` | `play_card(.., &mut Hand, ..) -> ClickOutcome` | `play_card(.., &Hand, ..) -> PlayResult`，纯函数只读 |
+| `systems/deploy.rs` | 六个调用点各自 `hand.take` / `hand.push` | 只在 `apply_hand_ops` 一处施加 |
+| `ui/cards.rs` | `fill_hand` 整排 despawn + 重铺 | `sync_hand_entities` 多退少补 + `sync_hand_layout` 算间距 |
+| `ui/cards.rs` | `refresh_card_ui` 里拼手牌指纹 | 删除，改由实体集合本身表达变化 |
+| `systems/card_view.rs` | 无 | 新增：实体 → `Hand.slots` 单向投影 |
+
+### 没改（按收益排序，留给下一批）
+
+1. **`Shop.offers` 仍是真源**。货架还是 `fill_shop` 整排重建 + 指纹 diff。
+   手牌那套（`sync_shop_entities` / `sync_shop_layout`）可以照抄，但
+   `buy` / `reroll` / `refill_slot` 三个写点要一起改，否则投影会和重建打架。
+2. **`Toast` 仍是 `impl Toast { show, warn, awake }`**。72 处调用点。
+   正确的形态是 `ToastMsg` 消息 + 一个消费系统，或者干脆做成带 `Lifetime`
+   的实体。改动面比卡牌域大，且不属于同一主题。
+3. **`Hand::free_slot` / `append_slot` / `cards` / `heroes` / `len` / `has_room`
+   保留为方法**。它们是 `&self` 纯查询，不违反判据 1——官方 `WallLocation::position`
+   也是这么写的。判据是"有没有 `&mut self`"，不是"有没有 `impl`"。
+4. **`Hand.slots` / `Shop.offers` 仍是 `Vec`**，只是语义降级成"投影"。
+   等第 1 项做完，它们可以进一步收成只读访问器。
+
+### 这一批的验证面
+
+- `cargo test --workspace`：514 项全绿；
+- `cargo clippy --workspace --all-targets -- -D warnings`：干净；
+- `cargo fmt --all -- --check`：干净；
+- 实机（`TOG_AUTO_DEPLOY` 自动局 30s）：起手牌 → 装备穿戴（手牌消耗）→
+  合成（`ops` 施加）→ 状态/阵亡/复活，日志成对，无 panic。
