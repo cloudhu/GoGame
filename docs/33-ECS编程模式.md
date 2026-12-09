@@ -914,11 +914,11 @@ spawn 三层子实体、重贴材质、重算等级缩放。而"倒下的角色"
 
 ### 12.2 picking 就是传播：卡牌根上的 observer 为什么能响应子节点
 
-项目里 20 多处 `On<PointerClick>` / `On<PointerOver>`，绝大多数挂在**根节点**上
+项目里 35 处 `On<PointerClick>` / `On<PointerOver>`，绝大多数挂在**根节点**上
 （卡牌根、按钮根、格子）。点到的往往是子节点（头像、文字、数字）。
 
 这件事能成，不是理所当然：picking 的每个事件都声明了传播
-（`bevy_picking/src/events.rs`，20 处）：
+（`bevy_picking/src/events.rs`，17 处）：
 
 ```rust
 #[entity_event(propagate = PointerTraversal, auto_propagate)]

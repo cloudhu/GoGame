@@ -1339,7 +1339,7 @@ impl<R: Relationship, D> Traversal<D> for &R { ... }
 `PointerTraversal`（`bevy_picking/src/events.rs:114-155`）：有 `ChildOf` 就往父走，
 到根之后转向 pointer 的 window 实体。
 
-而 picking 的**每一个**事件都是这么声明的（`events.rs` 里 20 处）：
+而 picking 的**每一个**事件都是这么声明的（`events.rs` 里 17 处）：
 
 ```rust
 #[entity_event(propagate = PointerTraversal, auto_propagate)]
