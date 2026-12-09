@@ -32,10 +32,12 @@
 节位缩写：`35§2.3` = 本篇 §2.3；`33§9` = `docs/33` §9；`模式N` = 专家包
 `references/ecs-patterns.md` 第 N 种；`api§N` = `references/api-0.20.md` 第 N 节。
 
-### 0.2 A 档：已提炼成判据（41 个）
+### 0.2 A 档：已提炼成判据（51 个）
 
-> 41 + 12 + 52 = 105，与 `.bevy-examples/` 的 `.rs` 文件数对得上。
-> 旧版这里写 34 是笔误（实际 35），本轮补 6 个后正好补齐。
+> 51 + 8 + 46 = 105，与 `.bevy-examples/` 的 `.rs` 文件数对得上。
+> 旧版这里写 34 是笔误（实际 35），本轮补 6 个后正好补齐；
+> 本轮先从 C 档提 4 个（UI 形变），再从 B 档提 4 个（调度/加载），
+> 再从 C 档提 2 个（异步回主线程）。
 
 | 示例 | 行 | 提炼到 | 一句话 |
 |---|---:|---|---|
@@ -80,46 +82,62 @@
 | `picking/sprite_picking.rs` | 162 | 35§14.1 §14.5 · 模式8 | 只在非透明像素命中；泛型观察者工厂 `recolor_on::<E>` |
 | `picking/mesh_picking.rs` | 197 | 35§14.4 §14.6 | `MeshPickingPlugin` 非默认；默认全网格可拾取且遮挡，不挂 `Pickable` ≠ 不可拾取 |
 | `picking/dragdrop_picking.rs` | 172 | 35§14.2 §14.3 | 七个拖拽事件分两组；`event.dragged` 与 `event.entity` 是两个实体 |
+| `ui/ui_transform.rs` | 324 | ui§5b · api§UI | `UiTransform` 形变与布局解耦；**`RemovedComponents` 补变更检测看不到移除** |
+| `ui/ui_drag_and_drop.rs` | 100 | ui§5b · 模式8 | `PointerDragDrop`：`event_target()` 落点 + `dropped` 被拖；交换不改真源外的东西 |
+| `ui/layout/flex_layout.rs` | 160 | ui§5b | `AlignItems` 交叉轴 / `JustifyContent` 主轴；**文字节点不能直接挂 margin** |
+| `ui/layout/grid.rs` | 203 | ui§5b | `RepeatedGridTrack::flex` 等分；不写坐标自动放置；弹窗用 `Visibility::Hidden` 不重建 |
+| `ecs/fixed_timestep.rs` | 40 | state§5.2 | `FixedUpdate` 内 `Res<Time>` 是固定步长；`Time<Fixed>::overstep()` 看余量 |
+| `ecs/run_conditions.rs` | 107 | state§5.1 | `.and_then` / `.or_else` **短路**；自定义条件可返回闭包复用 |
+| `ecs/system_piping.rs` | 77 | state§5.3 | `.pipe()` 传 `In<T>`；`.map()` 就地消费 `Result` 比改全局 handler 局部 |
+| `showcase/loading_screen.rs` | 305 | api§14b | 加载完成 = 递归依赖 loaded + pipeline ready + **连续 N 帧**确认 |
+| `async_tasks/async_compute.rs` | 161 | 专家包 advanced§1 | `Task<CommandQueue>` + `check_ready`；**后台不碰 World**，不 `block_on` |
+| `async_tasks/async_channel_pattern.rs` | 169 | 专家包 advanced§1 | 一发式任务的 channel 路径；与 `Task<CommandQueue>` 的取舍表 |
 
-### 0.3 B 档：只在清单里出现（12 个）
+### 0.3 B 档：只在清单里出现（8 个）
 
-读过签名或全文，但**没有写成可执行判据**。这一档是"看起来覆盖了、其实查不到"的假象。
+> 本轮把 4 个提到 A 档：`fixed_timestep` / `run_conditions` / `system_piping` →
+> 专家包 `state-and-scheduling.md` §5.1–5.3；`loading_screen` → `api-0.20.md` §14b。
 
-| 示例 | 行 | 现在的状态 |
+剩下 8 个是**读过后决定不提炼**的（不是没读），理由写在这里，免得下轮又"补一次"：
+
+| 示例 | 行 | 决定不用的理由 |
 |---|---:|---|
-| `ecs/custom_query_param.rs` | 227 | 扫过签名。`QueryData` / `QueryFilter` 自定义；本项目用不到 |
-| `ecs/custom_schedule.rs` | 84 | 扫过签名。自建 `Schedule` 并手动跑 |
-| `ecs/fixed_timestep.rs` | 40 | 扫过。与 `movement/physics_in_fixed_timestep` 同题，两个都没读 |
-| `ecs/generic_system.rs` | 89 | 扫过。泛型系统 + `IntoSystem` 约束 |
-| `ecs/run_conditions.rs` | 107 | 扫过。`run_if` 的组合子（`and`/`or`/`not`） |
-| `ecs/system_closure.rs` | 47 | 扫过。闭包系统 |
-| `ecs/system_piping.rs` | 77 | 扫过。`.pipe()` 串联，与失败分级有关 |
-| `app/thread_pool_resources.rs` | 12 | api§12 一行：`TaskPoolOptions` 线程数 |
-| `showcase/game_menu.rs` | 785 | **已成文**：`docs/33 §17`（一屏 = 一个状态；`DespawnOnExit`；UI 节点默认可拾取的源码证据） |
-| `showcase/loading_screen.rs` | 305 | 扫过。`AssetServer` 进度 + 状态切换 |
-| `usage/character_creation.rs` | 876 | 扫过。876 行的 UI 状态机大样本 |
-| `usage/context_menu.rs` | 182 | 扫过。右键菜单 = picking + UI |
+| `ecs/custom_query_param.rs` | 227 | `#[derive(QueryData)]` 具名查询；收益是少写 `q.0`，本项目的查询元组都在 3 元以内，加个 struct 反而多一层 |
+| `ecs/custom_schedule.rs` | 84 | 自建 `Schedule` + `MainScheduleOrder::insert_after`；本项目没有"要和 Main 并列的独立调度"需求 |
+| `ecs/generic_system.rs` | 89 | 泛型系统 + `IntoSystem` 约束；没有"同一逻辑跑在多种组件上"的需求，枚举 + 标记组件够 |
+| `ecs/system_closure.rs` | 47 | 闭包系统只省一个 fn 定义；一律用具名系统，方便 `configure_sets` 与测试直接调用 |
+| `app/thread_pool_resources.rs` | 12 | `TaskPoolOptions::with_num_threads(4)` 一行；除非压测证明线程争用，否则不动默认值 |
+| `showcase/game_menu.rs` | 785 | **已成文**于 `docs/33 §17`（一屏 = 一个状态；`DespawnOnExit`；UI 节点默认可拾取的源码证据） |
+| `usage/character_creation.rs` | 876 | UI 状态机大样本，核心结论（一屏一状态 + 投影回写）已由 `game_menu` 与 `docs/33 §17` 覆盖；再读是重复 |
+| `usage/context_menu.rs` | 182 | 右键菜单 = picking + `#[derive(Event)]` 定向触发；两者本项目已分别有判据（35§14 / 33§9），无新增 |
 
-### 0.4 C 档：零引用（52 个）
+### 0.4 C 档：零引用（46 个）
 
-按目录列，每个都是**文档与专家包里查不到**的：
+按目录列，每个都是**文档与专家包里查不到**的（`async_tasks/` 2 个已提到 A 档）。
+
+**诚实标注读的粒度**（不把"扫过"写成"精读"）：
+- `asset/` 15 个、`input/` 11 个：逐文件读了文档注释 + 关键 API 调用行，
+  其中 `multi_asset_sync` 读了核心实现（`AssetBarrier`），已提到专家包 advanced§3.1；
+- `app/` 12、`movement/` 2、`ecs/` 2、`ui/` 4：只读文档注释做了取舍归类，
+  **没有逐行读实现**——取舍理由写在专家包 `advanced-patterns.md §5`；
+- 这一档不是"已掌握"，是"知道它讲什么、且判断过要不要深入"。
+  真遇到对应需求时按 §0.5 的顺序回头精读。
 
 | 目录 | 文件 |
 |---|---|
 | `app/` 12 | `custom_loop` `drag_and_drop` `empty` `empty_defaults` `headless` `headless_renderer` `log_layers_ecs` `logs` `plugin_group` `return_after_run` `settings` `without_winit` |
 | `asset/` 15 | `alter_sprite` `asset_decompression` `asset_loading` `asset_saving` `asset_settings` `custom_asset` `custom_asset_reader` `embedded_asset` `extra_source` `generated_assets` `hot_asset_reloading` `multi_asset_sync` `processing/asset_processing` `repeated_texture` `web_asset` |
-| `async_tasks/` 2 | `async_channel_pattern` `async_compute` |
 | `ecs/` 2 | `dynamic` `hotpatching_systems` |
 | `input/` 11 | `char_input_events` `gamepad_input` `gamepad_input_events` `keyboard_input` `keyboard_input_events` `keyboard_modifiers` `mouse_grab` `mouse_input` `mouse_input_events` `touch_input` `touch_input_events` |
 | `movement/` 2 | `physics_in_fixed_timestep` `smooth_follow` |
-| `ui/` 8 | `layout/display_and_visibility` `layout/flex_layout` `layout/grid` `navigation/directional_navigation` `scroll_and_overflow/scrollbars` `text/text` `ui_drag_and_drop` `ui_transform` |
+| `ui/` 4 | `layout/display_and_visibility` `navigation/directional_navigation` `scroll_and_overflow/scrollbars` `text/text` |
 
 ### 0.5 缺口优先级：按"本项目会不会用到"排
 
 | 优先 | 目录 | 为什么 | 建议 |
 |---|---|---|---|
-| **1** | `ui/` 里的 `ui_transform` `ui_drag_and_drop` `layout/flex_layout` `layout/grid` | 卡面版式与拖拽命中区；`ui_transform` 是 0.20 新的 UI 变换 | **下一轮读这 4 个** |
-| **2** | B 档剩下的"读过没写" | `game_menu` **已于 `docs/33 §17` 补完**（`entity_disabling` 于 §12、`observer_propagation` / `iter_combinations` / `removal_detection` 于 §13、`picking/` 3 个于 §14） | 已清 |
+| **1** | `ui/` 里的 `ui_transform` `ui_drag_and_drop` `layout/flex_layout` `layout/grid` | 卡面版式与拖拽命中区；`ui_transform` 是 0.20 新的 UI 变换 | **已读并提炼到 ui§5b**（本轮）；顺带修正了旧笔记里 `On<DragStart>` 的错误事件名 |
+| **2** | B 档剩下的"读过没写" | 8 个已提到 A（`state§5.1–5.3` / `api§14b`），另 4 个写了"决定不用"的理由；`game_menu` 早在 `docs/33 §17` | **已清** |
 | 3 | `asset/` 15 | 只有做资源热更、自定义格式、打包压缩时才需要 | 等有需求 |
 | 4 | `input/` 11 | 本项目走 picking + 少量 `ButtonInput`，够用 | 不读 |
 | 6 | `movement/` 2 | 2D 卡牌没有物理 | 不读 |
