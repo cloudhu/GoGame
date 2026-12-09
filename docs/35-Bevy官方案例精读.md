@@ -32,13 +32,15 @@
 节位缩写：`35§2.3` = 本篇 §2.3；`33§9` = `docs/33` §9；`模式N` = 专家包
 `references/ecs-patterns.md` 第 N 种；`api§N` = `references/api-0.20.md` 第 N 节。
 
-### 0.2 A 档：已提炼成判据（59 个）
+### 0.2 A 档：已提炼成判据（66 个）
 
-> 59 + 8 + 38 = 105，与 `.bevy-examples/` 的 `.rs` 文件数对得上。
-> 旧版这里写 34 是笔误（实际 35），本轮补 6 个后正好补齐；
+> 66 + 8 + 31 = 105，与 `.bevy-examples/` 的 `.rs` 文件数对得上。
+> 旧版这里写 34 是笔误（实际 35），第一轮补 6 个后正好补齐；
 > 历轮从 C 档提 4 个（UI 形变）、从 B 档提 4 个（调度/加载）、
-> 从 C 档提 2 个（异步回主线程）；
-> **本轮再提 8 个**（UI 隐藏三态 / 文字 / 滚动条、平滑跟随 / 固定步长、日志层回传、键盘状态 / 事件）。
+> 从 C 档提 2 个（异步回主线程）、从 C 提 8 个（UI 隐藏三态 / 文字 / 滚动条、
+> 平滑跟随 / 固定步长、日志层回传、键盘状态 / 事件）；
+> **本轮再提 7 个**（asset 的加载 / 设置 / 内嵌 / 屏障 / 生成 / 第二资源源 / 自定义 reader），
+> 动机是项目刚踩过「exe 直跑静音 + 两个音频插件抢 loader」两个真坑。
 
 | 示例 | 行 | 提炼到 | 一句话 |
 |---|---:|---|---|
@@ -101,6 +103,13 @@
 | `app/log_layers_ecs.rs` | 176 | 专家包 advanced§1 | 官方自己的 mpsc 回传：`try_iter()` 非阻塞、`NonSend<Receiver>` |
 | `input/keyboard_input.rs` | 43 | 专家包 api§14c | `KeyCode` 按物理位置、`Key` 按字符；`pressed/just_pressed/just_released` |
 | `input/keyboard_input_events.rs` | 17 | 专家包 api§14c | `MessageReader<KeyboardInput>` 逐事件；与 `ButtonInput` 状态的取舍 |
+| `asset/asset_loading.rs` | 100 | 35§15.5 · api§14d | 同路径 `load()` 两次不会二次加载；`load_folder()` 的 handle 必须持有 |
+| `asset/asset_settings.rs` | 78 | 35§15.2 · api§14d① | `AssetPlugin.file_path` 的官方写法即项目 `paths.rs`；`.meta` 写全量、`with_settings` 只写差异且首次加载后忽略 |
+| `asset/embedded_asset.rs` | 58 | 35§15.2 · api§14d① | `embedded_asset!` + `embedded://`：免磁盘的另一条路，适合加载屏与小资源 |
+| `asset/multi_asset_sync.rs` | 280 | 35§15.6 · 专家包 advanced§3.1 | `with_guard` + `AssetBarrier`；`wait_async` 必须先 listen 再 check count |
+| `asset/generated_assets.rs` | 71 | 35§15.5 · api§14d④ | `Assets::add` / `add_async` / `reserve_handle` + `insert` 三种运行时生成 |
+| `asset/extra_source.rs` | 46 | 35§15.3 · api§14d② | `register_asset_source` 必须在 `DefaultPlugins` 之前，source 表一次性固化 |
+| `asset/custom_asset_reader.rs` | 65 | 35§15.3 · api§14d② | 自定义 reader 同顺序注册；`AssetReader` 只管字节、不管格式 |
 
 ### 0.3 B 档：只在清单里出现（8 个）
 
@@ -120,13 +129,14 @@
 | `usage/character_creation.rs` | 876 | UI 状态机大样本，核心结论（一屏一状态 + 投影回写）已由 `game_menu` 与 `docs/33 §17` 覆盖；再读是重复 |
 | `usage/context_menu.rs` | 182 | 右键菜单 = picking + `#[derive(Event)]` 定向触发；两者本项目已分别有判据（35§14 / 33§9），无新增 |
 
-### 0.4 C 档：零引用（38 个）
+### 0.4 C 档：零引用（31 个）
 
-按目录列，每个都是**文档与专家包里查不到**的（`async_tasks/` 2 个、本轮 8 个已提到 A 档）。
+按目录列，每个都是**文档与专家包里查不到**的（累计 31 个已提到 A 档，其中 7 个来自 B 档）。
 
 **诚实标注读的粒度**（不把"扫过"写成"精读"）：
-- `asset/` 15 个：`multi_asset_sync` 读了核心实现（`AssetBarrier`），提到 advanced§3.1；
-  其余逐文件读了文档注释 + 关键 API 调用行，**没有逐行读实现**；
+- `asset/` 8 个（从 15 减 7）：本轮逐行读完 7 个并提到 A 档（见 §15）；剩下的
+  `asset_saving` / `processing/asset_processing` / `custom_asset` / `web_asset` 等
+  只读了文档注释 + 关键调用行，**没有逐行读实现**；
 - `input/`：`keyboard_input` / `keyboard_input_events` 本轮逐行读完并提到 A 档；
   `char_input_events` / `keyboard_modifiers` / 其余 7 个只读了文档注释 + 关键调用；
 - `app/`：`log_layers_ecs` 本轮逐行读完并提到 A 档；
@@ -139,7 +149,7 @@
 | 目录 | 文件 |
 |---|---|
 | `app/` 11 | `custom_loop` `drag_and_drop` `empty` `empty_defaults` `headless` `headless_renderer` `logs` `plugin_group` `return_after_run` `settings` `without_winit` |
-| `asset/` 15 | `alter_sprite` `asset_decompression` `asset_loading` `asset_saving` `asset_settings` `custom_asset` `custom_asset_reader` `embedded_asset` `extra_source` `generated_assets` `hot_asset_reloading` `multi_asset_sync` `processing/asset_processing` `repeated_texture` `web_asset` |
+| `asset/` 8 | `alter_sprite` `asset_decompression` `asset_saving` `custom_asset` `hot_asset_reloading` `processing/asset_processing` `repeated_texture` `web_asset` |
 | `ecs/` 2 | `dynamic` `hotpatching_systems` |
 | `input/` 9 | `char_input_events` `gamepad_input` `gamepad_input_events` `keyboard_modifiers` `mouse_grab` `mouse_input` `mouse_input_events` `touch_input` `touch_input_events` |
 | `ui/` 1 | `navigation/directional_navigation` |
@@ -150,7 +160,7 @@
 |---|---|---|---|
 | **1** | `ui/` 里的 `ui_transform` `ui_drag_and_drop` `layout/flex_layout` `layout/grid` | 卡面版式与拖拽命中区；`ui_transform` 是 0.20 新的 UI 变换 | **已读并提炼到 ui§5b**（本轮）；顺带修正了旧笔记里 `On<DragStart>` 的错误事件名 |
 | **2** | B 档剩下的"读过没写" | 8 个已提到 A（`state§5.1–5.3` / `api§14b`），另 4 个写了"决定不用"的理由；`game_menu` 早在 `docs/33 §17` | **已清** |
-| 3 | `asset/` 15 | 只有做资源热更、自定义格式、打包压缩时才需要 | 等有需求 |
+| 3 | `asset/` 15 → 8 | 因「exe 直跑静音 + 双音频插件抢 loader」两个真坑，本轮精读 7 个并提到 A 档 | **已读 7 个**（§15 / api§14d）；剩 8 个按"有私有格式或 CDN 需求再说"处理 |
 | 4 | `input/` 11 | 本项目走 picking + 少量 `ButtonInput`，够用 | 不读 |
 | 6 | `movement/` 2 | 2D 卡牌没有物理 | 不读 |
 | 7 | `app/` 12 | 除 `headless`（测试用）外都不影响玩法 | 按需 |
@@ -1583,6 +1593,124 @@ fn recolor_on<E: EntityEvent + Debug + Clone + Reflect>(
 
 唯一待办：`sale.rs` 的右键拖拽要不要加 `propagate(false)`。
 **现在不用加**（没有上层观察者），但要在加 window 级观察者时回头补。
+
+---
+
+## 15. 第八轮补读：资源路径与加载（7 个示例，698 行 + `bevy_asset` 源码）
+
+§0.5 原本把 `asset/` 排第 3、结论是"等有需求"。需求在上一轮自己找上门了：
+音效重构后 `cargo run` 有声、双击 exe 静音；在关掉 bevy 自带 audio 之前，
+两个插件同时注册 `AudioSource`。两个坑都表现成"加载成功但没声音"，
+没有 panic、没有错误日志——这正是值得把源码读到行号的那类问题。
+
+### 15.1 根路径算法：三分支，运行期环境变量优先
+
+`bevy_asset-0.20.1/src/io/file/mod.rs:25–35`（已核实）：
+
+```rust
+pub(crate) fn get_base_path() -> PathBuf {
+    if let Ok(d) = env::var("BEVY_ASSET_ROOT") { PathBuf::from(d) }
+    else if let Ok(d) = env::var("CARGO_MANIFEST_DIR") { PathBuf::from(d) }
+    else { env::current_exe().map(|p| p.parent().map(ToOwned::to_owned).unwrap()).unwrap() }
+}
+```
+
+`AssetPlugin::build`（`lib.rs:352–363`）再 `init_default_source(&self.file_path, ..)`，
+所以**最终根 = base_path.join(file_path)**。
+
+这里的 `CARGO_MANIFEST_DIR` 是**运行期** `env::var`，由 Cargo 注入子进程。
+`cargo run` 时它指向工程根、`assets/` 找得到；直接跑 exe 时它不存在，
+退到 `current_exe().parent()` 即 exe 所在目录——16 个 wav 全 404。
+`AssetServer::load` 返回的是 handle，失败在后台发生、不报错。
+
+**这是"能编译、开发期正常、交付即坏"的典型形态**，和禁用组件那次（§12）同类：
+症状离根因隔着一整层异步机制。
+
+### 15.2 三条解法与项目选择
+
+| 解法 | 写法 | 适用 | 代价 |
+|---|---|---|---|
+| 编译期钉根 | `AssetPlugin { file_path: concat!(env!("CARGO_MANIFEST_DIR"), "/assets").to_owned(), .. }` | 开发期直接双击 exe（本项目） | 发布包必须另带 `assets/` |
+| 运行期覆盖 | 设 `BEVY_ASSET_ROOT`，代码不动 | 部署/CI 换根 | 要确认进程继承到变量 |
+| 内嵌二进制 | `embedded_asset!(app, omit, "x.wav")` + `embedded://crate/x.wav` | 加载屏、小资源、单文件分发 | 二进制变大，改资源要重编译 |
+
+`asset_settings.rs:12` 就是 `AssetPlugin { file_path: "examples/asset/files" }`——
+和项目 `paths::asset_dir()` 是同一个口子。项目选编译期钉根，因为 exe 与 assets 在
+同一工作区、开发期频繁直接跑；代价是发布包必须自己带 `assets/`。
+**将来真做单文件分发时，改的是这一格，不是再写一套路径探测。**
+
+`embedded_asset.rs` 给了另一条路：`embedded_asset!(app, "examples/asset", "files/x.png")`
+在编译期把字节塞进二进制，运行时用 `embedded://crate_name/files/x.png` 取。
+16 个 wav 是否值得内嵌取决于发布形态，目前没做。
+
+### 15.3 注册时机：source 表只固化一次
+
+`extra_source.rs:19` 与 `custom_asset_reader.rs:43` 都把 `register_asset_source`
+写在 `add_plugins(DefaultPlugins)` **之前**。依据：`AssetPlugin::build` 里
+`build_sources(watch, false)` 一次性建好 source 表（`lib.rs:372–381`）。
+之后再注册，默认源已经建好，新源不生效。
+
+**判据：改默认根 → `AssetPlugin.file_path`；加第二个源 → `register_asset_source`
+且必须在 `DefaultPlugins` 之前。** 两条路别混。
+
+### 15.4 重复 loader：`warn` + 静默失效，不是覆盖
+
+- `bevy_audio`：`add_audio_source::<AudioSource>()` + `init_asset_loader::<AudioLoader>()`
+  （`bevy_audio/src/lib.rs:99–100`），一个 loader 吃 wav/ogg/mp3；
+- `bevy_kira_audio`：`init_asset::<AudioSource>()` + 按 feature 分别挂 `WavLoader` 等
+  （`lib.rs:175–188`）。
+
+两边都注册 `AudioSource` 与 `.wav`。Bevy 0.20 的处理不是"后注册覆盖前一个"，
+而是**都 push 进 `extension_to_loaders["wav"]` 并打一条 warn**
+（`server/loaders.rs:54–67`）：
+
+> Loader must be specified in a .meta file in order to load assets of this type with these extensions.
+
+也就是加载时无法从扩展名唯一决定 loader，需要 `.meta` 点名；没有 meta 就加载不出来。
+项目的修法是 `Cargo.toml` 关 bevy `audio` 默认特性（保留 `system_font_discovery` 等必要项），
+再挂 `bevy_kira_audio = "0.27"`。**不是调插件顺序，也不是给 16 个 wav 写 meta**——
+后者只是把一个配置错误摊成 16 份要维护的配置。
+
+### 15.5 加载的四个小事实
+
+`asset_loading.rs` / `asset_settings.rs` / `generated_assets.rs` / `hot_asset_reloading.rs`：
+
+1. 同路径 `load()` 两次**不会加载两次**，拿同一个 handle；
+2. `load_folder()` 返回的 `Handle<LoadedFolder>` **必须持有**，handle drop 则整夹资源跟着卸载；
+3. 运行时生成资源两条路：`asset_server.add_async(future)`，或 `Assets::reserve_handle()`
+   先拿合法 handle、再 `Assets::insert()` 填值（值晚一帧可用）；
+4. `.meta` 必须给 loader 的**所有字段**赋值，`with_settings` 只写差异，但同一路径
+   **第一次加载后的设置会被后续 load 忽略**——示例因此故意换文件名副本。
+
+### 15.6 `AssetBarrier` 与它的竞态规避
+
+`multi_asset_sync.rs` 的屏障判据已写在专家包 `advanced§3.1`，本轮逐行读完补一条关键顺序：
+`wait_async()` 是**先 `notify.listen()` 拿 listener，再 check count**（113–119 行）。
+反过来的写法会在"检查完、listen 之前"最后一个 guard 刚好 drop，然后永远等下去。
+任何"条件变量 + 计数"的等待都按这个顺序写。同步路径则是 `run_if(assets_loaded)` +
+`barrier.is_ready()`，不必上 async。
+
+### 15.7 剩下 8 个为什么决定不读
+
+| 示例 | 决定不用的理由 |
+|---|---|
+| `alter_sprite` | 运行时改 handle vs 改 `Assets<T>` 的语义差别；项目卡面是静态的 |
+| `asset_saving` | 写回资源文件，编辑器功能 |
+| `processing/asset_processing` | 自定义 Loader / Transformer / Saver，无私有格式 |
+| `custom_asset` / `asset_decompression` | 私有与压缩格式，无需求 |
+| `hot_asset_reloading` | 开发期便利，需 `file_watcher` feature，项目不开 |
+| `repeated_texture` | 纹理重复参数，2D 卡牌不用 |
+| `web_asset` | CDN / https source，单机游戏不用 |
+
+### 15.8 结论
+
+这一轮的知识增量不是"会用一个 API"，而是**把静默失效变成可检查的清单**：
+
+1. 看路径：环境变量 → `file_path` → exe 目录；
+2. 看 loader：同一扩展名同类型有几个？是不是留了两套插件栈？
+3. 看等待：一组资源用 barrier；单资源看递归依赖 + pipeline + 连续帧确认（§14b）。
+
+三条都已写进专家包 `api§14d` / `advanced§3`，下次遇到"没声音、没图"按这个顺序查。
 
 ---
 
