@@ -32,12 +32,13 @@
 节位缩写：`35§2.3` = 本篇 §2.3；`33§9` = `docs/33` §9；`模式N` = 专家包
 `references/ecs-patterns.md` 第 N 种；`api§N` = `references/api-0.20.md` 第 N 节。
 
-### 0.2 A 档：已提炼成判据（51 个）
+### 0.2 A 档：已提炼成判据（59 个）
 
-> 51 + 8 + 46 = 105，与 `.bevy-examples/` 的 `.rs` 文件数对得上。
+> 59 + 8 + 38 = 105，与 `.bevy-examples/` 的 `.rs` 文件数对得上。
 > 旧版这里写 34 是笔误（实际 35），本轮补 6 个后正好补齐；
-> 本轮先从 C 档提 4 个（UI 形变），再从 B 档提 4 个（调度/加载），
-> 再从 C 档提 2 个（异步回主线程）。
+> 历轮从 C 档提 4 个（UI 形变）、从 B 档提 4 个（调度/加载）、
+> 从 C 档提 2 个（异步回主线程）；
+> **本轮再提 8 个**（UI 隐藏三态 / 文字 / 滚动条、平滑跟随 / 固定步长、日志层回传、键盘状态 / 事件）。
 
 | 示例 | 行 | 提炼到 | 一句话 |
 |---|---:|---|---|
@@ -92,6 +93,14 @@
 | `showcase/loading_screen.rs` | 305 | api§14b | 加载完成 = 递归依赖 loaded + pipeline ready + **连续 N 帧**确认 |
 | `async_tasks/async_compute.rs` | 161 | 专家包 advanced§1 | `Task<CommandQueue>` + `check_ready`；**后台不碰 World**，不 `block_on` |
 | `async_tasks/async_channel_pattern.rs` | 169 | 专家包 advanced§1 | 一发式任务的 channel 路径；与 `Task<CommandQueue>` 的取舍表 |
+| `ui/layout/display_and_visibility.rs` | 413 | 专家包 ui§5c | `Display::None` 不占空间、`Visibility::Hidden` 占；继承沿 `ChildOf` |
+| `ui/text/text.rs` | 202 | 专家包 ui§5c | `TextSpan` 子实体分段；`FontSize::Vh`；`**span = format!` 原地改 |
+| `ui/scroll_and_overflow/scrollbars.rs` | 193 | 专家包 ui§5c | `Overflow::scroll` 在容器、滚动条是兄弟按 id 指向；`Or<(Changed,Changed)>` 过滤 |
+| `movement/smooth_follow.rs` | 132 | 专家包 state§5.2b | `smooth_nudge` + `.chain()`：`Single` 与 `Without` 分离读写 |
+| `movement/physics_in_fixed_timestep.rs` | 417 | 专家包 state§5.2b | `RunFixedMainLoopSystems` 前后两段；逻辑位置与 `Transform` 分离 + 插值 |
+| `app/log_layers_ecs.rs` | 176 | 专家包 advanced§1 | 官方自己的 mpsc 回传：`try_iter()` 非阻塞、`NonSend<Receiver>` |
+| `input/keyboard_input.rs` | 43 | 专家包 api§14c | `KeyCode` 按物理位置、`Key` 按字符；`pressed/just_pressed/just_released` |
+| `input/keyboard_input_events.rs` | 17 | 专家包 api§14c | `MessageReader<KeyboardInput>` 逐事件；与 `ButtonInput` 状态的取舍 |
 
 ### 0.3 B 档：只在清单里出现（8 个）
 
@@ -111,26 +120,29 @@
 | `usage/character_creation.rs` | 876 | UI 状态机大样本，核心结论（一屏一状态 + 投影回写）已由 `game_menu` 与 `docs/33 §17` 覆盖；再读是重复 |
 | `usage/context_menu.rs` | 182 | 右键菜单 = picking + `#[derive(Event)]` 定向触发；两者本项目已分别有判据（35§14 / 33§9），无新增 |
 
-### 0.4 C 档：零引用（46 个）
+### 0.4 C 档：零引用（38 个）
 
-按目录列，每个都是**文档与专家包里查不到**的（`async_tasks/` 2 个已提到 A 档）。
+按目录列，每个都是**文档与专家包里查不到**的（`async_tasks/` 2 个、本轮 8 个已提到 A 档）。
 
 **诚实标注读的粒度**（不把"扫过"写成"精读"）：
-- `asset/` 15 个、`input/` 11 个：逐文件读了文档注释 + 关键 API 调用行，
-  其中 `multi_asset_sync` 读了核心实现（`AssetBarrier`），已提到专家包 advanced§3.1；
-- `app/` 12、`movement/` 2、`ecs/` 2、`ui/` 4：只读文档注释做了取舍归类，
-  **没有逐行读实现**——取舍理由写在专家包 `advanced-patterns.md §5`；
+- `asset/` 15 个：`multi_asset_sync` 读了核心实现（`AssetBarrier`），提到 advanced§3.1；
+  其余逐文件读了文档注释 + 关键 API 调用行，**没有逐行读实现**；
+- `input/`：`keyboard_input` / `keyboard_input_events` 本轮逐行读完并提到 A 档；
+  `char_input_events` / `keyboard_modifiers` / 其余 7 个只读了文档注释 + 关键调用；
+- `app/`：`log_layers_ecs` 本轮逐行读完并提到 A 档；
+  `settings` / `headless` / `plugin_group` / `return_after_run` 读了实现要点，
+  其余 7 个只读文档注释——取舍理由写在专家包 `advanced-patterns.md §5`；
+- `ecs/` 2 个、`ui/navigation` 1 个：只读了文档注释与结构，未逐行。
 - 这一档不是"已掌握"，是"知道它讲什么、且判断过要不要深入"。
   真遇到对应需求时按 §0.5 的顺序回头精读。
 
 | 目录 | 文件 |
 |---|---|
-| `app/` 12 | `custom_loop` `drag_and_drop` `empty` `empty_defaults` `headless` `headless_renderer` `log_layers_ecs` `logs` `plugin_group` `return_after_run` `settings` `without_winit` |
+| `app/` 11 | `custom_loop` `drag_and_drop` `empty` `empty_defaults` `headless` `headless_renderer` `logs` `plugin_group` `return_after_run` `settings` `without_winit` |
 | `asset/` 15 | `alter_sprite` `asset_decompression` `asset_loading` `asset_saving` `asset_settings` `custom_asset` `custom_asset_reader` `embedded_asset` `extra_source` `generated_assets` `hot_asset_reloading` `multi_asset_sync` `processing/asset_processing` `repeated_texture` `web_asset` |
 | `ecs/` 2 | `dynamic` `hotpatching_systems` |
-| `input/` 11 | `char_input_events` `gamepad_input` `gamepad_input_events` `keyboard_input` `keyboard_input_events` `keyboard_modifiers` `mouse_grab` `mouse_input` `mouse_input_events` `touch_input` `touch_input_events` |
-| `movement/` 2 | `physics_in_fixed_timestep` `smooth_follow` |
-| `ui/` 4 | `layout/display_and_visibility` `navigation/directional_navigation` `scroll_and_overflow/scrollbars` `text/text` |
+| `input/` 9 | `char_input_events` `gamepad_input` `gamepad_input_events` `keyboard_modifiers` `mouse_grab` `mouse_input` `mouse_input_events` `touch_input` `touch_input_events` |
+| `ui/` 1 | `navigation/directional_navigation` |
 
 ### 0.5 缺口优先级：按"本项目会不会用到"排
 
