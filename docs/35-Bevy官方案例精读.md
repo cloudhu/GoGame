@@ -32,10 +32,10 @@
 节位缩写：`35§2.3` = 本篇 §2.3；`33§9` = `docs/33` §9；`模式N` = 专家包
 `references/ecs-patterns.md` 第 N 种；`api§N` = `references/api-0.20.md` 第 N 节。
 
-### 0.2 A 档：已提炼成判据（38 个）
+### 0.2 A 档：已提炼成判据（41 个）
 
-> 38 + 12 + 55 = 105，与 `.bevy-examples/` 的文件数对得上。
-> 旧版这里写 34 是笔误（实际 35），本轮补 3 个后正好补齐。
+> 41 + 12 + 52 = 105，与 `.bevy-examples/` 的 `.rs` 文件数对得上。
+> 旧版这里写 34 是笔误（实际 35），本轮补 6 个后正好补齐。
 
 | 示例 | 行 | 提炼到 | 一句话 |
 |---|---:|---|---|
@@ -77,6 +77,9 @@
 | `ecs/observer_propagation.rs` | 122 | 35§13.3 · 模式3 | `Traversal` 可换（默认 `&ChildOf`）；每层都跑全局观察者；`propagate(false)` 只停往上 |
 | `ecs/iter_combinations.rs` | 159 | 35§13.1 | 两两配对的 O(n²)；可变版不是 `Iterator`（soundness）；`K > N` 是空集 |
 | `ecs/removal_detection.rs` | 56 | 35§13.2③④⑤ · 33判据6 | `Remove` 触发时组件还在；`despawn` 依次发 `Despawn`/`Discard`/`Remove` |
+| `picking/sprite_picking.rs` | 162 | 35§14.1 §14.5 · 模式8 | 只在非透明像素命中；泛型观察者工厂 `recolor_on::<E>` |
+| `picking/mesh_picking.rs` | 197 | 35§14.4 §14.6 | `MeshPickingPlugin` 非默认；默认全网格可拾取且遮挡，不挂 `Pickable` ≠ 不可拾取 |
+| `picking/dragdrop_picking.rs` | 172 | 35§14.2 §14.3 | 七个拖拽事件分两组；`event.dragged` 与 `event.entity` 是两个实体 |
 
 ### 0.3 B 档：只在清单里出现（12 个）
 
@@ -97,7 +100,7 @@
 | `usage/character_creation.rs` | 876 | 扫过。876 行的 UI 状态机大样本 |
 | `usage/context_menu.rs` | 182 | 扫过。右键菜单 = picking + UI |
 
-### 0.4 C 档：零引用（55 个，7366 行）
+### 0.4 C 档：零引用（52 个）
 
 按目录列，每个都是**文档与专家包里查不到**的：
 
@@ -109,18 +112,16 @@
 | `ecs/` 2 | `dynamic` `hotpatching_systems` |
 | `input/` 11 | `char_input_events` `gamepad_input` `gamepad_input_events` `keyboard_input` `keyboard_input_events` `keyboard_modifiers` `mouse_grab` `mouse_input` `mouse_input_events` `touch_input` `touch_input_events` |
 | `movement/` 2 | `physics_in_fixed_timestep` `smooth_follow` |
-| `picking/` 3 | `dragdrop_picking` `mesh_picking` `sprite_picking` |
 | `ui/` 8 | `layout/display_and_visibility` `layout/flex_layout` `layout/grid` `navigation/directional_navigation` `scroll_and_overflow/scrollbars` `text/text` `ui_drag_and_drop` `ui_transform` |
 
 ### 0.5 缺口优先级：按"本项目会不会用到"排
 
 | 优先 | 目录 | 为什么 | 建议 |
 |---|---|---|---|
-| **1** | `picking/` 3 | 本项目卡牌/棋盘全靠 picking 交互，`dragdrop_picking` 与拖拽穿戴直接对应 | **下一轮读这 3 个** |
-| **2** | `ui/` 里的 `ui_transform` `ui_drag_and_drop` `layout/flex_layout` `layout/grid` | 卡面版式与拖拽命中区；`ui_transform` 是 0.20 新的 UI 变换 | 同下一轮 |
-| **3** | B 档剩下的"读过没写" | `game_menu`（UI 状态机样本）——**成本最低，只差动笔**（`entity_disabling` 于 §12 补完；`observer_propagation` / `iter_combinations` / `removal_detection` 于 §13 补完） | 半天可清 |
-| 4 | `asset/` 15 | 只有做资源热更、自定义格式、打包压缩时才需要 | 等有需求 |
-| 5 | `input/` 11 | 本项目走 picking + 少量 `ButtonInput`，够用 | 不读 |
+| **1** | `ui/` 里的 `ui_transform` `ui_drag_and_drop` `layout/flex_layout` `layout/grid` | 卡面版式与拖拽命中区；`ui_transform` 是 0.20 新的 UI 变换 | **下一轮读这 4 个** |
+| **2** | B 档剩下的"读过没写" | `game_menu`（UI 状态机样本）——**成本最低，只差动笔**（`entity_disabling` 于 §12 补完；`observer_propagation` / `iter_combinations` / `removal_detection` 于 §13 补完；`picking/` 3 个于 §14 补完） | 半天可清 |
+| 3 | `asset/` 15 | 只有做资源热更、自定义格式、打包压缩时才需要 | 等有需求 |
+| 4 | `input/` 11 | 本项目走 picking + 少量 `ButtonInput`，够用 | 不读 |
 | 6 | `movement/` 2 | 2D 卡牌没有物理 | 不读 |
 | 7 | `app/` 12 | 除 `headless`（测试用）外都不影响玩法 | 按需 |
 | 8 | `ecs/dynamic` `hotpatching_systems` | 动态组件与热重载，都是实验性 | 不读 |
@@ -1421,6 +1422,137 @@ derive 会生成 `SetEntityEventTarget` 实现（`event.rs:139`），传播每�
 
 一句话：**配对用组合，通知用 `Message`，分层拦截用传播。**
 三者都不该拿来当"更高级的 for 循环"。
+
+---
+
+## 14. 第七轮补读：picking 三件套（3 个示例，531 行）
+
+`picking/` 是 §0.5 里排第一的缺口，理由是**项目卡牌与棋盘全靠 picking**。
+三个示例各管一段：`sprite_picking` 管 2D 命中，`mesh_picking` 管 3D 命中，
+`dragdrop_picking` 管拖拽状态机。
+
+### 14.1 三个示例的分工
+
+| 示例 | 行 | 管什么 | 一句话 |
+|---|---:|---|---|
+| `sprite_picking.rs` | 162 | 2D 精灵 / 图集 | **只在非透明像素上命中**，九个锚点各演示一遍 |
+| `mesh_picking.rs` | 197 | 3D 网格 | `MeshPickingPlugin` 不是默认插件；默认所有网格可拾取且遮挡 |
+| `dragdrop_picking.rs` | 172 | 拖拽 | 七个拖拽事件，`event.dragged` 与 `event.entity` 是两个实体 |
+
+### 14.2 拖拽是七个事件，分两组
+
+**第一组：target 是拖拽源**
+
+| 事件 | 关键字段 |
+|---|---|
+| `PointerDragStart` | `button`、`hit` |
+| `PointerDrag` | `delta`、`distance` |
+| `PointerDragEnd` | `distance` |
+
+**第二组：target 是悬停/落入的实体**
+
+| 事件 | 关键字段 |
+|---|---|
+| `PointerDragEnter` | `dragged`（源）、`hit` |
+| `PointerDragOver` | `dragged`、`hit` |
+| `PointerDragDrop` | `dragged`、`dropped`、`hit` |
+| `PointerDragLeave` | `dragged` |
+
+源码注释写得很明确（`events.rs:409` "Fires while the target entity is being dragged"
+vs `:460` "Fires when a pointer dragging the `dragged` entity enters the target entity"）。
+
+**最易错的一条**：在 `PointerDragEnter` 里，`event.entity` 是**进入的那个实体**（落点），
+`event.dragged` 才是**拖拽源**。示例里每个处理函数都要写
+`if event.dragged == *button` 就是这个原因——它们挂在落点上，却要判是不是自己那个按钮。
+
+第二组事件**只有指针在实体上时才有**。拖拽经过空白处时，
+`PointerDrag` 继续发，`PointerDragOver` 不发——这是两组事件的分工。
+
+### 14.3 为什么每个拖拽观察者都写 `propagate(false)`
+
+拖拽事件的 target 是拖拽源，沿 `PointerTraversal` 一路冒泡到根，再转向 window。
+不拦的话，一次拖拽会在 window 上再触发一遍（§13.3 那条"每层都跑"的直接后果）。
+
+示例在 `PointerDragStart` / `PointerDragEnd` / `DragEnter` / `DragOver` / `DragDrop` /
+`DragLeave` 上**每一处**都写了 `event.propagate(false)`。这不是随手加的防御，
+是"这个拖拽由我独占"的显式声明。
+
+**项目对照**：`sale.rs` 的 `right_drag_start/move/end` 挂在格子上，**没有** `propagate(false)`。
+现在没出事，因为 window 上没有 `On<Pointer*>` 观察者。但这和 §13.3 的 `hover_sfx`
+是同一类"结构凑巧"——**哪天给 window 或根 UI 挂一个全局拖拽观察者，就会双触发**。
+
+### 14.4 `Pickable::IGNORE` 是"不参与命中"，不是"不可见"
+
+三处用法，同一个意思：
+
+| 场景 | 为什么 IGNORE |
+|---|---|
+| 按钮里的 `Text`（dragdrop） | 让命中落到父按钮上，而不是文字节点 |
+| 地面 / 装饰（mesh） | 不遮挡后面的东西 |
+| 项目里角色的三个部件 | **射线穿过去，落到脚下的格子** |
+
+**关键语义：IGNORE 让命中穿透到更远的实体，不是冒泡到父。**
+UI 里子节点 IGNORE 后父节点仍能命中，是因为父节点自己也有尺寸；
+3D 里部件 IGNORE 后射线继续往前走，打到格子。
+
+这条项目已经踩过并写在 `components/god.rs:178`：
+
+> 网格拾取默认**所有网格都可拾取且遮挡**，于是站在格子上的神会把脚下的格子挡掉
+> ——点他身上什么都收不到。
+
+反过来说：**不挂 `Pickable` 不等于不可拾取**。3D 里默认全都能拾取，
+要关掉得显式 `Pickable::IGNORE`（或开 `require_markers`）。
+
+### 14.5 泛型观察者工厂
+
+两个示例都用了同一个技巧：**一个函数生成 N 个观察者**。
+
+```rust
+fn recolor_on<E: EntityEvent + Debug + Clone + Reflect>(
+    color: Color,
+) -> impl Fn(On<E>, Query<&mut Sprite>) {
+    move |ev, mut sprites| {
+        if let Ok(mut sprite) = sprites.get_mut(ev.event_target()) { ... }
+    }
+}
+
+// 用的时候只写事件类型
+.observe(recolor_on::<PointerOver>(CYAN))
+.observe(recolor_on::<PointerOut>(BLACK))
+```
+
+`update_material_on::<E>(mat)` 同理。这是模式 8「生命周期矩阵」的轻量版：
+**事件类型做泛型参数，表现做闭包捕获**，避免写四份几乎一样的函数。
+
+一个细节：用 `ev.event_target()` 而不是 `ev.entity`——泛型 `E: EntityEvent`
+没有 `entity` 字段，`event_target()` 是 trait 方法。
+
+### 14.6 `MeshPickingPlugin` 的三件事
+
+1. **不是默认插件**，要显式 `add_plugins(MeshPickingPlugin)`。
+2. **默认对所有网格射线检测，且遮挡**。调试友好，但生产环境通常该开
+   `MeshPickingSettings::require_markers = true`，变成"挂了 `Pickable` 才参与"。
+3. `PointerInteraction` 组件挂在 pointer 实体上，`get_nearest_hit()` 能拿到最近命中
+   （示例用它画 gizmo 调试球）。
+
+第 2 条与本项目直接相关：项目**没开** `require_markers`，靠"只给己方格挂 `Pickable`、
+给所有角色部件挂 `IGNORE`"来达成同样的效果。两条路都行，但含义不同——
+前者是"默认不参与，显式加入"，后者是"默认都参与，逐个排除"。**新增任何 3D 装饰物时，
+后者会漏**：忘了挂 `IGNORE` 就会挡掉格子。
+
+### 14.7 本项目的账
+
+| 项 | 现状 | 判断 |
+|---|---|---|
+| `MeshPickingPlugin` | 已启用（`main.rs:125`） | 对 |
+| 己方格 | 挂 `Pickable::default()`（`board_view.rs:71`） | 对 |
+| 敌方格 | **不挂**（点不出语义，挂上去只会制造"为什么没反应"） | 对，注释写清了 |
+| 角色部件 | 全部 `Pickable::IGNORE`（`god.rs:191/205/220`、`gear.rs:1055`） | 对，注释写清了 |
+| 拖拽 `propagate(false)` | **0 处** | 暂时安全，但见 §14.3 |
+| 拖拽语义 | 注释已写明"从按下时的目标发出，松手时仍送到这一格" | 对，这是 `PointerDragEnd` 的 target 语义 |
+
+唯一待办：`sale.rs` 的右键拖拽要不要加 `propagate(false)`。
+**现在不用加**（没有上层观察者），但要在加 window 级观察者时回头补。
 
 ---
 

@@ -103,7 +103,7 @@ crates/tog-game/src/
 ├── ui/
 │   ├── board_view.rs        棋盘格子 / 河界 / 神像模型 / 等级发光 / 选择环
 │   ├── enemy_view.rs        敌方阵列模型
-│   ├── cards.rs             商店 / 手牌 / 卡面 / 天赋册（**待继续拆分**）
+│   ├── cards.rs             商店 / 手牌 / 卡面 / 天赋册（**待继续拆分**，见 §3.1）
 │   ├── card_text.rs         卡面文案（纯函数，不是数据的方法）
 │   ├── hud.rs / inspect.rs / unit_plate.rs
 │   └── menu.rs / intro.rs / settings.rs / gear_ui.rs
@@ -113,6 +113,30 @@ crates/tog-game/src/
     ├── esc.rs               ESC 键
     └── flags.rs             环境变量开关
 ```
+
+### 3.1 文件边界：一个文件一个功能
+
+判据不是行数，是**职能数**。一句话测试：**能不能用一句没有"和"的话说清这个文件负责什么。**
+
+| 合格 | 不合格 |
+|---|---|
+| `systems/lifecycle.rs` — "角色生命周期"（748 行，5 个系统，1 个职能） | `ui/cards.rs` — "卡牌"（5925 行，67 个系统，8 个职能） |
+
+"卡牌"是名词不是职能。它下面藏着牌堆、商店、卡面、手牌同步、拖拽、天赋册、
+棋手经验、特殊牌结算——八个互不共享数据的职能。
+
+三条规则：
+
+1. **一个组件只服务一个功能。** 不写 `CardState { hp, price, is_dragging }`。
+2. **一个功能的组件 + 系统放同一个文件。** 改血量只开 `health.rs` 那种形态。
+3. **一个文件只装一个功能。** 无关的挪走；文件过大时**按层拆，不按功能拆**。
+
+按层拆的意思：`shop/mod.rs`（装配）+ `shop/model.rs`（组件与纯函数）+
+`shop/systems.rs` + `shop/ui.rs`。反面是按动词拆成
+`shop_buy.rs` / `shop_reroll.rs`——共享 `Shop` 组件，谁都不完整。
+
+完整判据、拆分方案与过度拆分的症状见 `docs/33 §13`；
+给外部审查用的版本在专家包 `references/module-boundaries.md`。
 
 ---
 
@@ -522,8 +546,11 @@ pub(crate) use ui::{cards, hud, inspect, …};
 
 按收益排序，每一项都应单独提交、单独验证：
 
-1. **`ui/cards.rs` 仍是 5624 行**。下一步按"抽取 → 渲染 → 交互"拆成
-   `ui/cards/{mod,draw,view,interact}.rs`，模型已经先搬走了。
+1. **`ui/cards.rs` 已 5925 行、67 个系统、8 个职能**（2026-12-09 复核；上一版记的是 5624）。
+   原计划拆成 `ui/cards/{mod,draw,view,interact}.rs` 只覆盖了"卡面"一段，
+   没覆盖商店与天赋册。现在的方案按**职能**切成六个文件，
+   清单与顺序见 `docs/33 §13.6`：先拆最独立的天赋册，跑全量测试，再拆商店，
+   卡面渲染最后（它被手牌和商店同时用到，边界最需要想清楚）。
 2. **卡牌位置状态：手牌已消费，货架未**。
    手牌侧已完成（2026-12-09 第二批，见 `docs/33 §7`）：`InHand` + `SlotIndex`
    是唯一真源，`Hand.slots` 降级为投影，增删走 `ui::cards::sync_hand_entities`。
@@ -584,6 +611,7 @@ pub(crate) use ui::{cards, hud, inspect, …};
 - [ ] 组件里有行为吗？有就搬到系统。
 - [ ] 这个组件离开某几个组件还有意义吗？没有 → `#[require]`。
 - [ ] 这个字段一旦定下就不该原地改吗？是 → `#[component(immutable)]`。
+- [ ] 这个文件能用一句**没有"和"**的话说清职责吗？说不清 → 先建新文件（§3.1）。
 
 **写者与顺序**
 
