@@ -738,6 +738,129 @@ pub struct SystemId<I: SystemInput = (), O = ()> {
 
 ---
 
+## 11. 第四轮补读：delayed commands（`ecs/delayed_commands.rs`，60 行）
+
+示例本身很短：点一下，一圈方块按到光标的距离先后闪白、再变黑。
+
+```rust
+let mut delayed = commands.delayed();
+for (entity, transform) in squares.iter() {
+    let delay = dist / 1000.0;
+    delayed.secs(delay).entity(entity).insert(Sprite::from_color(WHITE, SIZE));
+    delayed.secs(delay + 0.1).entity(entity).insert(Sprite::from_color(BLACK, SIZE));
+}
+```
+
+但 `docs/35` 第一轮只把它列进"四种稍后"的表格，没有读实现。这次读了
+`bevy_time-0.20.1/src/delayed_commands.rs` 全文（232 行），四个发现：
+
+### 11.1 它不在 `bevy_ecs`，在 `bevy_time`
+
+```rust
+// bevy_time/src/lib.rs:38（prelude 已导出）
+pub use crate::{DelayedCommandsExt, Fixed, Real, Time, Timer, TimerMode, Virtual};
+// bevy_time/src/lib.rs:88
+.add_systems(PreUpdate, check_delayed_command_queues)
+```
+
+`DelayedCommandsExt` 给 `Commands` 加 `.delayed()`。`TimePlugin` 负责注册检查系统。
+**这意味着 `delayed()` 依赖 `TimePlugin`**——headless 测试里只加 `MinimalPlugins` 而没加
+`TimePlugin` 的话，排进去的命令永远不会执行，而且不报错。
+
+### 11.2 实现是 `HashMap<Duration, CommandQueue>`
+
+```rust
+pub struct DelayedCommands<'w, 's> {
+    queues: HashMap<Duration, CommandQueue>,
+    commands: Commands<'w, 's>,
+}
+```
+
+`impl Drop` 里 `submit()`：把 `HashMap` 里每个 `(submit_at, queue)` 转成
+`DelayedCommandQueue { submit_at, queue }`，用 `spawn_batch` 生成实体。
+
+三条可直接用的推论：
+
+1. **相同 `secs` 自动合并**——`HashMap` 的键就是 `Duration`。
+2. **`delayed` 要提到循环外**，否则每条命令一个队列实体、一次 `spawn_batch`。
+3. **`DelayedCommandQueue` 是普通组件**，`Query<&DelayedCommandQueue>` 能看到队列数与到期时刻。
+   官方文档没提这个调试面。
+
+### 11.3 相对时间在提交时转成绝对时刻
+
+```rust
+fn submit(&mut self) {
+    self.commands.queue(move |world: &mut World| {
+        let time = world.resource::<Time>();
+        let elapsed = time.elapsed();
+        for queue in queues.iter_mut() {
+            queue.submit_at += elapsed;      // 相对 → 绝对
+        }
+        spawn_batch(queues).apply(world);
+    });
+}
+```
+
+所以延迟是**相对"提交那一刻"的 `Time::elapsed()`**，不是相对系统开始跑的时刻。
+中间隔着多少个 apply 点，就偏多少——正常情况可以忽略，但别在同一个系统里
+先排延迟、再指望它从"这一帧开头"算起。
+
+检查系统的判断只有一句：
+
+```rust
+if queue.submit_at <= elapsed { commands.append(&mut queue.queue); commands.entity(e).despawn(); }
+```
+
+**没有"追赶"逻辑**：一帧跨过多个到期队列时，它们都在同一帧执行，顺序是查询顺序。
+低帧率下"按距离先后"的波纹会挤在一起——示例的效果依赖帧率，这是它的隐含前提。
+
+### 11.4 `Time` 是虚拟时钟，会随暂停冻结
+
+`time_system`（`bevy_time/src/lib.rs:152`）里，默认 `Time` 由
+`Time<Virtual>` 的 `as_generic()` 填充。所以：
+
+- `time.pause()` → `Time::elapsed()` 冻结 → **延迟命令一起冻结**（通常正是想要的）；
+- 想按真实时间跑，只能自己写，源码承认这是限制：
+  *"There's currently no way to specify different clocks for different delayed commands."*
+
+### 11.5 最容易踩的坑：目标实体没了
+
+`Commands::entity(e)` 不校验实体存在（`commands/mod.rs:309`），源码注释写得很直白：
+
+> This method does not guarantee that commands queued by the returned `EntityCommands`
+> will be successful, since the entity could be despawned before they are executed.
+
+示例里方块不会死，所以看不出问题。换成"给受击单位闪白"就会：
+单位在 0.1 秒内阵亡，那条恢复黑色的命令打在一个已经不存在的实体上，**静默失败**。
+
+### 11.6 一个反直觉的好处：编号立即分配
+
+官方 trait 文档里写的，示例没演示：
+
+```rust
+let e = delayed.secs(1.0).spawn_empty().id();   // 还没生成，Entity 已经有了
+delayed.secs(2.0).entity(e).despawn();          // 1 秒后它才存在，但这里能引用
+```
+
+因为 `Commands::spawn_empty()` 会立刻向 `Entities` 预留编号，延迟的只是"写入组件"。
+这让"先排生成、后排销毁"成为可能。
+
+### 11.7 示例自身的瑕疵
+
+`cameras.single().unwrap()` —— 官方示例在讲最佳实践，自己却还在 `unwrap`。
+`single()` 在 0.20 返回 `Result`，正确写法是 `Single<(&Camera, &GlobalTransform)>`
+写进签名，或者至少 `let Ok(..) else { return }`。**读示例只学它想教的那件事，别整段抄。**
+
+### 11.8 结论：`delayed()` 的窗口比看上去窄
+
+它只适合「**到点必发生、中途不会被改写**」的离散状态切换。
+任何"可以被新事件覆盖"的状态（`Toast` 的 ttl）、任何"要每帧插值"的动画
+（`Flash` / `Spark`），都必须留在 `Timer` / ttl 字段里。
+
+判断与项目对照写在 `docs/33 §10`，这里只留源码事实。
+
+---
+
 ## 附：源码副本
 
 `.bevy-examples/` 下 106 个文件（第一轮 54、第二轮 52），按 `目录_文件名.rs` 命名

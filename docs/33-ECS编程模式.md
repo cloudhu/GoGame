@@ -620,3 +620,112 @@ fn evaluate_callbacks(query: Query<(Entity, &Callback), With<Triggered>>, mut co
 
 **全仓用量：`SystemId` / `register_system` / `run_system` 各 0 处。** 这个 0 是合理的 0，
 不是欠账，别写进整改批次。
+
+---
+
+## 10. 补记（2026-12-09）：delayed commands —— 唯一一种"真的会忘掉"的写法
+
+`examples/ecs/delayed_commands.rs`（60 行）：点一下，一圈方块按距离先后闪白再变黑。
+
+```rust
+let mut delayed = commands.delayed();          // 注意：提到循环外
+for (entity, transform) in squares.iter() {
+    let delay = dist / 1000.0;
+    delayed.secs(delay).entity(entity).insert(Sprite::from_color(WHITE, SIZE));
+    delayed.secs(delay + 0.1).entity(entity).insert(Sprite::from_color(BLACK, SIZE));
+}
+```
+
+### 它在哪：不在 `bevy_ecs`，在 `bevy_time`
+
+```rust
+// bevy_time-0.20.1/src/delayed_commands.rs
+pub trait DelayedCommandsExt<'w> { fn delayed(&mut self) -> DelayedCommands<'w, '_>; }
+```
+
+`DelayedCommandsExt` 已进 prelude，`TimePlugin` 已把 `check_delayed_command_queues`
+挂在 **`PreUpdate`**。所以它"能用"，但**不在 ECS 核心**——这一点决定了它所有的限制。
+
+### 实现决定用法：`HashMap<Duration, CommandQueue>`
+
+```rust
+pub struct DelayedCommands<'w, 's> {
+    queues: HashMap<Duration, CommandQueue>,   // 按延迟去重
+    commands: Commands<'w, 's>,
+}
+```
+
+三条推论，都是写代码时直接可用的：
+
+1. **`delayed` 必须提到循环外**。放循环里就是每条命令一个 `CommandQueue`、
+   一次 `spawn_batch`、一个 `DelayedCommandQueue` 实体。示例把它写在外面不是随手。
+2. **相同 `secs` 自动合并**。`delayed.secs(0.5).spawn(A)` 与 `delayed.secs(0.5).spawn(B)`
+   进同一个队列、同一个实体。
+3. **`DelayedCommandQueue` 是普通组件**。`Query<&DelayedCommandQueue>` 就能看到
+   "现在有几个队列在等、各自何时到期"——一个免费的调试面，官方没宣传。
+
+### 四条必须知道的事实
+
+1. **计时基准是 `Time::elapsed()`，不是 `Time<Real>`**。`time_system` 在 `First` 里把
+   `Time<Virtual>` 泛化给默认 `Time`，所以**暂停虚拟时钟 → 延迟命令一起冻结**。
+   这通常正是想要的（暂停时动画也停），但意味着**不能拿它做"真实 N 秒后"的事**。
+   源码自己承认：*"There's currently no way to specify different clocks for different
+   delayed commands — this is a limitation."*
+2. **目标实体被 despawn，命令静默失败**。`commands.entity(e)` 不校验存在性
+   （源码注释：*"does not guarantee that commands queued ... will be successful,
+   since the entity could be despawned before they are executed"*）。
+   闪白目标在 0.1 秒内死了，那两条 `insert` 就白写了，而且不报错。
+3. **拿不到结果，也不能取消**。没有句柄、没有 `Cancel`、没有进度。
+   想"重新计时"只能再排一条，旧的照样执行。
+4. **`Entity` 编号立即分配**。这是官方文档里一个反直觉的好处：
+
+   ```rust
+   let e = delayed.secs(1.0).spawn_empty().id();  // 还没生成，编号已经有了
+   delayed.secs(2.0).entity(e).despawn();         // 1 秒后它才存在，但这里能引用
+   ```
+
+### 核心判据：它只适合"到点必发生、中途不会被改写"的事
+
+这是本节最该记住的一句。判断标准不是"要不要等"，而是：
+
+> **这件事一旦排上，中间会不会有别的逻辑来改主意？**
+
+会 → **不能用 `delayed()`**，因为它不可取消。用 `Timer` 或 ttl 字段（可重置）。
+
+用本项目的两个真实例子对照：
+
+| | `Toast.ttl`（`ui/cards.rs:168`） | 该用 `delayed()` 吗 |
+|---|---|---|
+| 形式 | 每帧 `ttl -= delta`，`<= 0` 就清空 | 看起来一模一样 |
+| 关键差别 | 新提示来了会 `ttl = 2.6` **重置** | **不能**——旧延迟命令仍会把新提示清掉 |
+| 结论 | 保持 ttl 字段 | 用 `Timer` 都不行，必须可重置 |
+
+| | `Flash` / `Spark`（`systems/vfx.rs:415/430`） | 该用 `delayed()` 吗 |
+|---|---|---|
+| 形式 | `age` / `life` 逐帧插值缩放、位移 | 不是离散切换 |
+| 结论 | 必须逐帧 tick | **不能**，`delayed()` 没有"每帧"这一说 |
+
+**所以 `delayed()` 的窗口很窄**：一次性、无中间表现、不可被覆盖的**离散状态切换**。
+典型就是示例本身做的事——闪一下，0.1 秒后变回来。
+
+### 四种"稍后"，别用错
+
+| 写法 | 何时生效 | 能取消吗 | 能查进度吗 | 适合 |
+|---|---|---|---|---|
+| `commands.spawn/insert` | 本系统之后的 apply 点 | 否 | — | 绝大多数 |
+| `commands.delayed().secs(t)` | `PreUpdate` 检查，虚拟时钟 | **否** | 只能查队列 | 到点必发生的离散切换 |
+| `Timer` + `run_if` | 每帧 tick | 是（重置/丢弃） | 是 | 有进度、会改主意、要插值 |
+| `trigger` / `Message` | 同帧 | — | — | 不是延迟，别混 |
+
+### 本项目的判断：0 处，且短期内不该增加
+
+- **4 处自动流程 Timer**（`main.rs:226`、`route.rs:692`、`state.rs:577`、`menu.rs:966`）
+  都要改时长、要循环、要查进度——`route.rs` 还在 `reset()` 复用。换成 `delayed()` 全是退化。
+- **`Flash` / `Spark`** 逐帧插值，本质不是延迟。
+- **`Toast`** 可被新提示覆盖，`delayed()` 不可取消，正好是反例。
+
+**什么时候该用**：做"演出一段"的时候——爆炸后 0.2 秒震屏、0.5 秒出飘字、
+1.2 秒切镜头。这些一旦排上就不会被改写，`delayed()` 比手搓 Timer 表干净得多。
+
+**全仓用量：`commands.delayed` 0 处。** 同样是合理的 0。但这一条与 §9 不同：
+`delayed()` 的 0 是**因为项目还没有演出层**，等做剧本时会真的用到。
