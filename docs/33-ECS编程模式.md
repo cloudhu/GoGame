@@ -1263,10 +1263,11 @@ cargo tree -p tog-game --depth 1   # 看新增了多少个直接依赖
 - 有平台差异的（音频后端、手柄、网络、文件对话框）；
 - 纯调试工具（`bevy-inspector-egui` 这类，不进生产逻辑）。
 
-### 14.4 本项目实证：0 个第三方插件
+### 14.4 本项目实证：1 个第三方插件
 
-`tog-game` 的直接依赖只有三个：`bevy` / `tog-core` / `tog-config`（外加 `anyhow`）。
-不是刻意拒绝生态，是逐个对过之后**确实没有该用的**：
+`tog-game` 的直接依赖是 `bevy` / `tog-core` / `tog-config` / `anyhow`，
+外加一个**可选**的 `bevy-inspector-egui`（见 §15）。
+逐个对过之后，只有它该用：
 
 | 能力 | 现状 | 该不该换插件 | 理由 |
 |---|---|---|---|
@@ -1276,14 +1277,16 @@ cargo tree -p tog-game --depth 1   # 看新增了多少个直接依赖
 | 存档 | 自写（`state.rs` 的 `file.save`） | 不该 | 存的是规则层 `Session`，`bevy_save` 存的是 ECS 世界，对不上 |
 | 音频 | Bevy 内置 `AudioPlayer` | 不该 | 只有 20 来个音效，`bevy_kira_audio` 的动态混音用不上 |
 | 补间动画 | 自写（`systems/vfx.rs`） | **待评估** | 这是唯一一个"通用算法内核 + 本作只用到基础曲线"的地方 |
-| 调试面板 | 日志 + 环境变量开关 | **值得引入** | `bevy-inspector-egui` 0.20 可用；现在调一个数值要改 RON 重启 |
+| 调试面板 | **`bevy-inspector-egui` 0.38（2026-12-09 接入）** | **已用** | 通用到没有本作特征；自己写一个世界树浏览器的成本远高于接入。见 §15 |
 
-两条结论：
+三条结论：
 
 1. **"0 个插件"不是勋章，是这次盘点的结果。** 下一次加功能要重新问一遍，
-   不能拿"我们一直不用插件"当理由。
-2. **`vfx.rs` 和调试面板是明确的两个候选。** 前者要算一笔账
-   （`bevy_tweening` 的依赖代价 vs 1783 行里补间占多少），后者几乎无脑该上。
+   不能拿"我们一直不用插件"当理由——这条原则生效的第一件事就是把它变成 1。
+2. **越通用的东西越该用插件，越像"你的规则"的越该自己写。** 调试面板是
+   纯度最高的通用件：它读的是 `Reflect`，不认识 `Shop` 也不认识 `Pilot`。
+3. **`vfx.rs` 的补间仍是唯一待算的账。** 要量的是 1783 行里补间占多少，
+   以及 `bevy_tweening` 会往依赖树里加多少。
 
 ### 14.5 验收面
 
@@ -1292,4 +1295,180 @@ cargo tree -p tog-game --depth 1   # 看新增了多少个直接依赖
 - 插件的版本号写进 `Cargo.toml` 时带注释：为什么选它、它锁的是哪个 Bevy；
 - 每引入一个插件，在 `docs/32 §9` 记一条"它替代了哪段自写代码"——
   否则半年后没人知道这东西为什么在依赖里。
+
+---
+
+## 15. 调试面板：一次插件接入的完整实录
+
+§14 定了"先找插件再写代码"，这一节是它第一次落地的全过程——
+包括**三个靠读文档发现不了的坑**。它们的共同点是：症状都指向别处。
+
+### 15.1 选型：四个门槛都过了才动手
+
+| 看什么 | `bevy-inspector-egui` | 判定 |
+|---|---|---|
+| 最近发布 | 0.38.0，2026-10-17（两个月前） | 过 |
+| 下载量 | 167 万 | 过 |
+| 锁的 Bevy | `bevy ^0.20.0`，项目是 0.20.1 | 过 |
+| 重复依赖 | `cargo tree -d` 无第二份 `bevy` | 过 |
+
+版本号与 Bevy **不同步**，这是它的一个陷阱：`0.38 → bevy 0.20`、
+`0.37 → 0.19`、`0.36 → 0.18`。升级 Bevy 时必须回头查这张表，
+不能看"0.38 比 0.20 大，应该更新"。
+
+代价：38 个 crate。首次 `cargo build --features inspector` 9 分 53 秒
+（大部分是 bevy 自己因 feature 变化重编），之后增量 33–55 秒。
+
+### 15.2 坑一：`default-features = false` 会连带关掉两个必需开关
+
+`bevy-inspector-egui` 这样引 `bevy_egui`：
+
+```toml
+[dependencies.bevy_egui]
+version = "0.43.0"
+default-features = false
+```
+
+而 `bevy_egui` 的 default 里有 **`picking`** 和 **`default_fonts`**。
+两个都不开，症状分别指向两个完全不同的地方：
+
+| 缺的 feature | 症状 | 会误判成什么 |
+|---|---|---|
+| `picking` | 点面板上的 `+` 调数值，棋盘上同时布了一张卡 | picking 的 bug、egui 与 3D 的层级问题 |
+| `default_fonts` | 面板里一个字形都没有，全是方框 | 字体没加载、系统缺字体 |
+
+`picking` 那条尤其阴——`EguiContextSettings.capture_pointer_input` 默认
+就是 `true`，看起来"应该已经生效"，但**整个字段被
+`#[cfg(feature = "picking")]` 包着**，feature 不开时那个字段根本不存在。
+
+修法：把 `bevy_egui` 提成直接依赖，只为开这两个开关。
+
+```toml
+bevy_egui = { version = "0.43", optional = true, default-features = false,
+              features = ["picking", "default_fonts"] }
+```
+
+**判据**：引入一个"套娃"插件时，先读它 `Cargo.toml` 里对下游的
+`default-features` 声明，再读下游自己的 default 列表。两级都要看。
+
+### 15.3 坑二：`ResourceInspectorPlugin` 的窗口尺寸是写死的
+
+`quick::ResourceInspectorPlugin` 一行就能出一个资源面板，但它的窗口是：
+
+```rust
+egui::Window::new(pretty_type_name::<T>())
+    .default_size((0., 0.))   // ← 按内容收缩
+```
+
+实测结果是 `Stamina` 的四行被挤成看不清的窄条，标题截断成 `St...`。
+**一个看不见数字的数值面板等于没有**，而 0.38 没有 builder 能改这个值。
+
+它自己的 README 说得很清楚："The quick plugins are meant for simple use
+cases. If you want to customize it, it's actually very easy to copy the
+implementation and tweak it."
+
+于是插件在这里降级成 **widget 层**：`bevy_inspector::ui_for_resource::<T>`
+负责把 `Reflect` 资源画成控件，窗口与布局归自己。
+
+**判据**：`quick::` 下的插件是"能跑就行"的样板，不是 API。
+需要控制布局时，用它的函数层（`ui_for_world` / `ui_for_resource`），
+不要试图给 `quick` 打补丁。
+
+### 15.4 坑三：egui 与 `bevy_text` 是两套字体栈
+
+`system_font_discovery` 让 Bevy 的文字找到了 `Microsoft YaHei`，
+但面板标题 `调参` 依然是 `口口`。
+
+原因：egui 有自己的字体系统，与 `bevy_text` 完全不共享。
+`default_fonts` 只覆盖拉丁字母与 emoji——那是 egui 自带字体的覆盖面，
+不是"系统里有什么就能用什么"。
+
+修法：在第一次 pass 之前，从系统字体目录读一份塞给 egui。
+
+```rust
+let mut fonts = egui::FontDefinitions::default();
+fonts.font_data.insert("cjk".into(),
+    Arc::new(egui::FontData::from_owned(std::fs::read("C:/Windows/Fonts/msyh.ttc")?)));
+// 追加到**末尾**：拉丁字母仍用 egui 自带字体（字形更规整），缺字才落到雅黑。
+fonts.families.entry(egui::FontFamily::Proportional).or_default().push("cjk".into());
+ctx.set_fonts(fonts);
+```
+
+三个细节：
+
+- **`set_fonts` 会重建整张字形图集**，必须只调一次。用 `Local<bool>` 把
+  "只做一次"写进类型，而不是 `Res`。
+- **时机在 `PreUpdate`**，因为 `EguiPrimaryContextPass` 排在 `Update` 之后。
+- **`FontData` 有 `index: u32` 字段**，所以 `.ttc`（字体集合）能用，
+  `msyh.ttc` 取 index 0 就是 Regular。
+
+### 15.5 指针：为什么"点面板不会误触棋盘"
+
+这一条是读源码确认的，不是试出来的。
+
+`bevy_egui` 在 `PostUpdate` 跑 `capture_pointer_input_system`：
+当 `egui_wants_pointer_input()` 为真时，它往 `PointerHits` 写一条
+**指向 egui 相机实体自己**的命中，`depth = 0.0`。
+
+```rust
+output.write(PointerHits::new(
+    *pointer,
+    Vec::from([(entity, HitData::new(entity, 0.0, None, None))]),
+    camera.order as f32 + **picking_order,
+));
+```
+
+棋盘格子的命中 depth 是射线距离（正数），所以 `0.0` 永远排在最前，
+而 `PointerClick` 只发给最前面那个。于是点击落在 egui 上。
+
+两件事要知道：
+
+- `EguiContext` 用 `#[require(EguiContextSettings)]` 自动带上设置，
+  默认 `capture_pointer_input: true`——**前提是 `picking` feature 开着**（见 15.2）。
+- `PointerOver` / `PointerOut` 是**广播**给所有命中实体的，不受 depth 影响。
+  所以鼠标划过面板时，被它挡住的格子仍可能触发 hover 高亮。
+  这是视觉噪音，不是逻辑错误——但排查"面板挡住的地方为什么还在亮"时要知道。
+
+### 15.6 能看什么、不能看什么
+
+| 能 | 不能 |
+|---|---|
+| 所有实体与它们的组件名 | 未派生 `Reflect` 的组件的**字段值** |
+| 所有资源的名字 | 未派生 `Reflect` 的资源的**字段值** |
+| `Stamina` 四个字段，可改 | `Shop` / `Roster` / `Session` |
+| `Time<Virtual>.relative_speed`（手写滑块） | 规则层的 `Run` / `GodEntry` |
+
+第二列不是"还没做"，是**不该做**：
+
+`Shop` 要能反射，就得让 `ShopTable` / `PityStreak` / `Card` 一起派生；
+`Roster` 更直接——它嵌着 `tog_core` 的 `GodEntry`，而规则层的零依赖是硬约束
+（`docs/32`）。为了一个调试窗口破这条线，代价远大于收益。
+
+**判据：工具不该改变被它观察的东西。** 一个资源如果为了能被面板显示
+而要拆结构，那它就不该被面板显示。
+
+### 15.7 用法
+
+```text
+cargo run --features inspector                          # 进游戏后按 F1
+TOG_INSPECTOR=1 cargo run --features inspector          # 启动即展开（截图用）
+cargo run                                               # 不带面板，按 F1 无反应
+```
+
+不带 feature 时按 F1 什么都不会发生——`toggle_inspector` 根本没注册。
+若设了 `TOG_INSPECTOR` 却没编译，启动时会打一行明确提示，
+而不是静默什么都不做。
+
+`run_if(is_open)` 控制的是**系统跑不跑**，不是"画一个隐藏的窗口"：
+`WorldInspectorPlugin` 每帧遍历全部实体并生成 widget 树，
+实体上千时这笔开销不该在收起状态下付。
+
+### 15.8 验收面
+
+- `cargo check -p tog-game` 与 `cargo check -p tog-game --features inspector`
+  **两条都要过**（前者钉住"没编译面板时不留 dead_code 警告"）；
+- `cargo clippy --features inspector -- -D warnings` 零 error；
+- 实机截图：面板标题与标签必须是中文而不是方框；
+- 面板打开时跑一局自动战斗，日志里不能出现 panic 或渲染错误；
+- 引入任何插件后，`cargo tree -d` 必须仍然为空。
 

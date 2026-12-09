@@ -169,7 +169,18 @@ impl Shop {
 }
 
 /// 体力：回合内的行动资源。
-#[derive(Resource)]
+///
+/// # 为什么它派生了 `Reflect`，而 `Shop` / `Roster` 没有
+///
+/// 调试面板（`delegates/inspector.rs`）要能直接改体力——它是整备页最常调的
+/// 旋钮，而"改一个数就得改 RON 重启"把反馈周期拉到了分钟级。
+///
+/// 四个字段全是 `u32`，加 `Reflect` 是零成本。`Shop` 要能反射就得让
+/// `ShopTable` / `PityStreak` / `Card` 跟着派生，`Roster` 更是直接嵌着
+/// `tog_core` 的 `GodEntry`——而规则层的零依赖是硬约束（`docs/32`）。
+/// **不为一个调试窗口去改数据模型**，这是那条边界的具体应用。
+#[derive(Resource, Reflect)]
+#[reflect(Resource)]
 pub struct Stamina {
     /// 当前值。
     pub current: u32,

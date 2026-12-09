@@ -13,3 +13,4 @@ pub(crate) mod board_input;
 pub(crate) mod esc;
 pub(crate) mod flags;
 pub(crate) mod input_sim;
+pub(crate) mod inspector;

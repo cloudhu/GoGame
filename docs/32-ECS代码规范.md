@@ -124,7 +124,8 @@ crates/tog-game/src/
     ├── board_input.rs       数字键 1–6 选神
     ├── input_sim.rs         键鼠与自动演示的注入
     ├── esc.rs               ESC 键
-    └── flags.rs             环境变量开关
+    ├── flags.rs             环境变量开关
+    └── inspector.rs         调试面板（F1，`--features inspector`）
 ```
 
 ### 3.1 文件边界：一个文件一个功能
@@ -561,6 +562,23 @@ pub(crate) use ui::{cards, hud, inspect, …};
 ---
 
 ## 9. 债务与下一步
+
+### 9.1 已接入的第三方依赖
+
+`docs/33 §14` 要求每引入一个插件就记一条"它替代了哪段自写代码"。
+目前只有一条：
+
+| 依赖 | 版本 | 特性门控 | 替代了什么 | 记录 |
+|---|---|---|---|---|
+| `bevy-inspector-egui` | 0.38 | `inspector`（默认关） | 没有替代——它是新能力。在此之前"场上有哪些实体、某资源的值是多少"只能靠 `println!` + 重启 | `docs/33 §15` |
+
+它同时带进 `bevy_egui` 0.43（直接依赖，只为开 `picking` / `default_fonts`）。
+两者都是 `optional`，不带 `--features inspector` 时不进编译、不进二进制。
+
+**没有 `bevy` 的第二份副本**（`cargo tree -d` 为空）——这是每次引入插件
+都必须过的那道门。
+
+### 9.2 债务清单
 
 按收益排序，每一项都应单独提交、单独验证：
 

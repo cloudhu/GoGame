@@ -39,7 +39,7 @@ mod resources;
 mod systems;
 mod ui;
 
-pub(crate) use delegates::{esc, flags, input_sim};
+pub(crate) use delegates::{esc, flags, input_sim, inspector};
 pub(crate) use resources::board;
 pub(crate) use resources::enemy as enemy_preview;
 pub(crate) use systems::{
@@ -201,6 +201,13 @@ fn main() -> AppExit {
         // 用来把"双击 / 拖拽出牌"跑成一条可复现的日志。
         input_sim::InputSimPlugin,
         DevCapturePlugin,
+        // 调试面板（F1）。只在 `--features inspector` 时真正挂载；
+        // 没编译时它是个空壳，不注册任何系统。
+        //
+        // 排在最后：它要 `EguiPlugin`，而 egui 需要一个已经存在的相机
+        // 来挂 `PrimaryEguiContext`。相机的 `Startup` 在 `setup_camera`，
+        // 与插件注册顺序无关——放在这里只是为了读起来"它是最后加的那层"。
+        inspector::InspectorPlugin,
     ))
     .add_systems(Startup, setup_camera)
     .run()

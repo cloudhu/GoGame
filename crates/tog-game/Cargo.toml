@@ -23,8 +23,50 @@ bevy = { version = "0.20.1", features = [
 ] }
 tog-core = { path = "../tog-core" }
 tog-config = { path = "../tog-config" }
+# 开发期可视化调试面板（F1 开合）。**可选依赖，默认不编译**。
+#
+# 为什么不进 default：egui 是独立的一整棵依赖树（egui + bevy_egui +
+# 若干平台适配 crate），而它只在"调一个数值"时用得上。放进 default 的
+# 代价是**每一次** `cargo check` / `clippy` / `test` 都要多编译几十个 crate，
+# 而这个仓库每轮改动都在跑那三条命令。
+#
+# 用法：`cargo run --features inspector`，进游戏后按 F1。
+# 没开这个特性时按 F1 不会有任何反应，也不会报错（见 `delegates/inspector.rs`）。
+#
+# 版本对应：0.38 锁 `bevy ^0.20`，与项目的 0.20.1 同代。
+# 升 Bevy 时**先查这张表**（`bevy-inspector-egui` 的版本号与 Bevy 不同步）：
+#   0.38 → bevy 0.20 · 0.37 → 0.19 · 0.36 → 0.18
+#
+# 裁掉的两个 default feature：
+# - `documentation`：给 bevy_reflect 开文档字符串支持，面板里能看到类型的
+#   doc comment。代价是 bevy_reflect 全量重编译，而本项目的组件注释都在源码里，
+#   不需要在面板里读。
+# - `egui_clipboard`：面板里复制文本用。没人会从世界面板往外复制。
+bevy-inspector-egui = { version = "0.38", optional = true, default-features = false, features = [
+    "bevy",
+] }
+# `bevy-inspector-egui` 用 `default-features = false` 引 bevy_egui，于是下面两个
+# **必需**的 feature 都没开。不补的话症状很难归因：
+#
+# - `picking`：不开则 egui **不吞指针**（`capture_pointer_input` 默认 true 但
+#   整个字段被 cfg 掉了）。表现为"点面板上的 +，棋盘上也布了一张卡"——
+#   看起来像 picking 的 bug，其实是 feature 没开。
+# - `default_fonts`：不开则 egui 一个字形都没有，面板里全是方框。
+#
+# 所以这里把 bevy_egui 提成直接依赖，只为开这两个开关。
+bevy_egui = { version = "0.43", optional = true, default-features = false, features = [
+    "picking",
+    "default_fonts",
+] }
 # 入口层错误用 anyhow 补上下文并决定退出码；库层（tog-core / tog-config）不用它。
 anyhow = "1.0.105"
+
+[features]
+default = []
+# 调试面板。开了才有 F1，不开时按 F1 什么都不会发生（也不会报错）。
+# 它只挂插件、不改任何规则数据——所以"开着的构建"和"关着的构建"
+# 跑的是同一局游戏，唯一的区别是屏幕上多一个窗口。
+inspector = ["dep:bevy-inspector-egui", "dep:bevy_egui"]
 
 [lints.rust]
 unsafe_code = "forbid"
