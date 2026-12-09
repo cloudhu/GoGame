@@ -517,3 +517,106 @@ pub struct Shop {
    修它不需要动数据归属，是性价比最高的一批。
 
 整改批次见 `docs/32 §9` 的路线表。**判据立在这里，落地记在那里**，两处不要各写一份。
+
+---
+
+## 9. 补记（2026-12-09）：callbacks —— 把系统存进组件
+
+`examples/ecs/callbacks.rs`（85 行）讲的是另一件事，和判据 6 的观察者不是一回事：
+
+> 把一段逻辑注册成 `SystemId`，塞进组件，需要时自己手动跑。
+
+```rust
+#[derive(Component)]
+struct Callback {
+    system_id: SystemId<(), ()>,
+}
+
+fn setup(mut commands: Commands) {
+    // 每个实体可以挂完全不同的逻辑——这就是它和观察者的根本差别
+    let a = commands.register_system(|| println!("甲"));
+    let b = commands.register_system(|q: Query<&Callback>| println!("{} 个", q.iter().len()));
+    commands.spawn(Callback { system_id: a });
+    commands.spawn(Callback { system_id: b });
+}
+
+fn run_callbacks(mut commands: Commands, query: Query<&Callback>) {
+    for cb in query.iter() { commands.run_system(cb.system_id); }
+}
+```
+
+### 三条路，按"要不要复用"选
+
+| 写法 | 要不要注册 | 什么时候用 |
+|---|---|---|
+| `world.run_system_once(f)` | 不用 | 跑一次就完，没有"以后还要再跑" |
+| `commands.run_system_cached(f)` | 自动，但**只收 ZST** | 同一段逻辑反复跑，不捕获环境 |
+| `commands.register_system(f)` → `SystemId` 存组件 | 手动 | **每个实体挂不同的逻辑**（唯一非它不可的场合） |
+
+### 四条必须知道的事实
+
+1. **`SystemId` 就是一个 `Entity` 的包装**（`SystemId::entity()` 拿得出来）。
+   所以"一次性系统"本身活在 World 里，**不会自动回收**——要么 `unregister_system`，
+   要么它就跟着 World 活到进程结束。挂一堆回调用完不注销，是慢性泄漏。
+2. **`commands.run_system` 没有返回值**。命令是延迟执行的，输出拿不到；
+   要输出只能用 `World::run_system`。失败处理也不对等：`Commands` 版**固定打 warn**
+   （源码 `handle_error_with(warn)`），`World` 版返回 `Result<O, RegisteredSystemError>`。
+3. **`run_system_cached` 只接受零尺寸系统**。捕获环境的闭包进不去，
+   要传值请用 `run_system_cached_with`。
+4. **独占、单线程**。跑慢系统会直接卡住整条调度链，官方原话是
+   *"Running slow systems can become a bottleneck."*
+
+### 和观察者的分工
+
+| | `On<E>` 观察者 | `SystemId` 回调 |
+|---|---|---|
+| 谁触发 | 框架，事件一发生就触发 | 你自己，在任意系统里手动调 |
+| 逻辑能不能因实体而异 | 不能（同一事件类型一套逻辑） | **能，每个实体挂不同的** |
+| 能不能带参数 | 事件本身带 | `run_system_with(input)` 可带任意 `Send` 值 |
+| 开销 | 低（按事件类型索引） | 高（注册 + 独占调度） |
+| 适合 | 反应式：「牌变成英雄牌就建卡面」 | 剧本式：「这一步演什么由数据决定」 |
+
+官方在示例末尾自己写了一句（第 79–80 行）：
+
+> In many cases, you might want to use an observer to detect when a callback should run,
+> triggering the callback in response to some entity-event!
+
+也就是说：**观察者是首选，callbacks 是它的下位替代**——只有当"逻辑本身是数据"时才升级。
+
+### 一个示例本身的坑，别照抄
+
+`callbacks.rs` 的 `run_callbacks` **每帧遍历所有 Callback 全跑一遍**。而它的文件头注释写着
+*"works well for ... one-off ... that don't need to run every frame"*——示例为了短，省掉了触发条件。
+
+正确的形状在 `ecs/one_shot_systems.rs`：多一个 `Triggered` 标记组件，
+只跑带标记的，跑完 `remove::<Triggered>()`。
+
+```rust
+// one_shot_systems.rs 的写法
+fn evaluate_callbacks(query: Query<(Entity, &Callback), With<Triggered>>, mut commands: Commands) {
+    for (entity, cb) in query.iter() {
+        commands.run_system(cb.0);
+        commands.entity(entity).remove::<Triggered>();
+    }
+}
+```
+
+「该不该跑」由组件表达，「跑什么」由 `SystemId` 表达——这才是地道形态。
+
+### 本项目的判断：现在不用
+
+三条理由：
+
+1. **卡牌效果是 `EffectKind` 枚举**（`components/card.rs:301`），`match` 分支执行。
+   它是数据驱动，但**不是可执行数据**。真要做"数据即逻辑"，该引入的是效果 DSL，
+   不是 `SystemId`——后者会把玩法逻辑从可审查的 `match` 搬进不可 grep 的注册表。
+2. **50 处观察者已经覆盖了"发生了就反应"**，没有一处需要"每个实体挂不同函数"。
+3. **6 处 `just_finished()` 的 Timer**（`main.rs:226`、`route.rs:692`、`state.rs:577`、
+   `menu.rs:966`）是"到点执行"，`Timer` + `run_if` 比注册系统清楚得多，
+   而且它们本来就要每帧 tick。
+
+**什么时候该回头用它**：做过场动画或剧本。一段演出 = 一串步骤，每步做什么由**剧情表**决定，
+不由代码分支决定。那时 `Callback` + `Triggered` 才是对的形状——而现在项目里没有剧本系统。
+
+**全仓用量：`SystemId` / `register_system` / `run_system` 各 0 处。** 这个 0 是合理的 0，
+不是欠账，别写进整改批次。

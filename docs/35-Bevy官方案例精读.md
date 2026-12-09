@@ -649,6 +649,95 @@ fn extract(b: Extract<Query<(RenderEntity, &B)>>, mut cmds: Commands) { ... }
 
 ---
 
+## 10. 第三轮补读：callbacks 与 one-shot 系统（两个示例对照读）
+
+`ecs/callbacks.rs`（85 行）与 `ecs/one_shot_systems.rs`（111 行）讲同一个机制的两面：
+**把系统注册成 `SystemId`，之后手动触发。** 两个必须对照读，因为前者故意省掉了触发条件。
+
+### 10.1 机制：`SystemId` 是 `Entity` 的包装
+
+源码 `bevy_ecs/src/system/system_registry.rs:236`：
+
+```rust
+pub struct SystemId<I: SystemInput = (), O = ()> {
+    pub(crate) entity: Entity,
+    pub(crate) marker: PhantomData<fn(I) -> O>,
+}
+```
+
+它自带 `entity()` 与 `from_entity()` 两个方向。这一点决定了三件事：
+
+1. 一次性系统**活在 World 里**，有实体编号、可以挂 `Name`；
+2. 它**不会因为没人引用就消失**，要么显式 `unregister_system`，要么活到 World 结束；
+3. `SystemId` 是 `Copy`（手写 impl，绕过 `I`/`O` 的 trait bound），塞进组件不用 `Clone`。
+
+### 10.2 四种调用方式，差别全在"能不能拿到结果"
+
+| 方式 | 注册 | 返回 | 失败行为 |
+|---|---|---|---|
+| `world.run_system_once(f)` | 不用 | `Result<O, RunSystemError>` | 返回错误 |
+| `world.register_system(f)` → `world.run_system(id)` | 手动 | `Result<O, RegisteredSystemError>` | 返回错误，可重试 |
+| `commands.run_system_cached(f)` | 自动（**仅 ZST**） | `()` | **固定 warn** |
+| `commands.register_system(f)` → `commands.run_system(id)` | 手动 | `()` | **固定 warn** |
+
+`Commands` 版为什么拿不到输出？源码注释写得很直白：
+
+> There is no way to get the output of a system when run as a command, because the
+> execution of the system happens later.
+
+失败处理也不对等——`Commands::run_system` 内部是
+`self.queue(command::run_system(id).handle_error_with(warn))`，**写死 warn**。
+所以「注册了但 ID 失效」这类错误在 `Commands` 路径上永远不会中断，只会刷一行警告。
+要可恢复，只能在 `World` 上跑。
+
+`RegisteredSystemError` 七个变体（`system_registry.rs:842`）：
+`SystemIdNotRegistered` / `SystemNotCached` / `MissingRegisteredSystemComponent` /
+`SelfRemove` / `Skipped`（参数校验没过，**官方说不算错误**）/ `Failed(BevyError)` /
+`IncorrectType` / `SystemMissing`（上次跑 panic 了，系统没还回去）。
+
+### 10.3 `run_system_cached` 的 ZST 限制
+
+> This method only accepts ZST (zero-sized) systems to guarantee that any two systems of
+> the same type must be equal.
+
+捕获环境的闭包不是 ZST，进不去；函数指针也不行。要传值走 `run_system_cached_with`。
+这个限制来自实现：缓存键是 `TypeId`，只有类型相同才能保证"同一个系统"。
+
+### 10.4 两个示例的差别，就是"该不该跑"的表达
+
+| | `callbacks.rs` | `one_shot_systems.rs` |
+|---|---|---|
+| 触发 | `run_callbacks` 每帧遍历**全部** Callback | 按键插 `Triggered`，只跑带标记的 |
+| 跑完 | 不清 | `remove::<Triggered>()` |
+| 文件头说 | "one-off ... don't need to run every frame" | "run once when triggered" |
+
+`callbacks.rs` 的正文与它自己的注释矛盾——为了 85 行内讲完机制，省了触发条件。
+**读示例要读注释，别只抄正文。**
+
+`one_shot_systems.rs` 里还有一个值得记的细节：
+
+```rust
+.add_systems(Startup, (
+    setup_ui,
+    setup_with_commands,
+    setup_with_world.after(setup_ui),   // 它在 world 里直接跑了一次，必须在 setup_ui 之后
+))
+```
+
+在 `&mut World` 里跑系统，等于**跳出调度器**：`after` 管不到它，
+必须自己写 `.after()` 或者靠显式顺序。这是"用 exclusive 换能力"的代价。
+
+### 10.5 与本项目的关系
+
+`SystemId` / `register_system` / `run_system` 全仓 **0 处**，且这个 0 是对的：
+卡牌效果走 `EffectKind` 枚举 + `match`，观察者覆盖了全部"发生了就反应"。
+判断与理由写在 `docs/33 §9`，不在这里重复。
+
+一句话结论：**这是"剧本系统"的工具，不是"游戏逻辑"的工具。**
+等到要写「第 3 波结束后演一段过场，第 5 步放一个 Boss」时再回来读这两个示例。
+
+---
+
 ## 附：源码副本
 
 `.bevy-examples/` 下 106 个文件（第一轮 54、第二轮 52），按 `目录_文件名.rs` 命名
