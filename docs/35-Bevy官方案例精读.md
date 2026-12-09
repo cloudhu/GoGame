@@ -95,7 +95,7 @@
 | `ecs/system_closure.rs` | 47 | 扫过。闭包系统 |
 | `ecs/system_piping.rs` | 77 | 扫过。`.pipe()` 串联，与失败分级有关 |
 | `app/thread_pool_resources.rs` | 12 | api§12 一行：`TaskPoolOptions` 线程数 |
-| `showcase/game_menu.rs` | 785 | 扫过 `States`/`DespawnOnExit`/`OnEnter`，没成文；**UI 状态机的好样本** |
+| `showcase/game_menu.rs` | 785 | **已成文**：`docs/33 §17`（一屏 = 一个状态；`DespawnOnExit`；UI 节点默认可拾取的源码证据） |
 | `showcase/loading_screen.rs` | 305 | 扫过。`AssetServer` 进度 + 状态切换 |
 | `usage/character_creation.rs` | 876 | 扫过。876 行的 UI 状态机大样本 |
 | `usage/context_menu.rs` | 182 | 扫过。右键菜单 = picking + UI |
@@ -119,7 +119,7 @@
 | 优先 | 目录 | 为什么 | 建议 |
 |---|---|---|---|
 | **1** | `ui/` 里的 `ui_transform` `ui_drag_and_drop` `layout/flex_layout` `layout/grid` | 卡面版式与拖拽命中区；`ui_transform` 是 0.20 新的 UI 变换 | **下一轮读这 4 个** |
-| **2** | B 档剩下的"读过没写" | `game_menu`（UI 状态机样本）——**成本最低，只差动笔**（`entity_disabling` 于 §12 补完；`observer_propagation` / `iter_combinations` / `removal_detection` 于 §13 补完；`picking/` 3 个于 §14 补完） | 半天可清 |
+| **2** | B 档剩下的"读过没写" | `game_menu` **已于 `docs/33 §17` 补完**（`entity_disabling` 于 §12、`observer_propagation` / `iter_combinations` / `removal_detection` 于 §13、`picking/` 3 个于 §14） | 已清 |
 | 3 | `asset/` 15 | 只有做资源热更、自定义格式、打包压缩时才需要 | 等有需求 |
 | 4 | `input/` 11 | 本项目走 picking + 少量 `ButtonInput`，够用 | 不读 |
 | 6 | `movement/` 2 | 2D 卡牌没有物理 | 不读 |

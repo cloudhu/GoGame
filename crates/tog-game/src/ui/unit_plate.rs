@@ -221,9 +221,9 @@ fn spawn_plate(commands: &mut Commands, layer: Entity, key: PlateKey, face: &Pla
                 row_gap: Val::Px(2.0),
                 ..default()
             },
-            // 单块牌可拾取：点它查看属性。层根与所有子节点仍 IGNORE，
-            // 所以命中的永远是牌本体，不会是它肚子里的文字或血条。
-            Pickable::default(),
+            // 单块牌接收点击（没有 `Pickable` 的 UI 节点默认就参与拾取）。
+            // 层根与所有子节点仍是 `Pickable::IGNORE`，所以命中的永远是牌本体，
+            // 不会是它肚子里的文字或血条。
             ChildOf(layer),
         ))
         .with_children(|plate| {

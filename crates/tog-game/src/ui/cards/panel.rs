@@ -128,7 +128,6 @@ fn spawn_empty_slot(commands: &mut Commands, slot: usize) -> Entity {
             BorderColor::all(LINE),
             OfferBg(slot),
             SlotIndex(slot),
-            Pickable::default(),
         ))
         .id();
     commands.spawn((
@@ -251,9 +250,9 @@ pub(crate) fn setup_card_ui(mut commands: Commands) {
             },
             BackgroundColor(CARD_BG),
             BorderColor::all(LINE),
-            // 与「开战」按钮同一个道理：不挂 `Pickable` 的 UI 节点不参与拾取，
-            // 按钮画得出来却点不动。这里此前只靠 `B` 键能用，鼠标一直是死的。
-            Pickable::default(),
+            // 不必挂 `Pickable`：没有该组件的 UI 节点默认就接收事件并阻挡下层。
+            // 这条按钮曾经"只靠 `B` 键能用、鼠标一直是死的"，原因不是缺
+            // `Pickable`，而是它的点击观察者当时还没挂。
             ShopButton,
         ))
         .with_children(|b| {
@@ -293,7 +292,6 @@ pub(crate) fn setup_card_ui(mut commands: Commands) {
             },
             BackgroundColor(CARD_BG),
             BorderColor::all(INK_HOT),
-            Pickable::default(),
             PilotUpgradeButton,
         ))
         .with_children(|b| {
@@ -333,7 +331,6 @@ pub(crate) fn setup_card_ui(mut commands: Commands) {
             },
             BackgroundColor(CARD_BG),
             BorderColor::all(LINE),
-            Pickable::default(),
             PilotBookButton,
         ))
         .with_children(|b| {
@@ -380,7 +377,6 @@ pub(crate) fn setup_card_ui(mut commands: Commands) {
                 },
                 BackgroundColor(SHOP_PANEL),
                 BorderColor::all(INK_HOT),
-                Pickable::default(),
             ))
             .with_children(|panel| {
                 panel.spawn((

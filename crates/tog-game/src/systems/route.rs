@@ -478,7 +478,6 @@ fn setup_map_panel(mut commands: Commands) {
                 },
                 BackgroundColor(PANEL),
                 BorderColor::all(INK_HOT),
-                Pickable::default(),
             ))
             .with_children(|panel| {
                 panel.spawn((Text::new(""), text_style(15.0, INK_HOT), MapTitle));
@@ -496,9 +495,10 @@ fn setup_map_panel(mut commands: Commands) {
                             },
                             BackgroundColor(Color::srgba(0.10, 0.12, 0.18, 0.85)),
                             BorderColor::all(Color::srgba(0.55, 0.60, 0.78, 0.22)),
-                            // UI 节点不挂 `Pickable` 就收不到点击——"画得出来、
-                            // 点下去没反应"与"这个按钮不存在"在画面上是同一件事。
-                            Pickable::default(),
+                            // 这里不挂 `Pickable`：`bevy_ui` 的 picking backend
+                            // 对没有该组件的节点按"接收事件 + 阻挡下层"处理，
+                            // 正是这一行要的。**别照着旧注释补回去**——
+                            // 那条注释说"不挂就收不到点击"，是 0.14 的语义。
                             OfferRow(i),
                         ))
                         .observe(click_offer)

@@ -68,13 +68,10 @@ pub(crate) fn setup_board(
             // "为什么点敌人格子没反应"变成一个需要解释的问题。
             // 挂 `Pickable` 之后，UI 在上层会先吃掉点击，布阵不必自己判断"是不是点在面板上"。
             if row >= per_side {
-                commands.entity(tile).insert((
-                    CellTile {
-                        row: row - per_side,
-                        col,
-                    },
-                    Pickable::default(),
-                ));
+                commands.entity(tile).insert((CellTile {
+                    row: row - per_side,
+                    col,
+                },));
             }
         }
     }

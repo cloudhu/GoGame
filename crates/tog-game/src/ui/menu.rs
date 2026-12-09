@@ -16,7 +16,7 @@
 //! # 两页：主页与设置
 //!
 //! 主页四项：新游戏 / 读取存档 / 设置 / 退出。设置页放常规设置。
-//! 两页之间用 [`MenuPage`] 切换，退回去靠 ESC（判据在 [`crate::esc`]）。
+//! 两页是**子状态**（[`MenuState`]），一屏一实体树，退回去靠 ESC（判据在 [`crate::esc`]）。
 //!
 //! ## 「读取存档」为什么是灰的
 //!
@@ -52,7 +52,10 @@
 
 use bevy::app::AppExit;
 use bevy::prelude::*;
-use bevy::ui::{Display, GlobalZIndex};
+// `FreelyMutableState` 不在 prelude 里（它只被 `SubStates` 当作 supertrait 用），
+// 而手写 `SubStates` 必须同时声明它。
+use bevy::state::state::FreelyMutableState;
+use bevy::ui::GlobalZIndex;
 
 use crate::components::god::GodRoot;
 use crate::ctx::Table;
@@ -81,9 +84,25 @@ fn button_bg() -> Color {
     Color::srgba(0.11, 0.09, 0.05, 0.95)
 }
 
+/// 按钮悬停底色：同一个暖色提亮两档。
+///
+/// 只提亮不换色相：换色相会让"悬停"读作"另一个按钮"，
+/// 而它只是同一个按钮的另一种状态。
+fn button_hot_bg() -> Color {
+    Color::srgba(0.20, 0.16, 0.08, 0.98)
+}
+
 /// 灰掉的按钮底色：更冷，饱和度更低。
 fn disabled_bg() -> Color {
     Color::srgba(0.07, 0.07, 0.08, 0.95)
+}
+
+/// 灰按钮的悬停底色：仍然冷，只亮一档。
+///
+/// 它必须**有**变化：那个按钮点下去会给"没有存档"的理由，
+/// 而"点了没反应"和"没有反馈的灰按钮"是同一种病。
+fn disabled_hot_bg() -> Color {
+    Color::srgba(0.12, 0.12, 0.14, 0.95)
 }
 
 /// 灰字。
@@ -91,14 +110,88 @@ fn ink_disabled() -> Color {
     Color::srgb(0.34, 0.34, 0.36)
 }
 
-/// 设置在主页 / 设置页之间。
+/// 灰字悬停：亮一档，仍然读作"不可用"。
+fn ink_disabled_hot() -> Color {
+    Color::srgb(0.48, 0.48, 0.50)
+}
+
+/// 设置页行与行之间的分隔线。
+const ROW_LINE: Color = Color::srgba(0.20, 0.18, 0.14, 0.8);
+
+/// 强调按钮（「新游戏」/「返回」）：暖金边框，悬停更亮。
+fn skin_emphasis() -> ButtonSkin {
+    ButtonSkin {
+        bg: button_bg(),
+        border: INK_HOT,
+        hot_bg: button_hot_bg(),
+        hot_border: INK_HOT,
+    }
+}
+
+/// 普通按钮：暗边框，悬停转暖。
+fn skin_normal() -> ButtonSkin {
+    ButtonSkin {
+        bg: button_bg(),
+        border: INK,
+        hot_bg: button_hot_bg(),
+        hot_border: INK_HOT,
+    }
+}
+
+/// 灰掉的按钮：可点，但一眼看得出"这条路暂时不通"。
+fn skin_disabled() -> ButtonSkin {
+    ButtonSkin {
+        bg: disabled_bg(),
+        border: ink_disabled(),
+        hot_bg: disabled_hot_bg(),
+        hot_border: ink_disabled_hot(),
+    }
+}
+
+/// 设置页的一整行：不画底色，只有一条底边线。
 ///
-/// 一个 `Resource` 而不是 `SubStates`：这两页的差别**只在画面上**
-/// ——主页和设置页背后都是"这一局还没开始"，没有任何系统需要按页决定
-/// 跑不跑。做成子状态会给所有 `in_state(AppState::Menu)` 加一层
-/// "要不要再判页"的负担，而那是纯噪音。
-#[derive(Resource, Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum MenuPage {
+/// `bg: Color::NONE` 是有意的：整行可点时，一个常驻底色会让
+/// "这一行是个按钮"和"这一行是个分隔"看起来一样。悬停时才给底色，
+/// 那一下才说明"这里能点"。
+fn skin_row() -> ButtonSkin {
+    ButtonSkin {
+        bg: Color::NONE,
+        border: ROW_LINE,
+        hot_bg: Color::srgba(0.16, 0.13, 0.07, 0.55),
+        hot_border: INK,
+    }
+}
+
+/// 菜单里的哪一页。
+///
+/// # 为什么是子状态，而不是一个 `Resource`
+///
+/// 它一度是 `Resource`，理由是"两页的差别只在画面上，没有系统需要按页决定跑不跑"。
+/// 那句话只对了一半：没有系统**需要**按页跑，但有四个地方**忍不住**要看它——
+///
+/// | 位置 | 当时的写法 |
+/// |---|---|
+/// | 建屏 | `display: show(*page == Main)` 预先算好 |
+/// | 切页 | `*page = Settings`，等别的系统把 `display` 改掉 |
+/// | 键盘 | `if *page != Main { return }` |
+/// | ESC | `back_layer` 里 `match page` |
+///
+/// 四处里漏掉一处，症状都是"点了没反应"且不报错。改子状态之后：
+/// 建屏不用判（`OnEnter` 就是判据）、切页写 `NextState`、键盘与 ESC 各一行
+/// `in_state`。**"当前在哪一页"从四份副本变成一个值。**
+///
+/// 顺带修掉一条更隐蔽的：原来靠 `OnEnter(AppState::Menu)` 里一个匿名系统把
+/// 页重置回主页（否则下一局会看到上一局留着的设置页）。子状态退出时资源被
+/// 移除、再进时重新 `should_exist`，**重置是状态机的固有行为**，不用谁记着做。
+///
+/// # 为什么手写 `SubStates` 而不 `derive`
+///
+/// `TOG_MENU_PAGE=settings` 要**一进来就落在设置页**（截图用，这个环境点不了鼠标）。
+/// derive 的 `should_exist` 恒返回 `Default`，于是只能"先进主页、下一帧再跳"——
+/// 那会建一次主页再拆掉，实机上是一闪，截图里可能正好拍到闪的那一帧。
+/// 手写之后初始值就是 `should_exist` 的返回值，没有中间那一帧。
+#[derive(Clone, Copy, Default, Eq, PartialEq, Debug, Hash)]
+pub(crate) enum MenuState {
     /// 主页：四项。
     #[default]
     Main,
@@ -106,26 +199,25 @@ pub(crate) enum MenuPage {
     Settings,
 }
 
-/// 菜单里的哪一块。显隐由状态与页共同决定（见 [`sync_menu_visibility`]）。
-///
-/// 合成一个枚举而不是四个标记组件：四个标记会逼出四个各自带 `Without`
-/// 的 `Query<&mut Node>`（否则 Bevy 认为它们可能命中同一实体会 panic），
-/// 而这一处真正关心的只是"这一块该不该显示"。
-#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
-enum Pane {
-    /// 整屏底板。
-    Root,
-    /// 主页的四项。
-    Main,
-    /// 设置页。
-    Settings,
-    /// 开场白（只有主页有）。
-    Intro,
+impl SubStates for MenuState {
+    type SourceStates = AppState;
+
+    fn should_exist(sources: Self::SourceStates) -> Option<Self> {
+        match sources {
+            // 初始页读环境变量是这一屏唯一的非纯逻辑，它被压进 `initial_page`
+            // 这个纯函数里，于是"认不出的值怎么办"仍然可以单测。
+            AppState::Menu => Some(initial_page(std::env::var("TOG_MENU_PAGE").ok().as_deref())),
+            _ => None,
+        }
+    }
 }
 
-/// 「新游戏」按钮。也是 `input_sim` 需要定位时的锚点。
-#[derive(Component)]
-pub(crate) struct NewGameButton;
+impl States for MenuState {
+    const DEPENDENCY_DEPTH: usize =
+        <MenuState as SubStates>::SourceStates::SET_DEPENDENCY_DEPTH + 1;
+}
+
+impl FreelyMutableState for MenuState {}
 
 /// 设置页上某个值的文本槽。
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,13 +250,15 @@ struct BackButton;
 #[derive(Component)]
 struct SfxToggle;
 
-/// 设置页的音量减小 / 增大按钮。
+/// 设置页的音量按钮：`up == true` 是「+」，`false` 是「-」。
+///
+/// 一个带载荷的组件，而不是两个零字段标记（原来是 `VolumeDown` / `VolumeUp`）。
+/// 两个标记意味着两个组件类型、两个回调、两处只差一个布尔的实现；
+/// 带载荷之后"方向"是数据，将来加"静音"只是多一个变体，不是多一个类型。
 #[derive(Component)]
-struct VolumeDown;
-
-/// 见 [`VolumeDown`]。
-#[derive(Component)]
-struct VolumeUp;
+struct VolumeStep {
+    up: bool,
+}
 
 /// 设置页的倍速行。
 #[derive(Component)]
@@ -173,6 +267,36 @@ struct SpeedCycle;
 /// 设置页的显示模式行。
 #[derive(Component)]
 struct WindowCycle;
+
+/// 底板里给"页内容"留的空槽。
+///
+/// 底板是居中的纵向流：标题 → **这个槽** → 页脚。页内容由子状态的 `OnEnter`
+/// 建，必须插在中间而不是追加到末尾——否则会跑到页脚下面。
+#[derive(Component)]
+struct MenuBody;
+
+/// 按钮的配色：常态与悬停各一套。
+///
+/// # 为什么颜色要挂在实体上，而不是留在常量里
+///
+/// 悬停反馈需要"离开时恢复成什么色"，而 `PointerOut` 的观察者只看得到实体。
+/// 菜单里有三种原色（强调按钮、普通按钮、灰掉的「读取存档」），颜色若只在
+/// spawn 点的字面量里，恢复时就只能"按标记查一张表"——那张表和 spawn 点之间
+/// 没有任何东西保证同步，加一个按钮就多一处可能对不上。
+///
+/// 挂上之后 `hover_in` / `hover_out` 都是无分支的：读自己身上的两对颜色，
+/// 写其中一对。这也是 ECS 的正统做法——**颜色是实体数据，不是全局常量。**
+#[derive(Component, Debug, Clone, Copy)]
+struct ButtonSkin {
+    /// 常态底色。`Color::NONE` 表示不画底色（设置页的整行可点区就是这种）。
+    bg: Color,
+    /// 常态边框色。
+    border: Color,
+    /// 悬停底色。
+    hot_bg: Color,
+    /// 悬停边框色。
+    hot_border: Color,
+}
 
 /// 自动开局前在菜单上停留的时间。
 ///
@@ -223,25 +347,30 @@ pub struct MenuPlugin;
 impl Plugin for MenuPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<MenuAutoTimer>()
-            .init_resource::<MenuPage>()
-            .add_systems(Startup, (setup_menu, skip_menu_for_script).chain())
-            // 显隐每帧对一次账。
+            .add_sub_state::<MenuState>()
+            // `Startup` 里只做"要不要跳过菜单"这一件事：它是**时机**问题
+            // （脚本第一帧就开点），不能等状态转换。
+            .add_systems(Startup, skip_menu_for_script)
+            // 建屏：三层，各管各的寿命。
             //
-            // 原来挂在 `resource_changed::<State<AppState>>` 上，为了省这次
-            // 遍历。加了第二页之后就不成立了：切页改的是 `MenuPage`，
-            // 状态一动没动——条件不成立，设置页点下去**画面不变**。
-            // 而 `SystemCondition::or_else` 那条路一旦漏掉一个来源，
-            // 症状同样是"某个入口点了没反应"，且不报错。
-            //
-            // 代价是每帧遍历 6 个节点，且**内容没变就不写**（写 `display`
-            // 才会触发重排）。这条账比"猜哪些资源会变"便宜。
-            .add_systems(Update, sync_menu_visibility)
-            // 设置页的值每帧对一次账：改动来自按钮回调，而回调写不了
-            // "别的实体上的文本"。这里只做"内容没变就不写"的比对。
-            .add_systems(Update, sync_settings_text.run_if(in_state(AppState::Menu)))
+            // 这里没有"每帧把状态投影到 display 上"的系统了。曾经有——
+            // `sync_menu_visibility` 遍历所有 `Pane` 改 `display`，理由是
+            // "切页只改画面"。它的真实代价不是那次遍历，而是**它必须存在**：
+            // 一旦"当前在哪一页"是资源，画面就得靠有人不停地把资源抄过来。
+            // 改成子状态之后，抄写这一步没有存在的必要了。
+            .add_systems(OnEnter(AppState::Menu), setup_menu_shell)
+            .add_systems(OnEnter(MenuState::Main), setup_main_page)
+            .add_systems(OnEnter(MenuState::Settings), setup_settings_page)
+            // 值刷新只在设置页跑：别的页面上没有 `SettingsValue`，跑了也是空转。
             .add_systems(
                 Update,
-                (menu_keys, auto_press_new_game).run_if(in_state(AppState::Menu)),
+                sync_settings_text.run_if(in_state(MenuState::Settings)),
+            )
+            // 空格 / 回车开局只在主页生效。原来那句 `if *page != Main` 搬到了
+            // 这里——`run_if` 是声明，函数体里的 `return` 是约定，前者删不掉。
+            .add_systems(
+                Update,
+                (menu_keys, auto_press_new_game).run_if(in_state(MenuState::Main)),
             );
     }
 }
@@ -264,10 +393,10 @@ fn route_now() -> MenuRoute {
 ///
 /// 认不出的值一律回落主页：错值的后果是"看到主页"，不是"看不到界面"。
 #[must_use]
-fn initial_page(raw: Option<&str>) -> MenuPage {
+fn initial_page(raw: Option<&str>) -> MenuState {
     match raw.map(str::trim) {
-        Some("settings" | "设置") => MenuPage::Settings,
-        _ => MenuPage::Main,
+        Some("settings" | "设置") => MenuState::Settings,
+        _ => MenuState::Main,
     }
 }
 
@@ -291,53 +420,52 @@ fn skip_menu_for_script(mut next: ResMut<NextState<AppState>>) {
     }
 }
 
-/// `Startup`：搭菜单。
+/// `OnEnter(AppState::Menu)`：底板与两页共用的框架。
 ///
-/// 全部文案来自配置（`pilot.ron` 的 `desc` / `intro`），不在这里写死：
-/// 文案写死的症状是"改了配置，界面上没变"，而它不会报错。
-fn setup_menu(
-    mut commands: Commands,
-    data: Res<GameData>,
-    state: Res<State<AppState>>,
-    mut page: ResMut<MenuPage>,
-    mut timer: ResMut<MenuAutoTimer>,
-) {
-    // 自动路径不搭这一屏：`Display::None` 的节点仍然占一次生成与一次布局，
-    // 而无人值守时它从头到尾没有一帧可见。`Wait` 与 `AutoPress` 都搭。
-    let route = route_now();
-    if route == MenuRoute::Skip {
+/// # 三层寿命，三个 `DespawnOnExit`
+///
+/// | 这一层 | 谁建 | 活到 |
+/// |---|---|---|
+/// | 底板 / 标题 / 页脚 | 这里 | 离开 `AppState::Menu` |
+/// | 主页四项 | [`setup_main_page`] | 离开 `MenuState::Main` |
+/// | 设置页 | [`setup_settings_page`] | 离开 `MenuState::Settings` |
+///
+/// 三条寿命各由一个 `DespawnOnExit` 表达，代码里没有"谁记得手动删"的位置。
+/// 这是从官方 `game_menu` 示例借来的唯一一条结构性做法：
+/// **一屏 = 一个状态 = 一棵随状态生灭的实体树。**
+///
+/// # 页内容为什么挂在一个空槽里
+///
+/// 底板是居中的纵向流（标题 → 页内容 → 页脚），页内容必须插在中间。
+/// 在这里先留一个空容器（[`MenuBody`]），页 setup 往里 spawn 即可，
+/// 不需要算 `insert_children` 的下标。
+///
+/// 这依赖"父状态的 `OnEnter` 先于子状态的 `OnEnter`"。那不是巧合：
+/// `SubStates` 的存在性由父状态算出来，父状态没进去就不可能有子状态。
+/// `TOG_SIM_INPUT` 那条路径上 `MenuState` 干脆不存在
+/// （见 [`MenuState::should_exist`]），所以两个页 setup 根本不会跑。
+///
+/// # 全部文案来自配置
+///
+/// `pilot.ron` 的 `name` / `desc` / `intro`，不在这里写死：写死的症状是
+/// "改了配置，界面上没变"，而它不会报错。
+fn setup_menu_shell(mut commands: Commands, data: Res<GameData>, mut timer: ResMut<MenuAutoTimer>) {
+    // 自动脚本路径不搭这一屏：它从头到尾没有一帧可见。
+    // `Wait` 与 `AutoPress` 都搭（后者要真的"按下那个按钮"）。
+    if route_now() == MenuRoute::Skip {
         return;
     }
     // `Skip` 之外的路径都不该带着计时器进新局。
     timer.0.reset();
 
-    // 开发期可以直接落在某一页（见 `initial_page`）。
-    let raw = std::env::var("TOG_MENU_PAGE").ok();
-    *page = initial_page(raw.as_deref());
-
-    let cfg = &data.config.pilot;
-    // 用完整路径而不是 `crate::pilot::PilotId`：后者是 `pilot.rs` 里的
-    // 私有 `use`，借道它会依赖"那个模块恰好把它导进来了"。
     let id = tog_config::pilot::PilotId::default_pilot();
-    let Some(pilot) = cfg.pilot(id) else {
+    let Some(pilot) = data.config.pilot.pilot(id) else {
         // 默认棋手不在配置里是 `check_pilot` 的活，轮不到界面兜底。
         return;
     };
     let footer = format!("棋手 {} · {}", pilot.name, pilot.desc);
-    let intro = pilot.intro.clone().unwrap_or_default();
 
-    // 启动时若已经不在菜单（`TOG_AUTOBATTLE` 先推了状态），直接不显示。
-    let in_menu = *state.get() == AppState::Menu;
-    let show = |on: bool| {
-        if in_menu && on {
-            Display::Flex
-        } else {
-            Display::None
-        }
-    };
-    let main_shown = show(*page == MenuPage::Main);
-
-    commands
+    let root = commands
         .spawn((
             Node {
                 position_type: PositionType::Absolute,
@@ -350,7 +478,6 @@ fn setup_menu(
                 align_items: AlignItems::Center,
                 row_gap: Val::Px(14.0),
                 padding: UiRect::all(Val::Px(32.0)),
-                display: show(true),
                 ..default()
             },
             // 全屏不透明：挡在 HUD 与棋盘之前。
@@ -362,420 +489,386 @@ fn setup_menu(
             // `GlobalZIndex` 而不是 `ZIndex`：后者是相对兄弟节点的偏移，
             // 而 HUD / 手牌栏是另外几条独立的 UI 分支，兄弟关系不成立。
             GlobalZIndex(100),
-            // **必须可拾取**：UI 节点的默认行为是不参与拾取，
-            // 不挂它的话点击会穿过菜单落到下面的「开战」按钮与棋盘格子上——
-            // 玩家在菜单上点一下，背后就开始布阵了。
-            Pickable::default(),
-            Pane::Root,
+            // 这里**不挂** `Pickable`：`bevy_ui` 的 picking backend 对没有
+            // 这个组件的节点默认就是"接收事件 + 阻挡下层"，正是全屏挡板要的。
+            DespawnOnExit(AppState::Menu),
         ))
-        .with_children(|root| {
-            root.spawn((
-                Text::new("水浒 108"),
-                text_style(46.0, INK_HOT),
-                Pickable::IGNORE,
-            ));
-            root.spawn((
-                Text::new("一百零八人，一页书，一局棋"),
-                text_style(15.0, INK_DIM),
-                Pickable::IGNORE,
-            ));
+        .id();
 
-            // 开场白：只有配置里写了 `intro` 的棋手才有（当前只有穿越者）。
-            // 它是这个设定在**窗口里**第一次出现——此前只打在 `stdout`。
-            // 设置页上不显示：那一页要读的是数值，不是故事。
-            if !intro.is_empty() {
-                root.spawn((
-                    Node {
-                        max_width: Val::Px(660.0),
-                        margin: UiRect::vertical(Val::Px(6.0)),
-                        display: main_shown,
-                        ..default()
-                    },
-                    Pickable::IGNORE,
-                    Pane::Intro,
-                ))
-                .with_children(|box_| {
-                    box_.spawn((Text::new(intro), text_style(13.5, INK), Pickable::IGNORE));
-                });
-            }
+    // 标题与副标题：两页共用，所以建在这里而不是页 setup 里。
+    commands.spawn((
+        Text::new("水浒 108"),
+        text_style(46.0, INK_HOT),
+        Pickable::IGNORE,
+        ChildOf(root),
+    ));
+    commands.spawn((
+        Text::new("一百零八人，一页书，一局棋"),
+        text_style(15.0, INK_DIM),
+        Pickable::IGNORE,
+        ChildOf(root),
+    ));
 
-            // ---- 主页 ----
-            root.spawn((
-                Node {
-                    flex_direction: FlexDirection::Column,
-                    align_items: AlignItems::Center,
-                    row_gap: Val::Px(10.0),
-                    display: main_shown,
-                    ..default()
-                },
-                Pane::Main,
-            ))
-            .with_children(|main| {
-                // 「新游戏」
-                main.spawn((
-                    Node {
-                        width: Val::Px(BUTTON_W),
-                        height: Val::Px(BUTTON_H),
-                        justify_content: JustifyContent::Center,
-                        align_items: AlignItems::Center,
-                        border: UiRect::all(Val::Px(1.5)),
-                        border_radius: BorderRadius::all(Val::Px(6.0)),
-                        ..default()
-                    },
-                    BackgroundColor(button_bg()),
-                    BorderColor::all(INK_HOT),
-                    Pickable::default(),
-                    NewGameButton,
-                ))
-                .with_children(|b| {
-                    b.spawn((
-                        Text::new("新 游 戏"),
-                        text_style(BUTTON_FONT, INK_HOT),
-                        // 文字退出去：命中的应当是按钮本体。
-                        // 与 HUD 的「开战」同一条理由——"我停的是不是那个按钮"
-                        // 需要一个确定的答案，而不是靠冒泡。
-                        Pickable::IGNORE,
-                    ));
-                })
-                .observe(click_new_game)
-                .observe(crate::sfx::hover_sfx);
-
-                // 「读取存档」：灰的，点下去给理由（见模块文档）。
-                main.spawn((
-                    Node {
-                        width: Val::Px(BUTTON_W),
-                        height: Val::Px(BUTTON_H),
-                        justify_content: JustifyContent::Center,
-                        align_items: AlignItems::Center,
-                        border: UiRect::all(Val::Px(1.0)),
-                        border_radius: BorderRadius::all(Val::Px(6.0)),
-                        ..default()
-                    },
-                    BackgroundColor(disabled_bg()),
-                    BorderColor::all(ink_disabled()),
-                    Pickable::default(),
-                    LoadButton,
-                ))
-                .with_children(|b| {
-                    b.spawn((
-                        Text::new("读 取 存 档"),
-                        text_style(BUTTON_FONT, ink_disabled()),
-                        Pickable::IGNORE,
-                    ));
-                })
-                .observe(click_load)
-                .observe(crate::sfx::hover_sfx);
-
-                // 「设置」
-                main.spawn((
-                    Node {
-                        width: Val::Px(BUTTON_W),
-                        height: Val::Px(BUTTON_H),
-                        justify_content: JustifyContent::Center,
-                        align_items: AlignItems::Center,
-                        border: UiRect::all(Val::Px(1.5)),
-                        border_radius: BorderRadius::all(Val::Px(6.0)),
-                        ..default()
-                    },
-                    BackgroundColor(button_bg()),
-                    BorderColor::all(INK),
-                    Pickable::default(),
-                    SettingsButton,
-                ))
-                .with_children(|b| {
-                    b.spawn((
-                        Text::new("设 置"),
-                        text_style(BUTTON_FONT, INK),
-                        Pickable::IGNORE,
-                    ));
-                })
-                .observe(click_settings)
-                .observe(crate::sfx::hover_sfx);
-
-                // 「退出」
-                main.spawn((
-                    Node {
-                        width: Val::Px(BUTTON_W),
-                        height: Val::Px(BUTTON_H),
-                        justify_content: JustifyContent::Center,
-                        align_items: AlignItems::Center,
-                        border: UiRect::all(Val::Px(1.5)),
-                        border_radius: BorderRadius::all(Val::Px(6.0)),
-                        ..default()
-                    },
-                    BackgroundColor(button_bg()),
-                    BorderColor::all(INK),
-                    Pickable::default(),
-                    QuitButton,
-                ))
-                .with_children(|b| {
-                    b.spawn((
-                        Text::new("退 出"),
-                        text_style(BUTTON_FONT, INK),
-                        Pickable::IGNORE,
-                    ));
-                })
-                .observe(click_quit)
-                .observe(crate::sfx::hover_sfx);
-            });
-
-            // ---- 设置页 ----
-            root.spawn((
-                Node {
-                    width: Val::Px(ROW_W),
-                    flex_direction: FlexDirection::Column,
-                    align_items: AlignItems::Stretch,
-                    row_gap: Val::Px(2.0),
-                    display: show(*page == MenuPage::Settings),
-                    ..default()
-                },
-                Pane::Settings,
-            ))
-            .with_children(|page| {
-                page.spawn((
-                    Text::new("常 规 设 置"),
-                    text_style(20.0, INK_HOT),
-                    Node {
-                        margin: UiRect::bottom(Val::Px(8.0)),
-                        ..default()
-                    },
-                    Pickable::IGNORE,
-                ));
-
-                // 音效开关：整行可点。
-                page.spawn((
-                    Node {
-                        width: Val::Percent(100.0),
-                        height: Val::Px(ROW_H),
-                        flex_direction: FlexDirection::Row,
-                        justify_content: JustifyContent::SpaceBetween,
-                        align_items: AlignItems::Center,
-                        padding: UiRect::horizontal(Val::Px(10.0)),
-                        border: UiRect::bottom(Val::Px(1.0)),
-                        ..default()
-                    },
-                    BorderColor::all(Color::srgba(0.20, 0.18, 0.14, 0.8)),
-                    Pickable::default(),
-                    SfxToggle,
-                ))
-                .with_children(|row| {
-                    row.spawn((
-                        Text::new("音效"),
-                        text_style(ROW_FONT, INK),
-                        Pickable::IGNORE,
-                    ));
-                    row.spawn((
-                        Text::new(""),
-                        text_style(ROW_FONT, INK_HOT),
-                        Pickable::IGNORE,
-                        SettingsValue("sfx"),
-                    ));
-                })
-                .observe(click_sfx_toggle)
-                .observe(crate::sfx::hover_sfx);
-
-                // 主音量：◀ 数值 ▶，两头各自可点。
-                page.spawn((
-                    Node {
-                        width: Val::Percent(100.0),
-                        height: Val::Px(ROW_H),
-                        flex_direction: FlexDirection::Row,
-                        justify_content: JustifyContent::SpaceBetween,
-                        align_items: AlignItems::Center,
-                        padding: UiRect::horizontal(Val::Px(10.0)),
-                        border: UiRect::bottom(Val::Px(1.0)),
-                        ..default()
-                    },
-                    BorderColor::all(Color::srgba(0.20, 0.18, 0.14, 0.8)),
-                    // 行本身不做可拾取：它中间有两条缝，缝隙里的点击应当落到
-                    // 底板而不是某个隐藏的整行按钮上。
-                    Pickable::IGNORE,
-                ))
-                .with_children(|row| {
-                    row.spawn((
-                        Text::new("主音量"),
-                        text_style(ROW_FONT, INK),
-                        Pickable::IGNORE,
-                    ));
-                    row.spawn(Node {
-                        flex_direction: FlexDirection::Row,
-                        align_items: AlignItems::Center,
-                        column_gap: Val::Px(6.0),
-                        ..default()
-                    })
-                    .with_children(|group| {
-                        group
-                            .spawn((arrow_button(), VolumeDown))
-                            .with_children(|b| {
-                                b.spawn((
-                                    // ASCII 的 `-` / `+` 而不是 `◀`/`▶`：
-                                    // 后者（U+25C0/25B6）不在 `FONT_FAMILIES` 的
-                                    // 那几套字体里，渲染出来是两个**蓝色空方块**
-                                    // （缺字形的占位），而"渲染成功但没有字形"
-                                    // 不会报错，只会让按钮看起来像坏了。
-                                    Text::new("-"),
-                                    text_style(16.0, INK_HOT),
-                                    Pickable::IGNORE,
-                                ));
-                            })
-                            .observe(click_volume_down)
-                            .observe(crate::sfx::hover_sfx);
-                        group.spawn((
-                            Text::new(""),
-                            text_style(ROW_FONT, INK_HOT),
-                            // 定宽：音量从 9% 走到 100% 时数字位数会变，
-                            // 不定宽会让两边的箭头跟着左右跳。
-                            Node {
-                                width: Val::Px(44.0),
-                                justify_content: JustifyContent::Center,
-                                ..default()
-                            },
-                            Pickable::IGNORE,
-                            SettingsValue("volume"),
-                        ));
-                        group
-                            .spawn((arrow_button(), VolumeUp))
-                            .with_children(|b| {
-                                b.spawn((
-                                    // 同上：`+` 是 ASCII。
-                                    Text::new("+"),
-                                    text_style(16.0, INK_HOT),
-                                    Pickable::IGNORE,
-                                ));
-                            })
-                            .observe(click_volume_up)
-                            .observe(crate::sfx::hover_sfx);
-                    });
-                });
-
-                // 战斗倍速：整行可点，循环切换。
-                page.spawn((
-                    Node {
-                        width: Val::Percent(100.0),
-                        height: Val::Px(ROW_H),
-                        flex_direction: FlexDirection::Row,
-                        justify_content: JustifyContent::SpaceBetween,
-                        align_items: AlignItems::Center,
-                        padding: UiRect::horizontal(Val::Px(10.0)),
-                        border: UiRect::bottom(Val::Px(1.0)),
-                        ..default()
-                    },
-                    BorderColor::all(Color::srgba(0.20, 0.18, 0.14, 0.8)),
-                    Pickable::default(),
-                    SpeedCycle,
-                ))
-                .with_children(|row| {
-                    row.spawn((
-                        Text::new("战斗倍速"),
-                        text_style(ROW_FONT, INK),
-                        Pickable::IGNORE,
-                    ));
-                    row.spawn((
-                        Text::new(""),
-                        text_style(ROW_FONT, INK_HOT),
-                        Pickable::IGNORE,
-                        SettingsValue("speed"),
-                    ));
-                })
-                .observe(click_speed)
-                .observe(crate::sfx::hover_sfx);
-
-                // 显示模式：整行可点。
-                page.spawn((
-                    Node {
-                        width: Val::Percent(100.0),
-                        height: Val::Px(ROW_H),
-                        flex_direction: FlexDirection::Row,
-                        justify_content: JustifyContent::SpaceBetween,
-                        align_items: AlignItems::Center,
-                        padding: UiRect::horizontal(Val::Px(10.0)),
-                        border: UiRect::bottom(Val::Px(1.0)),
-                        ..default()
-                    },
-                    BorderColor::all(Color::srgba(0.20, 0.18, 0.14, 0.8)),
-                    Pickable::default(),
-                    WindowCycle,
-                ))
-                .with_children(|row| {
-                    row.spawn((
-                        Text::new("显示模式"),
-                        text_style(ROW_FONT, INK),
-                        Pickable::IGNORE,
-                    ));
-                    row.spawn((
-                        Text::new(""),
-                        text_style(ROW_FONT, INK_HOT),
-                        Pickable::IGNORE,
-                        SettingsValue("window"),
-                    ));
-                })
-                .observe(click_window)
-                .observe(crate::sfx::hover_sfx);
-
-                // 「返回」
-                page.spawn((
-                    Node {
-                        width: Val::Px(112.0),
-                        height: Val::Px(38.0),
-                        justify_content: JustifyContent::Center,
-                        align_items: AlignItems::Center,
-                        border: UiRect::all(Val::Px(1.5)),
-                        border_radius: BorderRadius::all(Val::Px(6.0)),
-                        margin: UiRect::top(Val::Px(14.0)),
-                        align_self: AlignSelf::Center,
-                        ..default()
-                    },
-                    BackgroundColor(button_bg()),
-                    BorderColor::all(INK_HOT),
-                    Pickable::default(),
-                    BackButton,
-                ))
-                .with_children(|b| {
-                    b.spawn((
-                        Text::new("返 回  ESC"),
-                        text_style(14.0, INK_HOT),
-                        Pickable::IGNORE,
-                    ));
-                })
-                .observe(click_back)
-                .observe(crate::sfx::hover_sfx);
-            });
-
-            // ---- 页脚（两页共用）----
-            root.spawn((
-                Text::new(footer),
-                text_style(12.0, INK_DIM),
-                Pickable::IGNORE,
-            ));
-            root.spawn((
-                Text::new("空格 / 回车 开局 · 设置里可改音量与倍速"),
-                text_style(11.0, INK_DIM),
-                Pickable::IGNORE,
-                MenuHint,
-            ));
-        });
-}
-
-/// 音量箭头的小方块。
-///
-/// 返回一个整束组件而不是单个 `Node`：一个只有 `Node` 和标记的方块
-/// **看不见边框、也点不到**（`BorderColor` 缺失意味着 `border` 宽度不画任何东西，
-/// `Pickable` 缺失意味着点击穿过去）。这两件事都不会报错，只会"按了没反应"。
-fn arrow_button() -> (Node, BackgroundColor, BorderColor, Pickable) {
-    (
+    // 页内容的槽：自己不画东西，只占住"标题与页脚之间"这个位置。
+    //
+    // `row_gap` 是主页那几块之间的间距：开场白与第一个按钮之间没有它就会
+    // 贴在一起（原来那个间距写在主页容器的 `row_gap` 上，容器拆掉之后
+    // 只剩槽能承担它）。
+    commands.spawn((
         Node {
-            width: Val::Px(22.0),
-            height: Val::Px(22.0),
-            justify_content: JustifyContent::Center,
+            flex_direction: FlexDirection::Column,
             align_items: AlignItems::Center,
-            border: UiRect::all(Val::Px(1.0)),
-            border_radius: BorderRadius::all(Val::Px(4.0)),
+            row_gap: Val::Px(10.0),
             ..default()
         },
-        BackgroundColor(button_bg()),
-        BorderColor::all(INK_HOT),
-        Pickable::default(),
+        MenuBody,
+        ChildOf(root),
+    ));
+
+    commands.spawn((
+        Text::new(footer),
+        text_style(12.0, INK_DIM),
+        Pickable::IGNORE,
+        ChildOf(root),
+    ));
+    commands.spawn((
+        Text::new("空格 / 回车 开局 · 设置里可改音量与倍速"),
+        text_style(11.0, INK_DIM),
+        Pickable::IGNORE,
+        MenuHint,
+        ChildOf(root),
+    ));
+}
+
+/// `OnEnter(MenuState::Main)`：开场白与四项。
+fn setup_main_page(
+    mut commands: Commands,
+    data: Res<GameData>,
+    bodies: Query<Entity, With<MenuBody>>,
+) {
+    // 底板没建（`Skip` 路径）或建失败：没有地方可挂，直接不建。
+    // 这不是错误分支——`Skip` 路径上本来就不该有菜单。
+    let Ok(body) = bodies.single() else {
+        return;
+    };
+
+    // 开场白：只有配置里写了 `intro` 的棋手才有（当前只有穿越者）。
+    // 它是这个设定在**窗口里**第一次出现——此前只打在 `stdout`。
+    let id = tog_config::pilot::PilotId::default_pilot();
+    let intro = data
+        .config
+        .pilot
+        .pilot(id)
+        .and_then(|p| p.intro.clone())
+        .unwrap_or_default();
+    if !intro.is_empty() {
+        let box_ = commands
+            .spawn((
+                Node {
+                    max_width: Val::Px(660.0),
+                    margin: UiRect::vertical(Val::Px(6.0)),
+                    ..default()
+                },
+                Pickable::IGNORE,
+                ChildOf(body),
+            ))
+            .id();
+        commands.spawn((
+            Text::new(intro),
+            text_style(13.5, INK),
+            Pickable::IGNORE,
+            ChildOf(box_),
+        ));
+    }
+
+    spawn_menu_button(
+        &mut commands,
+        body,
+        "新 游 戏",
+        skin_emphasis(),
+        INK_HOT,
+        (),
     )
+    .observe(click_new_game);
+    // 「读取存档」：灰的，点下去给理由（见模块文档）。
+    // 它仍然可点——"没有反馈的灰按钮"和"点了没反应"是同一种病。
+    spawn_menu_button(
+        &mut commands,
+        body,
+        "读 取 存 档",
+        skin_disabled(),
+        ink_disabled(),
+        LoadButton,
+    )
+    .observe(click_load);
+    spawn_menu_button(
+        &mut commands,
+        body,
+        "设 置",
+        skin_normal(),
+        INK,
+        SettingsButton,
+    )
+    .observe(click_settings);
+    spawn_menu_button(&mut commands, body, "退 出", skin_normal(), INK, QuitButton)
+        .observe(click_quit);
+}
+
+/// `OnEnter(MenuState::Settings)`：常规设置。
+///
+/// 值不在这里写（这里放的是空串），由 [`sync_settings_text`] 刷成当前状态。
+/// 理由见那条系统的文档：**回调只改状态，界面只读状态。**
+fn setup_settings_page(mut commands: Commands, bodies: Query<Entity, With<MenuBody>>) {
+    let Ok(body) = bodies.single() else {
+        return;
+    };
+
+    // 定宽容器：设置行是"名字靠左、值靠右"，宽度必须稳定。
+    let panel = commands
+        .spawn((
+            Node {
+                width: Val::Px(ROW_W),
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Stretch,
+                row_gap: Val::Px(2.0),
+                ..default()
+            },
+            ChildOf(body),
+        ))
+        .id();
+
+    commands.spawn((
+        Text::new("常 规 设 置"),
+        text_style(20.0, INK_HOT),
+        Node {
+            margin: UiRect::bottom(Val::Px(8.0)),
+            ..default()
+        },
+        Pickable::IGNORE,
+        ChildOf(panel),
+    ));
+
+    // 音效开关：整行可点。
+    let row = spawn_setting_row(&mut commands, panel, "音效", skin_row(), SfxToggle);
+    spawn_value_slot(&mut commands, row, "sfx");
+    commands
+        .entity(row)
+        .observe(hover_in)
+        .observe(hover_out)
+        .observe(click_sfx_toggle);
+
+    // 主音量：`- 值 +`，两头各自可点，中间的缝不响应。
+    let row = spawn_setting_row(&mut commands, panel, "主音量", skin_row(), ());
+    let group = commands
+        .spawn((
+            Node {
+                flex_direction: FlexDirection::Row,
+                align_items: AlignItems::Center,
+                column_gap: Val::Px(6.0),
+                ..default()
+            },
+            ChildOf(row),
+        ))
+        .id();
+    spawn_arrow(&mut commands, group, "-", false).observe(click_volume_step);
+    commands.spawn((
+        Text::new(""),
+        text_style(ROW_FONT, INK_HOT),
+        // 定宽：音量从 9% 走到 100% 时数字位数会变，
+        // 不定宽会让两边的箭头跟着左右跳。
+        Node {
+            width: Val::Px(44.0),
+            justify_content: JustifyContent::Center,
+            ..default()
+        },
+        Pickable::IGNORE,
+        SettingsValue("volume"),
+        ChildOf(group),
+    ));
+    spawn_arrow(&mut commands, group, "+", true).observe(click_volume_step);
+
+    // 战斗倍速：整行可点，循环切换。
+    let row = spawn_setting_row(&mut commands, panel, "战斗倍速", skin_row(), SpeedCycle);
+    spawn_value_slot(&mut commands, row, "speed");
+    commands
+        .entity(row)
+        .observe(hover_in)
+        .observe(hover_out)
+        .observe(click_speed);
+
+    // 显示模式：整行可点。
+    let row = spawn_setting_row(&mut commands, panel, "显示模式", skin_row(), WindowCycle);
+    spawn_value_slot(&mut commands, row, "window");
+    commands
+        .entity(row)
+        .observe(hover_in)
+        .observe(hover_out)
+        .observe(click_window);
+
+    // 「返回」
+    let back = spawn_menu_button(
+        &mut commands,
+        panel,
+        "返 回  ESC",
+        skin_emphasis(),
+        INK_HOT,
+        BackButton,
+    );
+    // 返回按钮比主页那四个小一圈，宽度靠覆写 `Node` 而不是再造一个函数。
+    let back_id = back.id();
+    commands
+        .entity(back_id)
+        .insert((
+            Node {
+                width: Val::Px(112.0),
+                height: Val::Px(38.0),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                border: UiRect::all(Val::Px(1.5)),
+                border_radius: BorderRadius::all(Val::Px(6.0)),
+                margin: UiRect::top(Val::Px(14.0)),
+                align_self: AlignSelf::Center,
+                ..default()
+            },
+            ChildOf(panel),
+        ))
+        .observe(click_back);
+}
+
+/// 主页 / 返回那种"整块可点"的按钮。
+///
+/// 悬停的两个观察者也在这里挂：**"悬停该有什么反应"是一个决定**，
+/// 写在一处比在每个 spawn 点各挂三次 `.observe()` 稳。
+fn spawn_menu_button<'a>(
+    commands: &'a mut Commands,
+    parent: Entity,
+    label: &str,
+    skin: ButtonSkin,
+    ink: Color,
+    mark: impl Bundle,
+) -> EntityCommands<'a> {
+    let e = commands
+        .spawn((
+            Node {
+                width: Val::Px(BUTTON_W),
+                height: Val::Px(BUTTON_H),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                border: UiRect::all(Val::Px(1.5)),
+                border_radius: BorderRadius::all(Val::Px(6.0)),
+                ..default()
+            },
+            BackgroundColor(skin.bg),
+            BorderColor::all(skin.border),
+            skin,
+            mark,
+            ChildOf(parent),
+        ))
+        .id();
+    commands.spawn((
+        Text::new(label),
+        text_style(BUTTON_FONT, ink),
+        // 文字退出去：命中的应当是按钮本体。
+        // 与 HUD 的「开战」同一条理由——"我停的是不是那个按钮"
+        // 需要一个确定的答案，而不是靠冒泡。
+        Pickable::IGNORE,
+        ChildOf(e),
+    ));
+    // `observe` 返回 `&mut EntityCommands`，而调用方要接着挂点击观察者，
+    // 所以先声明再链，最后把值交回去。
+    let mut ec = commands.entity(e);
+    ec.observe(hover_in).observe(hover_out);
+    ec
+}
+
+/// 设置页的一行：左标签 + 右侧留给调用者填。
+fn spawn_setting_row(
+    commands: &mut Commands,
+    panel: Entity,
+    label: &str,
+    skin: ButtonSkin,
+    mark: impl Bundle,
+) -> Entity {
+    let row = commands
+        .spawn((
+            Node {
+                width: Val::Percent(100.0),
+                height: Val::Px(ROW_H),
+                flex_direction: FlexDirection::Row,
+                justify_content: JustifyContent::SpaceBetween,
+                align_items: AlignItems::Center,
+                padding: UiRect::horizontal(Val::Px(10.0)),
+                border: UiRect::bottom(Val::Px(1.0)),
+                ..default()
+            },
+            BackgroundColor(skin.bg),
+            BorderColor::all(skin.border),
+            skin,
+            mark,
+            ChildOf(panel),
+        ))
+        .id();
+    commands.spawn((
+        Text::new(label),
+        text_style(ROW_FONT, INK),
+        Pickable::IGNORE,
+        ChildOf(row),
+    ));
+    row
+}
+
+/// 设置页右侧的值槽。内容是空串，由 [`sync_settings_text`] 填。
+fn spawn_value_slot(commands: &mut Commands, row: Entity, key: &'static str) {
+    commands.spawn((
+        Text::new(""),
+        text_style(ROW_FONT, INK_HOT),
+        Pickable::IGNORE,
+        SettingsValue(key),
+        ChildOf(row),
+    ));
+}
+
+/// 音量的小方块箭头。
+///
+/// `-` / `+` 用 ASCII 而不是 `◀`/`▶`：后者（U+25C0/25B6）不在
+/// `FONT_FAMILIES` 的那几套字体里，渲染出来是两个**蓝色空方块**
+/// （缺字形的占位），而"渲染成功但没有字形"不会报错，只会让按钮看起来像坏了。
+fn spawn_arrow<'a>(
+    commands: &'a mut Commands,
+    parent: Entity,
+    glyph: &str,
+    up: bool,
+) -> EntityCommands<'a> {
+    let skin = skin_emphasis();
+    let e = commands
+        .spawn((
+            Node {
+                width: Val::Px(22.0),
+                height: Val::Px(22.0),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                border: UiRect::all(Val::Px(1.0)),
+                border_radius: BorderRadius::all(Val::Px(4.0)),
+                ..default()
+            },
+            BackgroundColor(skin.bg),
+            BorderColor::all(skin.border),
+            skin,
+            VolumeStep { up },
+            ChildOf(parent),
+        ))
+        .id();
+    commands.spawn((
+        Text::new(glyph),
+        text_style(16.0, INK_HOT),
+        Pickable::IGNORE,
+        ChildOf(e),
+    ));
+    // `observe` 返回 `&mut EntityCommands`，而调用方要接着挂点击观察者，
+    // 所以先声明再链，最后把值交回去。
+    let mut ec = commands.entity(e);
+    ec.observe(hover_in).observe(hover_out);
+    ec
 }
 
 /// 点「新游戏」→ 进序章，不再直接开局。
@@ -850,9 +943,17 @@ fn click_load(
 }
 
 /// 点「设置」。
-fn click_settings(_: On<PointerClick>, mut page: ResMut<MenuPage>, mut sfx: ResMut<SfxQueue>) {
+///
+/// 切页是**一次状态转换**，不是改一个字段：`OnExit(MenuState::Main)` 拆掉主页，
+/// `OnEnter(MenuState::Settings)` 建设置页，两个 `DespawnOnExit` 各自收尾。
+/// 这里因此只有一行，不需要"改完再通知谁去刷新画面"。
+fn click_settings(
+    _: On<PointerClick>,
+    mut next: ResMut<NextState<MenuState>>,
+    mut sfx: ResMut<SfxQueue>,
+) {
     sfx.push(Sfx::Click);
-    *page = MenuPage::Settings;
+    next.set(MenuState::Settings);
 }
 
 /// 点「退出」。
@@ -863,9 +964,13 @@ fn click_quit(_: On<PointerClick>, mut exit: MessageWriter<AppExit>, mut sfx: Re
 }
 
 /// 点「返回」。
-fn click_back(_: On<PointerClick>, mut page: ResMut<MenuPage>, mut sfx: ResMut<SfxQueue>) {
+fn click_back(
+    _: On<PointerClick>,
+    mut next: ResMut<NextState<MenuState>>,
+    mut sfx: ResMut<SfxQueue>,
+) {
     sfx.push(Sfx::Click);
-    *page = MenuPage::Main;
+    next.set(MenuState::Main);
 }
 
 /// 点「音效」：开/关。
@@ -884,16 +989,22 @@ fn click_sfx_toggle(_: On<PointerClick>, mut bank: ResMut<SfxBank>, mut sfx: Res
     }
 }
 
-/// 点「◀」：音量 -10%。
-fn click_volume_down(_: On<PointerClick>, mut bank: ResMut<SfxBank>, mut sfx: ResMut<SfxQueue>) {
-    let v = bank.step_master(false);
-    sfx.push(Sfx::Click);
-    println!("▶ 主音量 {v:.2}");
-}
-
-/// 点「▶」：音量 +10%。
-fn click_volume_up(_: On<PointerClick>, mut bank: ResMut<SfxBank>, mut sfx: ResMut<SfxQueue>) {
-    let v = bank.step_master(true);
+/// 点音量箭头：按组件上的方向走一格。
+///
+/// 一个回调服务两个按钮。原来是 `click_volume_down` / `click_volume_up`
+/// 两段只差一个布尔的实现——那种重复不会出错，但会让"加一个静音键"
+/// 变成再抄一段。
+fn click_volume_step(
+    event: On<PointerClick>,
+    steps: Query<&VolumeStep>,
+    mut bank: ResMut<SfxBank>,
+    mut sfx: ResMut<SfxQueue>,
+) {
+    // 事件落在箭头本身（文字挂 `Pickable::IGNORE` 退出了命中）。
+    let Ok(step) = steps.get(event.entity) else {
+        return;
+    };
+    let v = bank.step_master(step.up);
     sfx.push(Sfx::Click);
     println!("▶ 主音量 {v:.2}");
 }
@@ -917,24 +1028,21 @@ fn click_window(_: On<PointerClick>, mut settings: ResMut<Settings>, mut sfx: Re
 
 /// 键盘开局。
 ///
-/// 与按钮走同一条 `start_first_room`：这里**不**再判一次"状态是不是 Menu"，
-/// 由 `run_if(in_state(AppState::Menu))` 保证——两处都判的话，将来改菜单
+/// 与按钮走同一条 `start_first_room`：这里**不**再判"状态是不是 Menu"，
+/// 由 `run_if(in_state(MenuState::Main))` 保证——两处都判的话，将来改菜单
 /// 的可见条件时会出现"看得见但按不了"。
 ///
-/// 但它必须判**页**：设置页上按空格去开一局，是玩家在调音量时误触
-/// 就能中新局的那种 bug。
+/// "只在主页生效"也从函数体里搬到了装配处：原来是一句
+/// `if *page != Main { return }`，而设置页上按空格开一局，正是玩家调音量时
+/// 误触就能中新局的那种 bug。现在那条规则由 `in_state` 承担，删不掉也漏不掉。
 fn menu_keys(
     keys: Res<ButtonInput<KeyCode>>,
-    page: Res<MenuPage>,
     mut commands: Commands,
     data: Res<GameData>,
     mut table: Table,
     roots: Query<Entity, With<GodRoot>>,
     mut next: ResMut<NextState<AppState>>,
 ) {
-    if *page != MenuPage::Main {
-        return;
-    }
     if !keys.just_pressed(KeyCode::Space) && !keys.just_pressed(KeyCode::Enter) {
         return;
     }
@@ -976,30 +1084,54 @@ fn auto_press_new_game(
     );
 }
 
-/// 按状态与页同步菜单显隐。
+/// 指针进入按钮：出声，并换成悬停配色。
 ///
-/// 只改 `display`，不生成/销毁实体：菜单里没有随时间变化的内容，
-/// 重建只是每局多分配一批实体。
-fn sync_menu_visibility(
-    state: Res<State<AppState>>,
-    page: Res<MenuPage>,
-    mut panes: Query<(&Pane, &mut Node)>,
+/// # 为什么"声音"和"颜色"是一个观察者
+///
+/// 它们一度只有声音（`sfx::hover_sfx`）。缺视觉的后果是：**音效一关，
+/// 鼠标划过按钮就完全没有反馈**——而关音效是设置页里一个正常操作。
+/// "悬停该有什么反应"是一个决定，写在一处；拆成两个观察者只是让每个按钮
+/// 多挂一次 `.observe()`，还多出一处"加按钮时忘挂视觉"的机会。
+///
+/// 配色从实体自己的 [`ButtonSkin`] 读，不看标记：菜单里有三种原色，
+/// 按标记查表就得维护一张与 spawn 点无任何同步保证的映射。
+fn hover_in(
+    event: On<PointerOver>,
+    skins: Query<&ButtonSkin>,
+    mut bgs: Query<&mut BackgroundColor>,
+    mut borders: Query<&mut BorderColor>,
+    mut queue: ResMut<SfxQueue>,
 ) {
-    let in_menu = *state.get() == AppState::Menu;
-    for (pane, mut node) in &mut panes {
-        let on = match pane {
-            Pane::Root => true,
-            Pane::Main | Pane::Intro => *page == MenuPage::Main,
-            Pane::Settings => *page == MenuPage::Settings,
-        };
-        let want = if in_menu && on {
-            Display::Flex
-        } else {
-            Display::None
-        };
-        if node.display != want {
-            node.display = want;
-        }
+    let Ok(skin) = skins.get(event.entity) else {
+        return;
+    };
+    queue.push(Sfx::Hover);
+    if let Ok(mut bg) = bgs.get_mut(event.entity) {
+        bg.0 = skin.hot_bg;
+    }
+    if let Ok(mut border) = borders.get_mut(event.entity) {
+        *border = BorderColor::all(skin.hot_border);
+    }
+}
+
+/// 指针离开按钮：恢复常态配色。
+///
+/// 恢复成什么色**不靠常量**，而是 spawn 时挂在实体上的那一对（[`ButtonSkin`]）。
+/// 这是这套写法的全部理由：颜色是实体数据，所以"恢复"与"设置"读的是同一份。
+fn hover_out(
+    event: On<PointerOut>,
+    skins: Query<&ButtonSkin>,
+    mut bgs: Query<&mut BackgroundColor>,
+    mut borders: Query<&mut BorderColor>,
+) {
+    let Ok(skin) = skins.get(event.entity) else {
+        return;
+    };
+    if let Ok(mut bg) = bgs.get_mut(event.entity) {
+        bg.0 = skin.bg;
+    }
+    if let Ok(mut border) = borders.get_mut(event.entity) {
+        *border = BorderColor::all(skin.border);
     }
 }
 
@@ -1010,6 +1142,14 @@ fn sync_menu_visibility(
 /// 回调能拿到 `ResMut`，但拿不到"别的实体上的 `Text`"——那需要一条
 /// 带过滤的 `Query`，而每个回调各写一份过滤条件是四份要同步维护的
 /// 字符串键。这里反过来：回调只改状态，这一处负责"状态长什么样"。
+///
+/// # 为什么仍然每帧对账
+///
+/// 它只在设置页跑（`run_if(in_state(MenuState::Settings))`），
+/// 而这一页上"值变了"的唯一来源就是那四个按钮——四个字符串比较比
+/// 维护一份"哪个资源变了"的条件便宜。**进页第一帧也要刷**，而
+/// "刚进这一页"在 `Update` 里没有一个干净的表达（`Added<SettingsValue>`
+/// 能表达，但它与"值变了"是两条独立的触发路径，合成一个系统反而更绕）。
 fn sync_settings_text(
     bank: Res<SfxBank>,
     settings: Res<Settings>,
@@ -1074,24 +1214,60 @@ mod tests {
     /// 而那不是 bug 崩溃，是一条没人会写进回归清单的体验问题。
     #[test]
     fn 菜单默认落在主页() {
-        assert_eq!(MenuPage::default(), MenuPage::Main);
+        assert_eq!(MenuState::default(), MenuState::Main);
     }
 
     /// 开发期的起始页开关：认得的才切，其余一律主页。
     #[test]
     fn 起始页开关只认设置页() {
-        assert_eq!(initial_page(None), MenuPage::Main);
-        assert_eq!(initial_page(Some("")), MenuPage::Main);
+        assert_eq!(initial_page(None), MenuState::Main);
+        assert_eq!(initial_page(Some("")), MenuState::Main);
         assert_eq!(
             initial_page(Some("settings")),
-            MenuPage::Settings,
+            MenuState::Settings,
             "截图要靠这一条直接落在设置页上"
         );
-        assert_eq!(initial_page(Some(" 设置 ")), MenuPage::Settings);
+        assert_eq!(initial_page(Some(" 设置 ")), MenuState::Settings);
         assert_eq!(
             initial_page(Some("Settings")),
-            MenuPage::Main,
+            MenuState::Main,
             "大小写不对就回落：错值的后果应当是看到主页，不是黑屏"
         );
+    }
+
+    /// 每种皮肤的悬停配色都必须与常态**可辨**。
+    ///
+    /// 这条钉的是这轮改动的全部目的：悬停要有视觉反馈。
+    /// 一个"hot 与常态相同"的皮肤不会报错、不会警告，只会让那个按钮
+    /// 在鼠标划过时一声不响也不变色——而那正是改动前的样子。
+    ///
+    /// 四项分开断言而不是"全部一样"，是为了让失败信息直接指出是哪一种。
+    #[test]
+    fn 每种皮肤的悬停都与常态可辨() {
+        for (name, skin) in [
+            ("emphasis", skin_emphasis()),
+            ("normal", skin_normal()),
+            ("disabled", skin_disabled()),
+            ("row", skin_row()),
+        ] {
+            assert!(
+                skin.hot_bg != skin.bg || skin.hot_border != skin.border,
+                "{name} 的悬停配色与常态完全相同：鼠标划过时不会有任何视觉反馈"
+            );
+        }
+    }
+
+    /// 设置页的行常态**不画底色**。
+    ///
+    /// 整行可点时，一个常驻底色会让"这一行是个按钮"和"这一行是个分隔线"
+    /// 看起来一样。悬停时才给底色，那一下才说明"这里能点"。
+    #[test]
+    fn 设置行常态不画底色() {
+        assert_eq!(
+            skin_row().bg,
+            Color::NONE,
+            "常态有底色的话，整行可点区看起来会像一块面板而不是一行设置"
+        );
+        assert_ne!(skin_row().hot_bg, Color::NONE, "悬停必须给底色");
     }
 }

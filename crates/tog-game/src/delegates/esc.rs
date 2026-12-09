@@ -30,7 +30,7 @@
 use bevy::prelude::*;
 
 use crate::cards::Shop;
-use crate::menu::MenuPage;
+use crate::menu::MenuState;
 use crate::sfx::{Sfx, SfxQueue};
 use crate::state::AppState;
 
@@ -58,11 +58,11 @@ pub(crate) enum BackLayer {
 /// `shop.open` 即使为真也不认——否则会变成"战斗中的 ESC 去关一个看不见的面板"，
 /// 玩家按了没反应，还以为键坏了。
 #[must_use]
-pub(crate) fn back_layer(state: AppState, page: MenuPage, shop_open: bool) -> BackLayer {
+pub(crate) fn back_layer(state: AppState, menu: MenuState, shop_open: bool) -> BackLayer {
     match state {
-        AppState::Menu => match page {
-            MenuPage::Settings => BackLayer::MenuSettings,
-            MenuPage::Main => BackLayer::Root,
+        AppState::Menu => match menu {
+            MenuState::Settings => BackLayer::MenuSettings,
+            MenuState::Main => BackLayer::Root,
         },
         AppState::Intro => BackLayer::Intro,
         AppState::Ready if shop_open => BackLayer::Shop,
@@ -76,13 +76,12 @@ pub(crate) struct EscPlugin;
 
 impl Plugin for EscPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, esc_back)
-            // 回主菜单时永远落在主页：否则下一局开始前会看到上一局留着的设置页。
-            .add_systems(OnEnter(AppState::Menu), |mut page: ResMut<MenuPage>| {
-                if *page != MenuPage::Main {
-                    *page = MenuPage::Main;
-                }
-            });
+        // 这里曾经还有一个 `OnEnter(AppState::Menu)` 系统，负责"回主菜单时
+        // 把页重置回主页"——否则下一局开始前会看到上一局留着的设置页。
+        // `MenuState` 改成子状态之后它是多余的：离开 `Menu` 时子状态资源被
+        // 移除，再进来时重新走 `should_exist`，默认值就是主页。
+        // **重置从"谁记得做"变成了状态机的固有行为。**
+        app.add_systems(Update, esc_back);
     }
 }
 
@@ -90,17 +89,24 @@ impl Plugin for EscPlugin {
 fn esc_back(
     keys: Res<ButtonInput<KeyCode>>,
     state: Res<State<AppState>>,
-    mut page: ResMut<MenuPage>,
+    // `Option`：`State<MenuState>` 只在 `AppState::Menu` 期间存在，
+    // 而这条系统要在所有状态上跑（序章 / 整备 / 结算都要能按 ESC）。
+    // 用 `Res` 会在第一个非菜单帧就 panic——而那时离"菜单能用"还差得很远。
+    menu: Option<Res<State<MenuState>>>,
     mut shop: ResMut<Shop>,
     mut next: ResMut<NextState<AppState>>,
+    // 与 `State<MenuState>` 不同，`NextState<MenuState>` 是常驻资源
+    // （`add_sub_state` 里 `init_resource` 插的，不随状态移除）。
+    mut next_menu: ResMut<NextState<MenuState>>,
     mut sfx: ResMut<SfxQueue>,
 ) {
     if !keys.just_pressed(KeyCode::Escape) {
         return;
     }
-    match back_layer(*state.get(), *page, shop.open) {
+    let menu = menu.map_or(MenuState::Main, |s| *s.get());
+    match back_layer(*state.get(), menu, shop.open) {
         BackLayer::MenuSettings => {
-            *page = MenuPage::Main;
+            next_menu.set(MenuState::Main);
             sfx.push(Sfx::Click);
         }
         BackLayer::Shop => {
@@ -133,11 +139,11 @@ mod tests {
     #[test]
     fn 菜单里按页退() {
         assert_eq!(
-            back_layer(AppState::Menu, MenuPage::Settings, false),
+            back_layer(AppState::Menu, MenuState::Settings, false),
             BackLayer::MenuSettings
         );
         assert_eq!(
-            back_layer(AppState::Menu, MenuPage::Main, false),
+            back_layer(AppState::Menu, MenuState::Main, false),
             BackLayer::Root,
             "主页已经是根：再往上没有东西可退"
         );
@@ -147,11 +153,11 @@ mod tests {
     #[test]
     fn 整备期先退商店面板() {
         assert_eq!(
-            back_layer(AppState::Ready, MenuPage::Main, true),
+            back_layer(AppState::Ready, MenuState::Main, true),
             BackLayer::Shop
         );
         assert_eq!(
-            back_layer(AppState::Ready, MenuPage::Main, false),
+            back_layer(AppState::Ready, MenuState::Main, false),
             BackLayer::Root,
             "没开面板时整备期的上一级是根——退到主菜单等于扔掉这一局"
         );
@@ -165,7 +171,7 @@ mod tests {
     fn 交战与结算不会被退回主菜单() {
         for state in [AppState::Battle, AppState::Map, AppState::Reward] {
             assert_eq!(
-                back_layer(state, MenuPage::Main, false),
+                back_layer(state, MenuState::Main, false),
                 BackLayer::Root,
                 "{state:?} 的上一级是根"
             );
@@ -176,7 +182,7 @@ mod tests {
     #[test]
     fn 序章退回主菜单() {
         assert_eq!(
-            back_layer(AppState::Intro, MenuPage::Main, false),
+            back_layer(AppState::Intro, MenuState::Main, false),
             BackLayer::Intro
         );
     }
@@ -188,7 +194,7 @@ mod tests {
     #[test]
     fn 战斗里不认商店面板() {
         assert_eq!(
-            back_layer(AppState::Battle, MenuPage::Main, true),
+            back_layer(AppState::Battle, MenuState::Main, true),
             BackLayer::Root
         );
     }
@@ -197,7 +203,7 @@ mod tests {
     #[test]
     fn 结束态退回主菜单() {
         assert_eq!(
-            back_layer(AppState::RunOver, MenuPage::Main, false),
+            back_layer(AppState::RunOver, MenuState::Main, false),
             BackLayer::RunOver
         );
     }

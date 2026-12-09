@@ -150,7 +150,6 @@ fn build_hero_face(
         }),
         CardBorder(accent),
         CardRoot,
-        Pickable::default(),
     ));
 
     // ① 立绘区
@@ -417,7 +416,6 @@ fn build_plain_face(
         BorderColor::all(if selected { INK_HOT } else { accent }),
         CardBorder(accent),
         CardRoot,
-        Pickable::default(),
     ));
 
     // ① 类型标签。它比名字更靠上，因为"这是什么"比"它叫什么"重要——

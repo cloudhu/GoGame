@@ -217,14 +217,6 @@ impl SfxBank {
     }
 }
 
-/// 悬停音效。挂在按钮上（`observe`）。
-///
-/// 只给**按钮**用，不给棋盘格子和卡牌用：格子的悬停每帧都会因为鼠标
-/// 划过一片区域而连续触发，那不是"我在选这个"，是"鼠标从上面路过"。
-pub(crate) fn hover_sfx(_: On<PointerOver>, mut queue: ResMut<SfxQueue>) {
-    queue.push(Sfx::Hover);
-}
-
 /// 音效插件。
 pub(crate) struct SfxPlugin;
 

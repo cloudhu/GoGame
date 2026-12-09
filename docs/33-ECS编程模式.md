@@ -1657,3 +1657,191 @@ if !stale { return; }
   买一张后剩余两格**不换实体**（肉眼等价，靠单测钉）；
 - 自动局跑 45 秒（`TOG_AUTOPLAY/TOG_AUTOFLOW/TOG_AUTO_DEPLOY`），
   买卖与补货路径走满，无 panic、无 ERROR。
+
+---
+
+## 17. 一屏 = 一个状态：主菜单那一课
+
+对照官方 `showcase/game_menu.rs`（785 行）审了一遍 `ui/menu.rs`（1100 行）。
+结论不是"官方写法更好"，而是：**我们借错了一条，也漏了一条，还写错了一条事实。**
+
+### 17.1 官方示例里真正值得借的，不是 `Button` 控件
+
+它有三个 `mod`（`splash` / `menu` / `game`），每个都长一个样：
+
+```rust
+// showcase_game_menu.rs:245-269
+.init_state::<MenuState>()
+.add_systems(OnEnter(MenuState::Main), main_menu_setup)
+.add_systems(OnEnter(MenuState::Settings), settings_menu_setup)
+// 每个 setup 里第一件事：
+DespawnOnExit(MenuState::Main),
+```
+
+**一屏 = 一个状态 = 一棵随状态生灭的实体树。** 建屏、清屏、门控三件事各归其位，
+没有任何一处需要"记得去同步"。
+
+本项目把 `AppState::Menu` 用对了（`menu.rs` 开头那段"浮层会让 `auto_deploy`
+在背后布阵"的论证，官方示例里没有，因为它没有真实游戏），但**菜单内部的两页
+退化成了 `Resource` + 每帧投影**。于是同一个判断写了四处：
+
+| 位置 | 当时的写法 |
+|---|---|
+| 建屏 | `display: show(*page == Main)` 预先算好 |
+| 切页 | `*page = Settings`，等别的系统把 `display` 改掉 |
+| 键盘 | `if *page != Main { return }` |
+| ESC | `back_layer` 里 `match page` |
+
+`menu.rs` 的注释里记着这次翻车的另一半：原来挂 `resource_changed::<State<AppState>>`，
+加第二页之后 `MenuPage` 变了而状态没变——**设置页点下去画面不变**。
+当时的修法是"每帧对账兜底"，而那是用一次遍历去补一个本该由状态承担的生命周期。
+
+改成 `SubStates` 之后：`sync_menu_visibility` 整个系统删掉、`Pane` 枚举删掉、
+键盘与 ESC 各一行 `in_state`、切页写 `NextState`。
+
+**判据**：一个 `Resource` 如果同时满足"决定画什么"和"被多个系统读来分支"，
+它就不是数据，是状态。
+
+### 17.2 为什么手写 `SubStates` 而不 `derive`
+
+`derive` 的 `should_exist` 恒返回 `Default`。而 `TOG_MENU_PAGE=settings`
+要**一进来就落在设置页**（这个环境点不了鼠标，排版对不对只有截图能回答）。
+derive 只能"先进主页、下一帧再跳"——建一次再拆一次，实机上一闪，
+截图可能正好拍到闪的那一帧。
+
+手写之后初始值就是 `should_exist` 的返回值：
+
+```rust
+impl SubStates for MenuState {
+    type SourceStates = AppState;
+    fn should_exist(sources: Self::SourceStates) -> Option<Self> {
+        match sources {
+            // 非纯逻辑只有"读环境变量"这一句，判据本身在 `initial_page` 里，
+            // 于是"认不出的值怎么办"仍然可以单测。
+            AppState::Menu => Some(initial_page(std::env::var("TOG_MENU_PAGE").ok().as_deref())),
+            _ => None,
+        }
+    }
+}
+```
+
+`TOG_SIM_INPUT` 那条路径顺便被这个函数收掉了：它返回 `None`，
+`MenuState` 根本不存在，两个页 setup 都不会跑——不需要在三个函数里各写一句
+`if route == Skip { return }`。
+
+### 17.3 子状态的两个坑
+
+**坑一：`State<S>` 在父状态之外不存在。**
+
+```rust
+// esc.rs —— 这条系统要在所有状态上跑（序章 / 整备 / 结算都要能按 ESC）
+menu: Option<Res<State<MenuState>>>,
+```
+
+用 `Res` 会在第一个非菜单帧 panic。而 `NextState<S>` 不一样：它是
+`add_sub_state` 里 `init_resource` 插的**常驻**资源，不随状态移除，可以直接 `ResMut`。
+两个类型长得像，生命周期完全不同。
+
+**坑二：重置变成了状态机的固有行为。**
+
+原来 `esc.rs` 里有一个 `OnEnter(AppState::Menu)` 匿名系统，负责"回主菜单时把页
+重置回主页"——否则下一局开始前会看到上一局留着的设置页。
+子状态退出时资源被移除、再进来时重新走 `should_exist`，默认值就是主页。
+**那条系统可以删掉，而"重置"这件事反而更可靠了**：它不再依赖谁记得注册。
+
+### 17.4 悬停反馈：颜色是实体数据，不是全局常量
+
+官方示例有一对观察者改按钮底色（`on_button_over_style` / `on_button_out_style`）。
+本项目只有 `hover_sfx` —— 推一个音效，**画面零变化**。而音效是可以在设置页关掉的：
+关掉之后鼠标划过按钮就完全没有反馈。
+
+补视觉时撞上一个结构问题：`PointerOut` 要知道"恢复成什么色"，而菜单有三种原色
+（强调按钮 / 普通按钮 / 灰掉的「读取存档」）。颜色散在 spawn 点的字面量里，
+恢复时就只能"按标记查一张表"——那张表与 spawn 点之间没有任何东西保证同步。
+
+正解是把颜色挂到实体上：
+
+```rust
+#[derive(Component, Debug, Clone, Copy)]
+struct ButtonSkin {
+    bg: Color,         // 常态底色（`Color::NONE` = 不画）
+    border: Color,     // 常态边框
+    hot_bg: Color,     // 悬停底色
+    hot_border: Color, // 悬停边框
+}
+```
+
+于是 `hover_in` / `hover_out` 都是无分支的：读自己身上的两对颜色，写其中一对。
+**"恢复"与"设置"读的是同一份**，这是这套写法的全部理由。
+
+顺手把 `VolumeDown` / `VolumeUp` 两个零字段标记合成 `VolumeStep { up: bool }`：
+两个标记意味着两个组件类型、两个回调、两段只差一个布尔的实现。
+带载荷之后"方向"是数据，加"静音"只是多一个变体。
+
+### 17.5 `DespawnOnExit` 替掉手写清理
+
+`intro.rs` 原来有一个只干一件事的系统：
+
+```rust
+.add_systems(OnExit(AppState::Intro), cleanup_intro)
+fn cleanup_intro(mut commands: Commands, roots: Query<Entity, With<IntroRoot>>) { ... }
+```
+
+`DespawnOnExit(AppState::Intro)` 挂在根实体上就是它。差别不在代码量，
+在**漏掉的后果**：这块是全屏铺底 + `GlobalZIndex(80)`，忘了清理的症状是
+"字幕盖在棋盘上"且吃掉所有点击，表现为"进游戏后点什么都没反应"——
+一个不会报错、也很难归因的失效。挂在实体上之后，"漏"这件事没有位置可发生。
+
+### 17.6 一条被写错四次的框架事实：UI 节点默认就参与拾取
+
+`menu.rs` 里曾经写着（`hud.rs` / `cards/panel.rs` / `route.rs` 各有一份同义句）：
+
+> **必须可拾取**：UI 节点的默认行为是不参与拾取，不挂它的话点击会穿过菜单
+
+**这是 0.14 的 `FocusPolicy` 语义，在 0.20 不成立。** 三处源码：
+
+```rust
+// bevy_ui-0.20.1/src/picking_backend.rs:8-10（模块文档）
+//! Nodes without the `Pickable` component will still trigger events
+//! and block items below it from being hovered.
+
+// bevy_picking-0.20.1/src/hover.rs:284-288
+} else {
+    pointer_entity_set.insert(*entity, pick_data.clone()); // Emit events by default
+    break;                                                 // Entities block by default
+}
+
+// bevy_picking-0.20.1/src/lib.rs:219
+/// Entities without the [`Pickable`] component will block by default.
+```
+
+而 `Pickable::default()` 恰好是 `{ should_block_lower: true, is_hoverable: true }`
+（`lib.rs:248-255`）——**与"不挂"完全等价**。全项目 27 处 `Pickable::default()`
+是空转，删掉行为不变。
+
+要留的是 `Pickable::IGNORE`（103 处）：它让**文字**退出命中，
+于是鼠标停在字上时命中的是按钮本体而不是那行 `Text`。
+`Pickable::IGNORE` = `{ should_block_lower: false, is_hoverable: false }`，
+两种字段各有含义，别把 `IGNORE` 理解成"不可见"。
+
+> 为什么这条值得单独写一节：错误的注释会让后面每一个新 UI 都照抄一遍
+> `Pickable::default()`，并且把"漏挂会出 bug"的因果解释错。
+> 一条能查到源码的结论，比十行"约定"值钱。
+
+### 17.7 官方示例里不跟的三条
+
+| 官方做法 | 为什么不跟 |
+|---|---|
+| `children![]` 宏（本项目 0 处 / `with_children` 57 处） | 本项目每个按钮要 `.observe(click).observe(hover_in).observe(hover_out)`，宏返回的是 bundle，**链不上 observer**；菜单还有 `if !intro.is_empty()` 这类条件分支。硬改会让两种风格混在同一函数里。 |
+| `Button` + `ActivateOnPress` widget | 它带来 `Pressed` 状态、`PointerDragEnd` / `PointerCancel` 的按下态清理、键盘 Enter/Space 激活。但本项目的 `On<PointerClick>` 已经够用（picking 的 click 本身就是按下+释放配对），键盘开局也单独实现了。**不是"官方用了就要跟"，是"缺什么补什么"。** |
+| 一个 `MenuButtonAction` 枚举 + 一个分派观察者 | 官方 5 个 action 里 4 个只碰 `NextState`，并集参数很小。本项目 9 个回调各要不同资源（`SfxBank` / `Settings` / `MenuState` / `MenuHint` 查询），合并后那个观察者要吃 8 个参数——**为统一付出的代价大于收益**。 |
+
+### 17.8 验收面
+
+- `cargo test -p tog-game`：275 通过（+2）。新增两条钉的是这次改动的目的本身：
+  「每种皮肤的悬停都与常态可辨」（一个 hot 等于常态的皮肤不报错，只让按钮
+  划过时一声不响也不变色——那正是改动前的样子）、「设置行常态不画底色」；
+- 实机四连：裸跑主页 / `TOG_MENU_PAGE=settings` / `TOG_INTRO=1` / `TOG_SIM_INPUT`
+  ——前三张截图肉眼对版，第四条**无 panic**（这条最关键：`esc_back` 里的
+  `Option<Res<State<MenuState>>>` 就是为它写的）；
+- `cargo clippy -- -D warnings` 零 error；`cargo fmt --check` 干净。

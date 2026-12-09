@@ -148,10 +148,6 @@ fn caret(s: &IntroState, cfg: &tog_config::narrative::NarrativeFile) -> &'static
     }
 }
 
-/// 序章面板的根。全屏铺底，挡住后面的一切（包括整备页残留）。
-#[derive(Component)]
-struct IntroRoot;
-
 /// 两段文字用**一条**查询区分。
 ///
 /// 两个 `Single<&mut Text>` 会触发 B0001：Bevy 无法证明它们不指向同一实体，
@@ -178,23 +174,12 @@ impl Plugin for IntroPlugin {
                 )
                     .chain(),
             )
-            .add_systems(OnExit(AppState::Intro), cleanup_intro)
             .add_systems(
                 Update,
                 (tick_intro, intro_input, refresh_intro)
                     .chain()
                     .run_if(in_state(AppState::Intro)),
             );
-    }
-}
-
-/// 离开序章时把面板整棵拆掉。
-///
-/// UI 是实体，不随状态自动消失。留着它切进整备就是"字幕盖在棋盘上"——
-/// 而且它 `GlobalZIndex(80)` + 全屏铺底，会吃掉所有点击，症状是"进游戏后点什么都没反应"。
-fn cleanup_intro(mut commands: Commands, roots: Query<Entity, With<IntroRoot>>) {
-    for root in &roots {
-        commands.entity(root).despawn();
     }
 }
 
@@ -215,9 +200,20 @@ fn setup_intro(mut commands: Commands) {
             },
             BackgroundColor(Color::srgb(0.035, 0.045, 0.075)),
             // 根要吃点击：任意键/点击都能推进，点击边缘也算。
-            Pickable::default(),
+            // 这里不挂 `Pickable` 也照样接收事件并阻挡下层（`bevy_ui` 的
+            // picking backend 对没有该组件的节点默认 block），正是要的行为。
             GlobalZIndex(80),
-            IntroRoot,
+            // 离开序章时整棵拆掉。
+            //
+            // 它曾经是一个手写的 `OnExit(AppState::Intro)` 系统
+            // （`cleanup_intro` 遍历 `IntroRoot` 逐个 despawn）。那条系统
+            // 唯一的职责就是这件事，而 `DespawnOnExit` 就是它——差别在于
+            // 前者要有人记得注册，后者挂在实体上、跟着实体走。
+            //
+            // 漏掉清理的后果不是崩溃：这块是全屏铺底 + `GlobalZIndex(80)`，
+            // 留着它切进整备就是"字幕盖在棋盘上"且吃掉所有点击，
+            // 症状是"进游戏后点什么都没反应"。
+            DespawnOnExit(AppState::Intro),
         ))
         .with_children(|root| {
             root.spawn((

@@ -280,7 +280,6 @@ fn setup_talent_panel(mut commands: Commands) {
                             // 天赋面板里的行可拾取：悬停要看详情。
                             // 面板本身 Full-Screen 遮挡由中间那块 panel 承担，
                             // 这里只占三行，不会吃掉棋盘。
-                            Pickable::default(),
                             TalentRow(i),
                             crate::inspect::Inspectable(crate::inspect::Target::Talent(i)),
                         ))
@@ -837,10 +836,9 @@ fn setup_hud(mut commands: Commands, data: Res<crate::data::GameData>) {
             },
             BackgroundColor(Color::srgba(0.11, 0.09, 0.05, 0.92)),
             BorderColor::all(INK_HOT),
-            // UI 节点**不挂 `Pickable` 就是不参与拾取**。
-            // 少了这一行，按钮画得出来、看得见、点下去什么都没有——
-            // 而"点了没反应"和"这个按钮不存在"在画面上是同一件事。
-            Pickable::default(),
+            // 不必挂 `Pickable`：没有该组件的 UI 节点默认就接收事件并阻挡下层。
+            // 真正要显式挂的是**文字**上的 `Pickable::IGNORE`——不挂它，
+            // 鼠标停在字上时命中的是文字而不是按钮本体。
             BattleButton,
         ))
         .with_children(|b| {

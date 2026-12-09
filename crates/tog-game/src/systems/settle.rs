@@ -159,9 +159,9 @@ fn setup_reward_panel(mut commands: Commands) {
                 panel_node(560.0),
                 BackgroundColor(PANEL),
                 BorderColor::all(INK_HOT),
-                // 面板本身可拾取：它盖在棋盘正中，若点穿，玩家会在
+                // 面板挡住下层：它盖在棋盘正中，若点穿，玩家会在
                 // "看结算"的时候顺手布阵——而那时候棋盘上的模型是上一场的。
-                Pickable::default(),
+                // 不必挂 `Pickable`：没有该组件的 UI 节点默认就阻挡。
             ))
             .with_children(|panel| {
                 panel.spawn((Text::new(""), text_style(16.0, INK_HOT), RewardTitle));
@@ -178,7 +178,6 @@ fn setup_over_panel(mut commands: Commands) {
                 panel_node(600.0),
                 BackgroundColor(PANEL),
                 BorderColor::all(INK_HOT),
-                Pickable::default(),
             ))
             .with_children(|panel| {
                 panel.spawn((Text::new(""), text_style(20.0, INK_HOT), OverTitle));

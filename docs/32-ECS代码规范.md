@@ -688,6 +688,16 @@ pub(crate) use ui::{cards, hud, inspect, …};
       "按已有兄弟数下标"必须算上本帧 spawn 的那些。
 - [ ] 有派生状态被烤进实体了吗（"已上阵"→边框）？→ 改成每帧原地写，
       不要靠重建来同步。
+- [ ] "现在在哪一屏"是 `Resource` 还是 `State`？它同时决定画什么、又被多处读来
+      分支 → 它是状态。用 `SubStates` + `OnEnter` / `DespawnOnExit`，
+      别写"每帧把资源投影到 `Display` 上"的系统（`docs/33 §17`）。
+- [ ] 这块 UI 随状态生灭吗？随 → 根上挂 `DespawnOnExit(S)`，
+      别写只干这一件事的 `OnExit` 系统。
+- [ ] 悬停有**视觉**反馈吗？只推音效的话，音效一关就完全没有反馈；
+      配色要挂在实体上（`ButtonSkin` 一类），否则 `PointerOut` 不知道恢复成什么。
+- [ ] 挂了 `Pickable::default()` 吗？→ **删掉**：没有该组件的 UI 节点默认就
+      接收事件并阻挡下层（`bevy_ui` 的 picking backend）。要留的是**文字**上的
+      `Pickable::IGNORE`，它才是"让命中落到按钮本体"的那一个（`docs/33 §17.6`）。
 
 **查询形态**
 

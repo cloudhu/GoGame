@@ -194,10 +194,13 @@ fn main() -> AppExit {
         // 由 `SfxPlugin` 的 `Startup` 建，而这里只登记 `Update`，
         // 顺序其实不影响；写在这儿是为了让"设置和音频有关"看得见。
         settings::SettingsPlugin,
-        // ESC 的层表。必须排在 `MenuPlugin` 之后：它读 `MenuPage`，
-        // 而那个资源是 `MenuPlugin` 的 `init_resource` 插的。
-        // 反了的话读的是一个还不存在的资源（Bevy 会跳过整个系统，
+        // ESC 的层表。必须排在 `MenuPlugin` 之后：它读 `State<MenuState>`，
+        // 而那个子状态是 `MenuPlugin` 的 `add_sub_state` 注册的。
+        // 反了的话读的是一个还不存在的状态类型（Bevy 会跳过整个系统，
         // 于是 ESC 全线失效——而它不会报错）。
+        //
+        // 注意 `State<MenuState>` 在菜单之外**不存在**（子状态随父状态生灭），
+        // 所以 `esc_back` 用的是 `Option<Res<State<MenuState>>>`。
         esc::EscPlugin,
         // 敌方棋手的经验账本。它的回合结算读 `Session::round_no`，
         // 而那个字段由 `FlowPlugin` 的结算写——两者都在 `Update`/状态
