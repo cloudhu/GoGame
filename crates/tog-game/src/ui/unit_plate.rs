@@ -32,7 +32,7 @@ use bevy::transform::TransformSystems;
 use bevy::window::PrimaryWindow;
 
 use crate::components::enemy::EnemyMarker;
-use crate::components::god::GodRoot;
+use crate::components::god::{DeadGod, GodRoot};
 use crate::hud::{INK, text_style};
 use crate::resources::board::Roster;
 use crate::resources::enemy::EnemyPreview;
@@ -369,7 +369,12 @@ struct Sources<'w> {
 /// 每帧：增删牌、摆位置、写数值。
 fn sync_plates(
     mut commands: Commands,
-    gods: Query<(&GodRoot, &GlobalTransform)>,
+    // `Without<DeadGod>`：阵亡表现从挂上它到挂上 `Fallen` 之间（0.56 秒）
+    // 尸体还是可见的，而 `player_down` 只认"会话还在"那一刻。一波结束时
+    // 会话被整个移除，`player_down` 立刻变成 false，于是牌会**重新长出来**
+    // 挂在一具正在化掉的尸体头顶——牌是最直接的"这尊还活着"的信号，
+    // 不能让它在尸体上闪一下。
+    gods: Query<(&GodRoot, &GlobalTransform), Without<DeadGod>>,
     enemies: Query<(&EnemyMarker, &GlobalTransform)>,
     sources: Sources,
     screen: Screen,

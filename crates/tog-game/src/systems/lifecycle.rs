@@ -111,6 +111,66 @@ pub(crate) fn phase_from(session_present: bool, alive: Option<bool>) -> GodPhase
     }
 }
 
+/// 阵亡表现还没播完时，状态机必须让路。
+///
+/// # 判据为什么是 `Fallen` 而不是一个计时器
+///
+/// `DeadGod` 说"这具尸体有动画在播"，`Fallen` 说"它已经演完、退出了视野"。
+/// 两者同时为真才是"动画播完"——这正是 `animate_deaths` 在 `gone` 之后
+/// 那两步的终点（见 [`gone_step`]），所以不存在"计时器到点了但画面还没完"
+/// 的第三种状态。
+///
+/// # 为什么必须有这道闸
+///
+/// 规则层的"这一波结束了"会把会话整个移除，于是 `phase_of` 立刻从
+/// `Died` 翻回 `Prepare`。没有闸的话，一波在 0.56 秒内结束时，倒下动画
+/// 会被"复活"截在半路——而当年正是为了绕开这件事，才把 `Fallen` 提前到
+/// 阵亡那一帧（见 `Fallen` 的文档）。那道闸换回来的是**动画能播完**，
+/// 代价只是"尸体多留在默认查询里 0.56 秒"，而 0.56 秒内没有任何系统
+/// 会因为多看见一具尸体而算错——战斗判据全在规则层（`battle.units[].alive`）。
+#[must_use]
+pub(crate) fn holds_pose(dead: bool, fallen: bool) -> bool {
+    dead && !fallen
+}
+
+/// 化完之后还要做什么：**先藏一帧，再退出业务查询**。
+///
+/// # 为什么不能一步做完
+///
+/// `Fallen` 是禁用组件，被禁用的实体连**可见性传播**都进不去——
+/// `visibility_propagate_system` 的 `changed` 查询与 `visibility_query`
+/// 都是默认过滤（对比 `propagate_transforms_for::<Allow<Fallen>>`，那条至少
+/// 还有 `Allow` 可用，这里连参数都没有）。于是同帧"写 Hidden + 挂 Fallen"
+/// 的结局是：Hidden 停在根节点上，三层子实体的 `InheritedVisibility`
+/// 还是上一帧的 `true`，它们照旧画——只不过 `GlobalTransform` 也冻住了。
+/// 症状和"尸体站着不动"是同一个病根：**禁用跑在了传播前面**。
+///
+/// 分成两步之后，中间那一帧的 PostUpdate 会把 `false` 铺满整棵子树，
+/// 下一帧再禁用就只是"从所有业务查询里消失"，不再承担"让人看不见"这件事。
+///
+/// # 为什么用 `Visibility` 而不是再插一个标记组件
+///
+/// `Hidden` 本身就是"已经藏过了"的证据，多插一个组件就多一处可能不同步的状态。
+#[must_use]
+pub(crate) fn gone_step(hidden: bool, fallen: bool) -> GoneStep {
+    match (hidden, fallen) {
+        (_, true) => GoneStep::Done,
+        (true, false) => GoneStep::Disable,
+        (false, false) => GoneStep::Hide,
+    }
+}
+
+/// [`gone_step`] 的三种落点。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GoneStep {
+    /// 这一帧只写 `Visibility::Hidden`，留给传播系统一帧。
+    Hide,
+    /// 已经藏过一帧，可以挂 `Fallen` 退出所有业务查询了。
+    Disable,
+    /// 已经禁用，什么都不用做。
+    Done,
+}
+
 /// 把规则层的存活判据投影成三个互斥的状态组件。
 ///
 /// 只在状态真正变化时改组件：每帧先 `remove` 再 `insert` 会让 Archetype
@@ -132,6 +192,8 @@ fn sync_god_lifecycle(
             // 读 `Fallen` 只为了知道"它现在是不是被禁用着"，
             // **不足以让查询看见它**——见下面 `Allow<Fallen>`。
             Option<&Fallen>,
+            // 阵亡表现播到哪儿了。见下面 `holds_pose`。
+            Option<&DeadGod>,
         ),
         // 这一条是**必须的**，不是保险。
         //
@@ -146,7 +208,16 @@ fn sync_god_lifecycle(
         Allow<Fallen>,
     >,
 ) {
-    for (entity, root, prepare, war, died, fallen) in &gods {
+    for (entity, root, prepare, war, died, fallen, dead) in &gods {
+        // 阵亡动画正在播：这一帧什么都不许改。
+        //
+        // 见 [`holds_pose`]。原先这里没有这道闸，症状是**一波在 0.56 秒内
+        // 结束时，倒下动画被"复活"截在半路**——所以当初的修法是把 `Fallen`
+        // 提前到阵亡那一帧挂上，让状态机看不见它。那个修法把渲染也一起关了
+        // （见 `Fallen` 的文档），于是动画根本没画出来。
+        if holds_pose(dead.is_some(), fallen.is_some()) {
+            continue;
+        }
         let want = phase_of(session.as_deref(), &roster, root.id);
         let have = if died.is_some() {
             GodPhase::Died
@@ -184,18 +255,18 @@ fn sync_god_lifecycle(
             GodPhase::War => {
                 commands.entity(entity).insert(WarState);
             }
-            // 阵亡瞬间就挂 `Fallen`，**不等死亡动画播完**。
+            // 阵亡只挂状态，**不挂 `Fallen`**。
             //
-            // 这是这一版最关键的取舍。最初写在 `animate_deaths` 的"化完"分支里，
-            // 实机跑出来 `Fallen` 一次都没加上：死亡动画 0.56s，而一波常常在
-            // 0.56s 内就结束了，`gone` 永远等不到 true。于是"禁用"这件事
-            // 只存在于理论里。
+            // `Fallen` 是禁用组件，它会让渲染也看不见这具尸体——不是"看不见
+            // 语义"，是 `Transform` / `Visibility` 的传播系统直接跳过被禁用的
+            // 实体，于是三层子实体（冠/身/底）**冻在原地继续画**：英雄不死、
+            // 也不倒，就那么直挺挺站着。实机症状正是"我方阵亡没有死亡动画"。
             //
-            // 挂在这里，语义也才对得上需求：**先退出战斗，再演死亡**。
-            // 阵亡那一刻起，敌方选靶、AOE 溅射、行军、收兵全都看不见它；
-            // 只有显式 `Allow<Fallen>` 的 `animate_deaths` 还看得见，负责演完。
+            // 所以 `Fallen` 的时机只能由动画决定，见 `animate_deaths` 的
+            // `gone` 分支：**演完再退出视野**。状态机这边只需要在动画期间
+            // 站住不动（`holds_pose`），别把半路的尸体翻回"整备"。
             GodPhase::Died => {
-                commands.entity(entity).insert((DiedState, Fallen));
+                commands.entity(entity).insert(DiedState);
             }
         };
 
@@ -316,6 +387,8 @@ fn animate_deaths(
             &mut Visibility,
             Option<&DiedState>,
             Option<&mut DeadGod>,
+            // 只为了"演完之后不再每帧重复插一次"。
+            Option<&Fallen>,
         ),
         (
             Without<crate::components::enemy::EnemyMarker>,
@@ -334,7 +407,7 @@ fn animate_deaths(
     let dt = time.delta_secs();
     let max_level = f32::from(data.rules.level.range().max).max(1.0);
 
-    for (entity, root, mut t, mut vis, died, dead) in &mut gods {
+    for (entity, root, mut t, mut vis, died, dead, fallen) in &mut gods {
         if died.is_some() {
             let (age, base, base_scale) = match dead {
                 Some(mut d) => {
@@ -374,15 +447,39 @@ fn animate_deaths(
             t.translation = at;
             t.scale = scale;
             if gone {
-                // 化完了：只负责"不可见"。
+                // 化完了：藏起来，并**在这一帧**才挂 `Fallen`。
                 //
-                // `Fallen` 早在阵亡那一帧就由 `sync_god_lifecycle` 挂上了，
-                // 这里**不再重复 insert**——那会让"禁用"退化成"动画播完才禁用"，
-                // 而实机上动画常常播不完（一波 0.56s 内就结束了）。
+                // # 为什么 `Fallen` 必须等到这里（2026-12-09 用户报的 bug）
+                //
+                // `Fallen` 是禁用组件，而禁用不只挡查询：`TransformSystems::Propagate`
+                // 与可见性传播用的也是默认查询，被禁用的根实体连同整棵子树
+                // **一起被跳过**。于是三层子实体（冠/身/底）保留着最后一份
+                // `GlobalTransform`，继续按原样画在棋盘上——英雄既不倒下、
+                // 也不消失，只是站着不动。而 `animate_deaths` 明明每帧都在写
+                // `Transform`，日志也照打"倒下"，只有画面是死的。
+                //
+                // 所以时序只能是：**先演完，再退出视野**。阵亡那一刻只挂
+                // `DiedState`（见 `sync_god_lifecycle`），`Fallen` 由这里补。
+                // 动画期间状态机让路（`holds_pose`），所以"一波 0.56s 内结束
+                // 会把动画截断"那个老问题不会再回来。
                 //
                 // `Visibility::Hidden` 沿 `ChildOf` 继承：父节点一隐藏，
-                // 三层子实体（冠/身/底座）一起不可见。
-                *vis = Visibility::Hidden;
+                // 三层子实体一起不可见。但它**也**要等一帧——传播系统
+                // （`visibility_propagate_system`）的 `changed` 查询与
+                // `visibility_query` 都是默认过滤，禁用之后这棵树同样进不去，
+                // Hidden 就停在根节点上，子实体仍按 `Inherited` 继续画。
+                //
+                // 所以分两步落（见 [`gone_step`]）：这一帧只写 Hidden，让传播
+                // 系统在 PostUpdate 里把三层子实体的 `InheritedVisibility` 翻成
+                // false；下一帧才挂 `Fallen` 退出所有业务查询。一帧的代价换掉
+                // "尸体隐身失败"这种只在某些帧序下复现的 bug。
+                match gone_step(matches!(*vis, Visibility::Hidden), fallen.is_some()) {
+                    GoneStep::Hide => *vis = Visibility::Hidden,
+                    GoneStep::Disable => {
+                        commands.entity(entity).insert(Fallen);
+                    }
+                    GoneStep::Done => {}
+                }
             }
             continue;
         }
@@ -436,6 +533,13 @@ fn animate_deaths(
 
 /// 收兵：全部**立即**退回布阵时的阵位。
 ///
+/// # 为什么排除 `DeadGod`
+///
+/// 阵亡表现从挂上 `DeadGod` 到挂上 `Fallen` 之间（0.56 秒）是**看得见**的：
+/// 那段时间里禁用还没生效，本系统的默认查询会把它也捞进来，于是正在下沉的
+/// 尸体被一把拽回阵位——画面上就是"倒下的人忽然弹回家，再在原地化掉"。
+/// 尸体不归收兵管：它该在哪倒下就在哪演完，复活由 `animate_deaths` 负责。
+///
 /// # 为什么是瞬移，不是走回去
 ///
 /// 旧版只插一个 `March` 让模型慢慢走，结果有两处会把它带偏：
@@ -446,7 +550,7 @@ fn animate_deaths(
 fn march_home(
     roster: Res<Roster>,
     shape: Res<BoardShape>,
-    mut roots: Query<(Entity, &GodRoot, &mut Transform)>,
+    mut roots: Query<(Entity, &GodRoot, &mut Transform), Without<DeadGod>>,
     mut commands: Commands,
 ) {
     for (entity, root, mut transform) in &mut roots {
@@ -475,6 +579,133 @@ impl Plugin for LifecyclePlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 禁用组件会**冻结整棵子树**的传播——这才是 `Fallen` 不能提前挂的根本原因。
+    ///
+    /// # 这条测试钉的是"禁用 ≠ 只是查询看不见"
+    ///
+    /// `register_disabling_component` 的文档说得很轻：*"Disabled entities do not
+    /// show up in queries unless the query explicitly mentions them"*。读到这句，
+    /// 很容易得出"禁用只影响业务查询"的结论，于是把 `Fallen` 提前到阵亡那一帧
+    /// 挂上——毕竟业务判据都在规则层，多看见一具尸体不会算错。
+    ///
+    /// 但 `TransformSystems::Propagate` 与可见性传播**也是查询**，它们没有显式
+    /// 提及 `Fallen`，所以被禁用的根实体连同整棵子树一起被跳过：子实体保留最后
+    /// 一份 `GlobalTransform`，继续按原样画在棋盘上。实机症状是"我方阵亡既没有
+    /// 倒下动画、也没有消失"——而 `animate_deaths` 每帧都在写 `Transform`，
+    /// 日志一行不缺，只有画面是死的。
+    ///
+    /// # 为什么拆成两次断言
+    ///
+    /// 只断言"禁用之后不动"会漏掉"本来就不动"这种假通过（比如查询压根没匹配到）。
+    /// 所以先证明启用时它会跟着走，再证明禁用时它不动，最后证明 `Allow<Fallen>`
+    /// 又能让它走——三步合起来才说明是**禁用**这一个变量在起作用。
+    #[test]
+    fn 禁用组件冻结子树传播() {
+        use bevy::transform::systems::propagate_transforms_for;
+        // `run_system_once` 是扩展 trait 提供的，不在 `prelude` 里。
+        use bevy::ecs::system::RunSystemOnce;
+
+        let mut world = World::new();
+        world.register_disabling_component::<Fallen>();
+
+        let root = world
+            .spawn((
+                GodRoot { id: 0 },
+                Transform::from_xyz(0.0, 0.0, 0.0),
+                GlobalTransform::default(),
+            ))
+            .id();
+        let child = world
+            .spawn((
+                Transform::from_xyz(0.0, 1.0, 0.0),
+                GlobalTransform::default(),
+                ChildOf(root),
+            ))
+            .id();
+        let at = |world: &World| world.get::<GlobalTransform>(child).unwrap().translation();
+
+        // ① 启用状态：父动，子跟着动。
+        world
+            .run_system_once(propagate_transforms_for::<()>)
+            .unwrap();
+        assert_eq!(at(&world), Vec3::new(0.0, 1.0, 0.0));
+
+        world.get_mut::<Transform>(root).unwrap().translation = Vec3::new(5.0, 0.0, 0.0);
+        world
+            .run_system_once(propagate_transforms_for::<()>)
+            .unwrap();
+        assert_eq!(
+            at(&world),
+            Vec3::new(5.0, 1.0, 0.0),
+            "没挂 Fallen 时子实体必须跟着父实体走"
+        );
+
+        // ② 挂上禁用组件：父再动，子**一动不动**。
+        world.entity_mut(root).insert(Fallen);
+        world.get_mut::<Transform>(root).unwrap().translation = Vec3::new(9.0, 0.0, 0.0);
+        world
+            .run_system_once(propagate_transforms_for::<()>)
+            .unwrap();
+        assert_eq!(
+            at(&world),
+            Vec3::new(5.0, 1.0, 0.0),
+            "禁用之后传播被跳过——子实体冻在上一帧，这正是\"尸体站着不动\"的原因"
+        );
+
+        // ③ 连 `Allow<Fallen>` 都救不回来。
+        //
+        // 这是这条测试最值钱的一半：外层查询写 `Allow` 只让**子实体**进了循环，
+        // 而 `TransformHelper::compute_global_transform` 内部还要再查一次父实体
+        // 的 `Transform`——那是一个独立的、默认过滤的查询，它照样看不见被禁用的
+        // 根。于是 `compute_global_transform` 返回 `Err`，子实体保持原值。
+        //
+        // 换句话说：**没有任何一条"在业务侧写 `Allow`"的路能救回渲染**。
+        // 唯一正确的做法是不在动画期间禁用（见 `animate_deaths` 的 `gone` 分支）。
+        world
+            .run_system_once(propagate_transforms_for::<Allow<Fallen>>)
+            .unwrap();
+        assert_eq!(
+            at(&world),
+            Vec3::new(5.0, 1.0, 0.0),
+            "Allow 只放行外层查询；`TransformHelper` 内部那次父实体查询仍然被过滤"
+        );
+    }
+
+    /// 动画没播完就不许状态机动它。
+    ///
+    /// 三个组合对应三种真实处境：
+    /// - `(false, false)` 活着：状态机照常投影；
+    /// - `(true, false)` 正在倒下：让路，否则一波 0.56 秒内结束就会把动画截断；
+    /// - `(true, true)` 演完了：让路结束，复活与下一波该由状态机接手。
+    #[test]
+    fn 阵亡动画期间状态机让路() {
+        assert!(!holds_pose(false, false), "活人不该被拦");
+        assert!(holds_pose(true, false), "倒下动画还在播，不许翻状态");
+        assert!(!holds_pose(true, true), "演完了就该交还给状态机");
+    }
+
+    /// 化完之后**先藏一帧，再禁用**，顺序不许反。
+    ///
+    /// # 这条钉的是"隐身失败"
+    ///
+    /// `Fallen` 一挂上，`visibility_propagate_system` 就再也看不见这棵树
+    /// （它的 `changed` 与 `visibility_query` 都没有 `Allow` 可用）。同帧做完
+    /// "写 Hidden + 挂 Fallen"的结局是：根节点写着 Hidden，三层子实体的
+    /// `InheritedVisibility` 还停在上一帧的 `true`，照旧画——只是画在一份
+    /// 冻住的 `GlobalTransform` 上。这正是"英雄死了却站着"的同一个病根。
+    #[test]
+    fn 化完先藏一帧再禁用() {
+        // 第一帧：还没藏、也还没禁用 → 只藏。
+        assert_eq!(gone_step(false, false), GoneStep::Hide);
+        // 第二帧：藏过了 → 现在才禁用。
+        assert_eq!(gone_step(true, false), GoneStep::Disable);
+        // 之后：已经禁用，别再插一次。
+        assert_eq!(gone_step(true, true), GoneStep::Done);
+        // 不可能出现"没藏就禁用"：禁用由 `Hide` 的后一帧产生，
+        // 中间必然经过 `hidden == true`。
+        assert_ne!(gone_step(false, false), GoneStep::Disable);
+    }
 
     /// `Fallen` 是禁用组件，但**`Option<&Fallen>` 不足以让查询看见它**。
     ///

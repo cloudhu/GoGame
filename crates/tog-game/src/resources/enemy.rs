@@ -359,6 +359,92 @@ mod tests {
         );
     }
 
+    /// 重打折扣把整队压到锚点以下时，**觉醒的那尊不许显示 Lv1**。
+    ///
+    /// # 这条钉的是实机看到的面板自相矛盾
+    ///
+    /// 「背水」每重打一次让敌人少 15% 战力（下限 50%）。房 1 的 110 PV 打到
+    /// 最低只剩 55，任何一尊按战力反查都会被等级下限夹成 Lv1——包括**已经
+    /// 合成觉醒**的那尊。于是头顶牌写成「步兵 ★ Lv1」：★ 说它长了，
+    /// Lv 说它没长，而两者是同一块牌上的两个数。
+    ///
+    /// # 断言为什么钉「设计等级」而不是「> Lv1」
+    ///
+    /// 第一版断言写的是"觉醒那尊 > Lv1"，它**抓不住这条 bug**：折扣触底时
+    /// 成长已经把属性抬了约 1.9 倍，按战力反查仍有 Lv9——把修复②（等级取
+    /// 两个口径的大值）整段删掉，那条断言照样绿。真正的合同是
+    /// 「Lv 不低于成长写下的那个数」，所以这里现算一遍设计等级
+    /// （`基准 Lv + 合数 × 每级`）去比。
+    ///
+    /// 同时断言同场**没觉醒**的那尊确实是 Lv1：折扣真的把这一波压到了
+    /// 锚点以下，否则"基准 Lv1"这个前提本身就不成立，比出来的数没有意义。
+    #[test]
+    fn 折扣压到锚点以下时觉醒的敌人不会显示一级() {
+        let data = GameData::load().expect("测试要能读到 config 目录");
+        let roster = crate::board::Roster::empty(6);
+        let max = data.config.shop.pools.same_name_max_stacks;
+
+        // 账本推到「步兵」觉醒。
+        let mut led = crate::enemy_pilot::EnemyPilot::default();
+        let pool = vec!["bu_bing".to_string()];
+        for round in 1..=max + 1 {
+            led.advance(Some(round), &pool, &data.config);
+        }
+        assert!(led.is_awake("bu_bing"), "先证明账本觉醒了");
+
+        // 打满三次背水：折扣触底（50%），房 1 的整队只剩 55 PV。
+        let mut s = session();
+        for _ in 0..3 {
+            s.run.hurt(40);
+            let step = s.run.settle(false);
+            assert!(step.retried, "还有命就该能重打");
+        }
+        // 115 × 55% ≈ 63：整队已经压到锚点（115）的一半以下。
+        let budget = s.run.enemy_pv().unwrap_or(0);
+        assert!(
+            budget <= 70,
+            "折扣要真的压到底，否则这条测试什么也没测：{budget}"
+        );
+
+        let preview = build_enemy_preview(&s, &data, &roster, &led).expect("房 1 应有敌情");
+        let pick = |id: &str| -> EnemyUnit {
+            preview
+                .units
+                .iter()
+                .find(|u| u.card_id == id)
+                .unwrap_or_else(|| panic!("房 1 的编成里应当有 {id}"))
+                .clone()
+        };
+        let awake = pick("bu_bing");
+        let plain = pick("du_tou");
+        assert!(awake.awake, "★ 要挂上");
+        assert_eq!(plain.level, 1, "没觉醒的那尊被折扣压成了 Lv1");
+
+        // 成长写下的那个数：折扣触底时整队基准是 Lv1，觉醒那尊的设计等级
+        // 是 `基准 + 合数 × same_name_levels`（`apply_growth` 就是这么写的）。
+        let pools = &data.config.shop.pools;
+        let merges = led.merges_of("bu_bing", max.max(1));
+        let base = crate::run::level_of_team_pv(budget as f32, &data.rules, &data.config);
+        let design = base.saturating_add(u16::from(merges).saturating_mul(pools.same_name_levels));
+        assert!(
+            merges > 0,
+            "账本要记着合过，否则设计等级等于基准，这条测试空转"
+        );
+        assert!(
+            awake.level >= design,
+            "觉醒的那尊显示 Lv{}，低于成长写下的 Lv{design}（基准 Lv{base} + 合 {merges} × {}）：\
+             ★ 说它长了、Lv 说它没长",
+            awake.level,
+            pools.same_name_levels
+        );
+        // 玩家看得见的那半句：同一块牌上不许同时出现 ★ 与 Lv1。
+        assert!(
+            awake.level > 1,
+            "觉醒的那尊显示 Lv{}——★ 与 Lv1 同时出现就是面板自相矛盾",
+            awake.level
+        );
+    }
+
     // ── 布阵规则 ──────────────────────────────────────────────
 
     /// 三张牌，形状各不同：近战坦克 / 近战刺客 / 远程弓手。

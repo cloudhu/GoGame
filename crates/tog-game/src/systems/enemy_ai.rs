@@ -288,17 +288,45 @@ pub(crate) fn apply(plan: &ai::AiPlan, data: &GameData, units: &mut [EnemyUnit])
         display.push(e.name.clone());
     }
 
-    // 面板与战斗共用同一组属性：PV 也按兑现后的属性反算，
-    // 否则"敌 300"与打了半天打不掉血会同时出现。
-    let anchor = data
-        .config
-        .combat
-        .prototype_model(tog_config::combat::ProtoKeyCfg::Warrior)
-        .expect("战士原型由加载期校验保证存在");
-    for u in units.iter_mut() {
-        u.pv = anchor.with_kind(u.kind).pv_of(&u.stats);
-    }
+    // PV 的返算**不在这里**：它要读"这尊自己的原型"，而本函数只拿得到
+    // `units`。原先这里用**战士**原型当锚，`with_kind(Magical)` 之后分母是
+    // `战士.mag == 0`，被 `max(EPSILON)` 兜成 1e-6——法术单位的 PV 因此
+    // 炸到 **3.0e10**（实机「敌 73953968128」、老都管 Lv999）。
+    // 现在由 `build_enemy_preview` 在全部加成落定之后按各自原型统一返算。
     display
+}
+
+/// 一尊敌人**现在**值多少战力。纯函数，只读属性。
+///
+/// # 为什么锚必须是它**自己的**原型
+///
+/// `PowerModel::pv_of` 的分母是 `kind.offense(base)`——"这条腿在基准向量上
+/// 有多强"。用战士原型当锚，法术腿的分母就是 `战士.mag`，而它是 0。
+/// 于是任何法术单位都被 `EPSILON` 除出天文数字：面板写「敌 73953968128」、
+/// 等级被夹成 Lv999，还会**真的触发碾压**（`Unit::level` 参与碾压判定）。
+///
+/// 自己的原型则保证分母非零：法师的 `mag` 是它的主腿，`pv_of` 因此在
+/// `per` 附近自洽——"看的和打的是同一份"。
+///
+/// # 牌改了伤害腿怎么办
+///
+/// `card.damage` 允许把一张牌的伤害腿改成另一条（配置里目前没人这么写，
+/// 但校验没禁止）。那时自己原型的基准向量可能正好缺这条腿——退回
+/// [`DamageKind::True`]（取两条腿的较大者），宁可粗一档也不要除零。
+#[must_use]
+pub(crate) fn pv_of_unit(u: &EnemyUnit, data: &GameData) -> f32 {
+    let Some(model) = data.config.combat.prototype_model(u.proto) else {
+        return u.pv;
+    };
+    // 分母（这条腿在**自己**原型基准向量上有多强）为 0 时换真伤腿：
+    // 真伤取 `max(atk, mag)`，两张牌里总有一条腿非零。
+    let with = |kind| {
+        let m = model.with_kind(kind);
+        (m.kind().offense(&m.base()) > f32::EPSILON).then(|| m.pv_of(&u.stats))
+    };
+    with(u.kind)
+        .or_else(|| with(tog_core::combat::DamageKind::True))
+        .unwrap_or(u.pv)
 }
 
 /// 兑现敌方棋手的**合成成长**：同名卡叠出来的等级，与叠满之后的金身。

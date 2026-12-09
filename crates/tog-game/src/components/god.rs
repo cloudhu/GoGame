@@ -113,14 +113,20 @@ pub struct DiedState;
 /// **默认查询过滤器**（`bevy_ecs::entity_disabling`）：所有不显式提及它的查询
 /// 都看不见这个实体。漏写的代价是"看不到"——方向是安全的。
 ///
-/// # 时间线（三档降级，不是一步到位）
+/// # 时间线（四档降级，不是一步到位）
 ///
 /// 1. 规则层 `alive = false` → `sync_god_lifecycle` 换成 `DiedState`
 /// 2. `animate_deaths` 播倒下 + 化掉（**此时还没有 `Fallen`，看得见**）
-/// 3. 化完、`Visibility::Hidden` 之后 → 挂 `Fallen`，退出全部默认查询
-/// 4. 下一波开战 → `sync_god_lifecycle` **先移除 `Fallen`**，再切回 `PrepareState`
+/// 3. 化完 → 写 `Visibility::Hidden`，**但这一帧不禁用**：可见性传播系统
+///    （`visibility_propagate_system`）用的也是默认查询，禁用之后整棵子树
+///    进不去，`Hidden` 传不到三层子实体，它们会照旧画在冻住的
+///    `GlobalTransform` 上——和"尸体站着不动"是同一个病根。
+/// 4. 下一帧（`Visibility` 已是 `Hidden`）→ 挂 `Fallen`，退出全部默认查询
+/// 5. 下一波开战 → `sync_god_lifecycle` **先移除 `Fallen`**，再切回 `PrepareState`
 ///
-/// 第 4 步的"先移除"是硬约束：`sync_god_lifecycle` 自己的查询也带默认过滤器，
+/// 第 3、4 步的顺序由 [`crate::systems::lifecycle::gone_step`] 独占表达。
+///
+/// 第 5 步的"先移除"是硬约束：`sync_god_lifecycle` 自己的查询也带默认过滤器，
 /// 不显式提及 `Fallen` 的话，它**再也看不见**这具尸体，角色将永远无法复活。
 /// 所以它的查询里必须有 `Option<&Fallen>`（`Option<&T>` 算显式提及）。
 ///

@@ -257,27 +257,47 @@ pub(crate) fn build_enemy_preview(
         // 真走到了也宁可"没有加成"而不是"按 1 级给一整套牌"。
         None => (0, situation, Vec::new()),
     };
-    // 面板上的"敌 N"必须是兑现后的实际战力：AI 加了装备与等级以后
-    // 还沿用曲线原值，会让玩家按一个假数字做布阵决定。
-    let total_pv = units.iter().map(|u| u.pv).sum();
-
-    // 等级**最后才算**，而且按兑现后的战力反查。
+    // 战力与等级**最后才算**，都按"所有加成落定之后"的属性。
     //
-    // # 为什么不能沿用建队时那个数
+    // # 战力：按各自的**自己原型**反算
     //
-    // 建队时算的是"这一波的设计战力"，而成长（同名卡）与棋手打出的装备牌
-    // 会把某一尊抬得比设计值高得多。实机就是这样：房 1 的设计战力 110，
-    // 兑现之后整队 162，而卡面还写着 Lv1——玩家看到的是
-    // 「Lv1 弓手打赢我 Lv18」，输赢与数字完全反向。
+    // 原先 `apply` 里用战士原型当锚，`with_kind(Magical)` 之后分母是
+    // `战士.mag == 0`，被 `EPSILON` 除出 **3.0e10**：实机房 3 的「老都管」
+    // 让面板写着「总战力 73953968128」「Lv999」，而它还真的触发了碾压
+    //（`Unit::level` 参与碾压判定）。返算现在归 [`crate::enemy_ai::pv_of_unit`]，
+    // 用各自原型当锚，法术单位的 PV 回到 `per` 附近。
     //
-    // 所以等级是**结果的标签，不是输入**：所有加成落定之后，
-    // 每一尊按自己的战力反查一次。反查用 `u.pv × 队数`，
-    // 因为玩家的等级是按整队 PV 定的（`god_pv` 会把整队摊到 n 尊），
-    // 单兵战力必须先还原成整队口径，两侧才是同一把尺子。
+    // # 等级：两个口径取大值
+    //
+    // ① **按战力反查**（主口径）：所有加成落定后，按"整队口径"反查一次——
+    //    `u.pv × 队数`，因为玩家的等级是按整队 PV 定的（`god_pv` 会把整队
+    //    摊到 n 尊）。这是"等级是结果的标签"，玩家看到「Lv1 弓手打赢我 Lv18」
+    //    的那次就是这么修的。
+    //
+    // ② **设计等级 + 成长**（下限）：`apply_growth` / `grade_up` 已经按
+    //    "合成 × same_name_levels"、"传法 +3 级"把 `u.level` 抬过，属性也是
+    //    照这个等级抬的。它是**加法承诺**，与玩家侧「同名卡 +8 级」同一条规则。
+    //
+    // # 为什么必须有 ②
+    //
+    // ① 在锚点附近会被等级下限夹平：房 1 重打两次后整队只有 77 PV，任何
+    // 一尊都反查成 Lv1——包括**已经合成觉醒**的那尊。于是头顶牌出现
+    // 「步兵 ★ Lv1」：★ 说它长了，Lv 说它没长。这不是数值问题，是面板
+    // 自相矛盾。② 保证"成长至少体现在等级上"，而 ① 保证"等级仍然反映
+    // 真实强度"，两者取大：成长永远看得见，强度永远不作假。
+    //
+    // 取大而不是直接换成 ②：棋手打出的 +35% 只改属性、不改等级，
+    // 若等级只认 ②，"敌棋手 +35%" 在 Lv 上就完全消失了。
     let units_n = units.len().max(1) as f32;
+    let lo = data.rules.level.range().min;
+    let hi = data.rules.level.range().max;
     for u in &mut units {
-        u.level = crate::run::level_of_team_pv(u.pv * units_n, &data.rules, &data.config);
+        u.pv = crate::enemy_ai::pv_of_unit(u, data);
+        let by_power = crate::run::level_of_team_pv(u.pv * units_n, &data.rules, &data.config);
+        // ② 的下限来自 `apply_growth` / `grade_up` 已经写进 `u.level` 的那个数。
+        u.level = by_power.max(u.level.clamp(lo, hi));
     }
+    let total_pv = units.iter().map(|u| u.pv).sum();
 
     Some(EnemyPreview {
         room: wave.room,
