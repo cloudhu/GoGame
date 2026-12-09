@@ -27,11 +27,49 @@
 //! 不入库外部素材的理由写在那个脚本的模块文档里（许可链条 + 可改性）。
 //! 文件缺失时这一层**静默降级为无声**，但会在启动日志里写一行——
 //! 音效坏了不该让游戏跑不起来，可也不能让它悄悄没了。
+//!
+//! # 为什么换成 `bevy_kira_audio`（本项目第一个第三方插件）
+//!
+//! 原来的播放层是 Bevy 自带的 `bevy_audio`：每次响 spawn 一个挂着
+//! `AudioPlayer` 的实体，靠 `PlaybackMode::Despawn` 在播完后自己销毁。
+//! 它能用，但把三件事都留给了调用方：
+//!
+//! 1. **没有通道**。"把所有音效一起停掉""给音效一个独立音量"都无处安放，
+//!    只能每次播放时把主音量乘进单条声音里——于是拖音量滑块时，
+//!    正在响的那半秒**不跟手**。
+//! 2. **生命周期挂在实体上**。一局打下来要 spawn/despawn 几千个音频实体，
+//!    它们不占声音，只占调度；而"到底是谁在播"要靠查实体才知道。
+//! 3. **没有淡入淡出与效果器**。将来要给 BGM 做交叉淡化、给命中加低通，
+//!    得自己写一套。
+//!
+//! `kira` 是一个独立的音频引擎，上面三点都是它的原生能力；`bevy_kira_audio`
+//! 只是把它接进 ECS。选它而不是 `bevy_audio` 的增强库，是因为它的模型
+//! 与本项目已经写好的这一层**对得上**：
+//!
+//! | 本项目的概念 | kira 的概念 |
+//! |---|---|
+//! | `SfxQueue` 一帧一放 | `AudioChannel::play` 排队，Drop 时提交 |
+//! | 主音量（全局） | 通道音量（对在播的声音也生效） |
+//! | 类别权重（ui/战斗/反应） | 单条声音的音量 |
+//! | `min_gap` 节流 | 仍是这一层的事——kira 不管"该不该响" |
+//!
+//! 换句话说：**判据留在我们这边，出声交给插件**。"什么时候该响、多密、
+//! 放不放"是游戏规则，换哪个音频库都不该变；"怎么把 PCM 推到声卡"才是
+//! 插件该管的事。这一层因此只换了后半截。
+//!
+//! ## 接入插件踩到的两个坑
+//!
+//! 1. **必须关掉 Bevy 的 `audio` 特性**。两者都注册 `AudioSource` 的加载器
+//!    与音频后端，同时开着是"谁先注册谁生效"的静默竞争。代价是 Bevy 的默认
+//!    特性要显式列回来（`2d` / `3d` / `ui`），见 `Cargo.toml`。
+//! 2. **素材目录要自己定**。插件的加载器走 `AssetServer`，而 `AssetServer`
+//!    的根目录由 Bevy 在运行期推断——直接跑 exe 时推断错，于是"文件在、
+//!    一声不响"。见 [`crate::paths`]。
 
 use std::collections::HashMap;
 
-use bevy::audio::{PlaybackMode, Volume};
 use bevy::prelude::*;
+use bevy_kira_audio::prelude::{AudioApp, AudioChannel, AudioControl, AudioSource, Decibels};
 
 use crate::data::GameData;
 use tog_config::audio::{AudioFile, SfxKind};
@@ -217,39 +255,96 @@ impl SfxBank {
     }
 }
 
+/// 音效专用通道。
+///
+/// # 为什么单开一条，而不是用默认的 `Audio`
+///
+/// 默认通道（`AudioChannel<MainTrack>`）留给将来的 BGM。音效与 BGM 的
+/// 音量必须能分开调——"关掉音效"不该把音乐一起关掉，而这件事在
+/// `bevy_audio` 时代只能靠"每条声音各乘一遍"来模拟。
+///
+/// 有了这条通道，主音量就是**通道音量**：拖滑块时正在响的那半秒也跟着变，
+/// 而设置页的开关只需要改通道音量 + 不再排队新声音。
+#[derive(Resource)]
+pub(crate) struct SfxChannel;
+
 /// 音效插件。
 pub(crate) struct SfxPlugin;
 
 impl Plugin for SfxPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<SfxQueue>()
+        app.add_audio_channel::<SfxChannel>()
+            .init_resource::<SfxQueue>()
+            .init_resource::<ChannelGain>()
             .add_systems(Startup, setup_bank)
-            .add_systems(Update, flush_queue);
+            // 音量同步排在播放之前：同一帧里"调大音量 + 播一条"要按新音量走。
+            .add_systems(Update, (sync_channel_volume, flush_queue).chain());
     }
 }
 
-/// 找 `assets/` 目录，规则与 Bevy 的 `FileAssetReader` 逐条对齐。
+/// 线性增益 → 分贝。
 ///
-/// # 为什么不能直接写 `Path::new("assets")`
+/// # 为什么要换单位
 ///
-/// `cargo run` 时 `AssetServer` 的根是 `CARGO_MANIFEST_DIR`（即
-/// `crates/tog-game/assets`），而进程的工作目录是仓库根——两者差一层。
-/// 用相对路径探文件会得到"16 个音效全都不存在"的结论（文件其实在），
-/// 于是加载被整批跳过、游戏静音，而报错信息还指向生成脚本。
-/// 打包后的可执行文件没有 `CARGO_MANIFEST_DIR`，回落当前目录。
-///
-/// 顺序照抄 Bevy：`BEVY_ASSET_ROOT` → `CARGO_MANIFEST_DIR` → 当前目录。
-fn asset_root() -> std::path::PathBuf {
-    if let Ok(root) = std::env::var("BEVY_ASSET_ROOT") {
-        return std::path::PathBuf::from(root).join("assets");
+/// 配置里写的是 0..1 的线性增益（"主音量 0.6"读起来像 60%），而 kira 的
+/// 音量是分贝。换算公式是 `20 × log10(g)`，两条边界必须单独处理：
+/// - `g == 0` 时 `log10` 是负无穷，`Decibels(-inf)` 会让后端算 NaN；
+/// - 低于 `SILENCE`（-60dB）的值 kira 一律当静音，提前夹住免得写出 -300dB。
+fn gain_to_db(gain: f32) -> Decibels {
+    if !gain.is_finite() || gain <= 0.0 {
+        return Decibels::SILENCE;
     }
-    if let Ok(manifest) = std::env::var("CARGO_MANIFEST_DIR") {
-        let dir = std::path::PathBuf::from(manifest).join("assets");
-        if dir.is_dir() {
-            return dir;
-        }
+    Decibels((20.0 * gain.log10()).max(Decibels::SILENCE.0))
+}
+
+/// 已经落到通道上的增益。
+///
+/// # 为什么不用 `Res<SfxBank>::is_changed()`
+///
+/// 第一版就是这么写的，而它是错的：`flush_queue` 每帧都要写 `bank.last`
+/// （节流表），`ResMut` 一解引用就把"已改变"标上了。于是"有声音的那一帧"
+/// 下一帧必然被当成"音量变了"，又给后端塞一条 `set_volume`——正是这个
+/// 判断想省掉的东西。
+///
+/// 记一个"落过的值"就没有这种耦合：谁改 `SfxBank` 都不影响这里，
+/// 只有**最终增益真的不同**才写。
+#[derive(Resource)]
+struct ChannelGain(f32);
+
+impl Default for ChannelGain {
+    fn default() -> Self {
+        // `NaN` 保证第一帧一定不相等，于是必定写一次。
+        //
+        // 用 0.0 做初值会漏掉一种情况：配置把主音量写成 0.0 时"相等"成立，
+        // 一次都不写，通道停在 kira 的默认 0dB（= 满音量）上，而
+        // `flush_queue` 又因为类别权重 > 0 照样播放——结果是"设了静音，
+        // 声音最大"。NaN 让初值不可能等于任何合法增益。
+        Self(f32::NAN)
     }
-    std::path::PathBuf::from("assets")
+}
+
+/// 把主音量落到通道上。
+///
+/// # 为什么是通道音量而不是每条声音各乘一遍
+///
+/// 通道音量对**正在播**的声音也生效：拖滑块或按开关时，那半秒还没放完的
+/// 命中音会立刻跟着变。乘进单条声音的话，它只能影响"下一次播放"。
+fn sync_channel_volume(
+    bank: Res<SfxBank>,
+    mut applied: ResMut<ChannelGain>,
+    channel: Res<AudioChannel<SfxChannel>>,
+) {
+    // 关掉音效时把通道压到静音：已经在响的那半秒也随之停，而不是等它自然结束。
+    let gain = if bank.cfg.enabled {
+        bank.cfg.master_volume
+    } else {
+        0.0
+    };
+    if (applied.0 - gain).abs() < 1e-4 {
+        return;
+    }
+    applied.0 = gain;
+    channel.set_volume(gain_to_db(gain));
 }
 
 /// 启动时把全部音效挂上。
@@ -257,9 +352,16 @@ fn asset_root() -> std::path::PathBuf {
 /// 先 `std::fs` 探一遍文件在不在，再交给 `AssetServer`：
 /// Bevy 在文件缺失时只打一条 error 日志，而那条日志会被后面几十行
 /// 启动输出淹没——"游戏没声音"于是变成一个要翻日志才知道原因的问题。
+///
+/// # 为什么探的是 [`crate::paths::asset_dir`] 而不是 Bevy 的根
+///
+/// 那个函数同时喂给了 `AssetPlugin.file_path`，所以"探的地方"和
+/// "加载的地方"必然是同一个。各自推断一次的话，两者会在直接跑 exe 时
+/// 分道扬镳：预检说"16 个都在"，加载器却在另一个目录里找，结果一片安静
+/// 而没有一条错误日志。
 fn setup_bank(mut commands: Commands, assets: Res<AssetServer>, data: Res<GameData>) {
     let cfg = data.config.audio;
-    let root = asset_root().join("sfx");
+    let root = crate::paths::asset_dir().join("sfx");
     let mut handles = HashMap::new();
     let mut missing = Vec::new();
     for sfx in Sfx::ALL {
@@ -273,9 +375,11 @@ fn setup_bank(mut commands: Commands, assets: Res<AssetServer>, data: Res<GameDa
 
     if cfg.enabled && !missing.is_empty() {
         println!(
-            "! 音效缺失 {} 个（{:?}）：这些音效不会响。跑 `python tools/gen_sfx.py` 生成。",
+            "! 音效缺失 {} 个（{:?}）：这些音效不会响。跑 `python tools/gen_sfx.py` 生成。\
+             探的目录是 {}",
             missing.len(),
-            missing
+            missing,
+            root.display()
         );
     } else if cfg.enabled {
         println!(
@@ -300,17 +404,25 @@ fn setup_bank(mut commands: Commands, assets: Res<AssetServer>, data: Res<GameDa
 
 /// 把队列里的音效放出去。
 ///
-/// # 为什么用 `PlaybackMode::Despawn`
+/// # 为什么不再 spawn 实体
 ///
-/// 播完就销毁实体。`Once` 模式会让每条播过的音频实体一直留在世界里，
-/// 一局打下来是几千个空实体——它们不占声音，只占调度。
+/// `bevy_audio` 的模型是"一条声音 = 一个实体"，播完靠 `PlaybackMode::Despawn`
+/// 销毁。`kira` 的模型是"一条声音 = 一个实例句柄"，实例由插件自己回收——
+/// 这一层连句柄都不用接（`PlayAudioCommand` 在语句结束 `Drop` 时提交命令），
+/// 于是每帧只剩下"要不要播"的判断，没有实体生命周期要维护。
 fn flush_queue(
     time: Res<Time>,
     mut queue: ResMut<SfxQueue>,
     mut bank: ResMut<SfxBank>,
-    mut commands: Commands,
+    channel: Res<AudioChannel<SfxChannel>>,
 ) {
     if queue.pending.is_empty() {
+        return;
+    }
+    // 关掉音效时整批丢弃：`sync_channel_volume` 已经把通道压到静音，
+    // 这里再拦一道是为了不白建实例（静音实例照样占后端的声部）。
+    if !bank.cfg.enabled {
+        queue.pending.clear();
         return;
     }
     let now = time.elapsed_secs();
@@ -322,7 +434,7 @@ fn flush_queue(
             continue;
         };
         // 先 clone 出 handle：下面要写 `bank.last`，而 `handles` 的借用
-        // 会一直活到 spawn 为止——拆成"先取、后写"就没有重叠了。
+        // 会一直活到播出去为止——拆成"先取、后写"就没有重叠了。
         let Some(handle) = bank.handles.get(&sfx).cloned() else {
             continue;
         };
@@ -333,18 +445,13 @@ fn flush_queue(
             continue;
         }
         bank.last.insert(sfx, now);
-        let vol = bank.cfg.volume_for(sfx.kind());
-        if vol <= 0.0 {
+        // 单条声音只带**类别权重**：主音量在通道上，两层各管一段，
+        // 这样拖主音量滑块时正在响的声音也会跟着变。
+        let weight = bank.cfg.kind_weight(sfx.kind());
+        if weight <= 0.0 {
             continue;
         }
-        commands.spawn((
-            AudioPlayer::new(handle),
-            PlaybackSettings {
-                volume: Volume::Linear(vol),
-                mode: PlaybackMode::Despawn,
-                ..default()
-            },
-        ));
+        channel.play(handle).with_volume(gain_to_db(weight));
     }
     queue.pending.clear();
 }
@@ -406,5 +513,49 @@ mod tests {
             q.push(Sfx::Click);
         }
         assert_eq!(q.pending.len(), 24);
+    }
+
+    /// 线性增益 → 分贝：三个边界都要对，否则会静音或炸响。
+    ///
+    /// # 为什么值得单独测
+    ///
+    /// 换插件时最容易错的就是这一步：配置里是 0..1 的线性值（"0.6 像 60%"），
+    /// 而 kira 要分贝。写反了（把 0.6 当 dB 传）听感上只是"声音小了一点点"，
+    /// 写漏了边界则 `log10(0) = -inf` 会让后端算出 NaN——症状是**整条通道**
+    /// 变哑，而不是一条音效，且没有任何日志。
+    #[test]
+    fn 线性增益换分贝的三个边界() {
+        // 满增益 = 0dB（不增不减）。
+        assert!((gain_to_db(1.0).0 - 0.0).abs() < 1e-4);
+        // 半增益 = −6.02dB，这是"听起来小一半"的真实数字，不是 −3。
+        assert!((gain_to_db(0.5).0 + 6.0206).abs() < 1e-3);
+        // 零增益与非法值都必须落到静音下限，而不是 −inf / NaN。
+        assert_eq!(gain_to_db(0.0), Decibels::SILENCE);
+        assert_eq!(gain_to_db(-1.0), Decibels::SILENCE);
+        assert_eq!(gain_to_db(f32::NAN), Decibels::SILENCE);
+        // 单调：增益越大分贝越大。写反比较号的话上面几条可能照样过。
+        assert!(gain_to_db(0.8).0 > gain_to_db(0.4).0);
+    }
+
+    /// 配置里的三个类别权重，换算成最终音量后仍然是"反应 > 战斗 > 界面"。
+    ///
+    /// 这条钉的是 `audio.ron` 那句设计意图："反应比普攻稀有，所以要响一点"。
+    /// 换音频库时音量公式会重写一遍，而重写最可能丢的就是这个相对关系。
+    #[test]
+    fn 类别权重的相对大小不变() {
+        let cfg = AudioFile::default();
+        let ui = cfg.volume_for(SfxKind::Ui);
+        let battle = cfg.volume_for(SfxKind::Battle);
+        let react = cfg.volume_for(SfxKind::Reaction);
+        assert!(react > battle, "反应 {react} 该比战斗 {battle} 响");
+        assert!(battle > ui, "战斗 {battle} 该比界面 {ui} 响");
+        // 通道音量 × 单条音量 = `volume_for`，两层乘起来必须等于原来的一个数。
+        for kind in [SfxKind::Ui, SfxKind::Battle, SfxKind::Reaction] {
+            let split = cfg.master_volume * cfg.kind_weight(kind);
+            assert!(
+                (split - cfg.volume_for(kind)).abs() < 1e-6,
+                "{kind:?} 两层音量对不上"
+            );
+        }
     }
 }

@@ -366,6 +366,20 @@ pub struct Roster {
     pub selected: usize,
     /// 上阵上限。
     pub capacity: usize,
+    /// 容量是否被**演示阵容**钉住。
+    ///
+    /// # 为什么容量需要一个"钉住"位
+    ///
+    /// 演示态（`TOG_DEMO_LEVELS`）要在开局铺满六尊，好让一张截图同时拍到
+    /// 六个质变档位；试玩态开局是空棋盘、容量 3。于是"容量是多少"有两条来路，
+    /// 而 `sync_roster_capacity` 每帧都会按棋手等级重算一次——它不知道演示态，
+    /// 第一帧就把 6 压回 3，面板写着「全队 6/3」、日志写着「撤到 3 以内前无法
+    /// 再上阵」，而撤下这条路早在"上阵是承诺"那次改动里就没了。
+    ///
+    /// 所以演示态的容量不是"算出来的"，是"钉住的"：装配时定下来，之后不动。
+    /// 这个位是**唯一的**演示态判据，`sync_roster_capacity` 读它而不是自己
+    /// 再读一次环境变量——两处读环境变量的写法迟早会有一处漏改。
+    pinned: bool,
     /// 下一个可用 id。
     next_id: u32,
 }
@@ -415,6 +429,46 @@ impl Roster {
     /// 于是选择了"永不缩"，结果所有负修正静默失效）。
     pub fn set_capacity(&mut self, capacity: usize) {
         self.capacity = capacity;
+    }
+
+    /// 容量是否被演示阵容钉住。钉住时 `sync_roster_capacity` 不许改它。
+    #[must_use]
+    pub fn pinned_capacity(&self) -> bool {
+        self.pinned
+    }
+
+    /// 这一局是不是**演示阵容**（`TOG_DEMO_LEVELS`）。
+    ///
+    /// 只有两处需要问它：装配（决定铺不铺满、容量钉不钉住）与启动横幅
+    /// （决定"人口上限"报哪个数）。两者都往下走 [`Self::capacity_for`]，
+    /// 所以判据本身仍然只有一份。
+    #[must_use]
+    pub fn demo_pinned() -> bool {
+        std::env::var("TOG_DEMO_LEVELS").is_ok()
+    }
+
+    /// 这一局的人口上限。**唯一真源**：装配（[`Self::from_config`]）与每帧
+    /// 同步（`sync_roster_capacity`）都调它。
+    ///
+    /// # 为什么必须收成一个函数
+    ///
+    /// 两处各算一遍的代价不是"算得不一样"，而是**只有一处知道演示态**：
+    /// 装配那边按几何上限铺了六尊，同步那边按棋手等级把上限压回 3，
+    /// 于是面板自相矛盾（「全队 6/3」）。这类"同一个量有两个实现"的缺陷
+    /// 在本仓库已经出过两次（`deploy_cap` 的 min(等级表, max_deployed)、
+    /// 等级的两个口径），症状都是"某一处显示的数字和另一处对不上"。
+    ///
+    /// # 演示态为什么是阵位数而不是几何上限
+    ///
+    /// 演示阵容就是 [`ROSTER_SEATS`] 这几尊，容量跟着它走才是"刚好满编"。
+    /// 用几何上限（`rows/2 × cols` = 32）会显示「全队 6/32」——数字不矛盾，
+    /// 但它承诺了一个这套阵容永远填不满的上限，而截图要的是"满编的一队"。
+    #[must_use]
+    pub fn capacity_for(config: &Config, pilot: &crate::pilot::Pilot, pinned: bool) -> usize {
+        if pinned {
+            return ROSTER_SEATS.len();
+        }
+        usize::from(pilot.deploy_cap(config))
     }
 
     /// 上阵。返回新 id；位置被占或已满时返回 `None`。
@@ -475,26 +529,25 @@ impl Roster {
     /// 这里只借它一次。
     #[must_use]
     pub fn from_config(config: &Config, pilot: &crate::pilot::Pilot) -> Self {
-        let demo = std::env::var("TOG_DEMO_LEVELS").is_ok();
+        let demo = Self::demo_pinned();
 
-        // 人口上限 = `Pilot::deploy_cap`——**唯一真源**。
+        // 人口上限 = `Roster::capacity_for`——**唯一真源**。
         //
         // 以前这里自己算一遍（`min(等级表, max_deployed)`），于是"容量"有两个实现：
         // 装配时一份、升级时另一份，而两份都不认识天赋与铭文的修正。
         // 现在两边都调同一个函数，修正加进去之后不会出现"升级时涨了、重开又没了"。
         //
-        // 演示态放开到几何上限：要给各质变档位各摆一尊。
-        let capacity = if demo {
-            usize::from(config.rooms.board.geometric_capacity())
-        } else {
-            usize::from(pilot.deploy_cap(config))
-        };
+        // 演示态**钉住**：装配时按阵位数定下来，之后 `sync_roster_capacity`
+        // 不再动它。曾经这里给的是几何上限（32），而同步那边按棋手等级压回 3，
+        // 于是开局第一帧面板就写着「全队 6/3」（2026-12-09 用户报的"超过人口限制"）。
+        let capacity = Self::capacity_for(config, pilot, demo);
 
         let mut roster = Self {
             gods: Vec::new(),
             book: MergeBook::default(),
             selected: 0,
             capacity,
+            pinned: demo,
             next_id: 0,
         };
         if demo {
@@ -604,6 +657,8 @@ impl Roster {
             book: MergeBook::default(),
             selected: 0,
             capacity,
+            // 测试自己给的容量就是它想要的上限：不许被演示态或棋手等级改写。
+            pinned: true,
             next_id: 0,
         }
     }
@@ -1051,6 +1106,34 @@ mod tests {
         roster.set_capacity(2);
         assert_eq!(roster.gods.len(), 3, "缩容量不得把单位踢下去");
         assert!(!roster.has_room(), "超编时应禁止继续上阵，而不是允许再上");
+    }
+
+    /// 演示阵容的容量必须等于它自己的人数。
+    ///
+    /// # 这条钉的是「全队 6/3」
+    ///
+    /// 装配那边按阵位数铺满六尊（演示态要给每个质变档位各摆一尊），
+    /// `sync_roster_capacity` 那边按棋手等级把上限压回 3——同一个量两个实现，
+    /// 开局第一帧面板就自相矛盾，日志还写着"撤到 3 以内前无法再上阵"，
+    /// 而"撤下"这条路在"上阵是承诺"那次改动之后已经不存在了。
+    ///
+    /// 顺带钉住试玩态的口径没被演示分支带偏：不钉住时仍然读棋手等级。
+    #[test]
+    fn 演示阵容的容量等于阵位数() {
+        let data = crate::data::GameData::load().expect("测试要能读到 config 目录");
+        let pilot = crate::pilot::Pilot::from_config(&data.config);
+        assert_eq!(
+            Roster::capacity_for(&data.config, &pilot, true),
+            ROSTER_SEATS.len(),
+            "演示态容量必须等于它自己铺的阵位数，否则 n/cap 会出现 n > cap"
+        );
+        assert_eq!(
+            Roster::capacity_for(&data.config, &pilot, false),
+            usize::from(pilot.deploy_cap(&data.config)),
+            "试玩态的容量仍由棋手等级（含天赋与铭文修正）决定"
+        );
+        // 测试夹具给多少就是多少：`empty` 必须钉住，否则它会跟着棋手等级漂。
+        assert!(Roster::empty(3).pinned_capacity());
     }
 
     /// 容量能到 9，而棋盘只有 8 列——**同列重叠从"选择"变成"算术"**。

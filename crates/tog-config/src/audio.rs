@@ -65,17 +65,36 @@ impl AudioFile {
     }
 
     /// 某一类音效的最终音量。
+    ///
+    /// 关掉音效时返回 0——调用方据此**根本不播放**，而不是"以 0 音量播放"：
+    /// 后者会照样建实例、占后端资源，而玩家听到的和前者的差别是零。
     #[must_use]
     pub fn volume_for(&self, kind: SfxKind) -> f32 {
         if !self.enabled {
             return 0.0;
         }
+        (self.master_volume * self.kind_weight(kind)).clamp(0.0, 1.0)
+    }
+
+    /// 某一类音效**自己的**权重（不含主音量）。
+    ///
+    /// # 为什么要把它单独拿出来
+    ///
+    /// 主音量与类别权重现在是两级音量，分别落在两个地方：
+    /// 主音量走 kira 的**通道**音量（对正在响的声音也生效，拖滑块时听得见变化），
+    /// 类别权重走**单条声音**的音量。两者相乘才是最终音量——但若把乘积塞进
+    /// 单条声音，通道音量就永远是 1.0，等于白留了一层。
+    ///
+    /// 分成两个出口之后，`volume_for` 仍然表示"最终音量"，日志和测试读它；
+    /// 播放路径读这两个分量，各写各的那一层。
+    #[must_use]
+    pub fn kind_weight(&self, kind: SfxKind) -> f32 {
         let w = match kind {
             SfxKind::Ui => self.ui,
             SfxKind::Battle => self.battle,
             SfxKind::Reaction => self.reactions,
         };
-        (self.master_volume * w).clamp(0.0, 1.0)
+        w.clamp(0.0, 1.0)
     }
 }
 

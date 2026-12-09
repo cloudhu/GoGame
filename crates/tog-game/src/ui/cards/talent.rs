@@ -123,17 +123,14 @@ pub(crate) fn grant_stamina(
     );
 
     if r.level_after > r.level_before {
-        toast.show(format!(
-            "棋手升到 Lv{}：人口上限 {} 人",
-            r.level_after,
-            pilot.deploy_cap(&data.config)
-        ));
+        // 报**阵容容量**而不是 `pilot.deploy_cap`：演示态两者不等（阵容钉在 6，
+        // Lv1 棋手基础上限 3），报棋手的数会和 HUD 上的「全队 6/6」对不上。
+        let cap =
+            crate::board::Roster::capacity_for(&data.config, &pilot, roster.pinned_capacity());
+        toast.show(format!("棋手升到 Lv{}：人口上限 {cap} 人", r.level_after));
         println!(
-            "棋手：Lv{} → Lv{}（+{} 经验），人口上限 {}",
-            r.level_before,
-            r.level_after,
-            r.xp_gained,
-            pilot.deploy_cap(&data.config)
+            "棋手：Lv{} → Lv{}（+{} 经验），人口上限 {cap}",
+            r.level_before, r.level_after, r.xp_gained
         );
     } else if r.gained > 0 {
         toast.show(format!("新回合：体力 +{}", r.gained));
@@ -587,12 +584,25 @@ pub(crate) fn talent_book_lines(pilot: &Pilot, config: &Config) -> Vec<TalentBoo
 /// - 已经在场的单位不动（不会凭空少一个人）
 /// - 场上人数 > 容量时，`has_room()` 自然为假，禁止继续上阵
 /// - 玩家自己撤到不超编为止，界面上的 `n/cap` 会把这件事说清楚
+///
+/// # 演示态为什么直接返回
+///
+/// 演示阵容的容量在装配时就被钉住了（`Roster::pinned_capacity`），本系统
+/// **不许**再按棋手等级改它。曾经这里没有这道闸，于是演示态开局第一帧就把
+/// 容量从 6 压回 3，面板写着「全队 6/3」——用户报的"上场的英雄超过了人口
+/// 限制"就是这个（2026-12-09）。
+///
+/// 判据读 `Roster` 上的那一位，而不是在这里再读一次 `TOG_DEMO_LEVELS`：
+/// 两处读环境变量，改一处漏一处就是同一个 bug 再来一遍。
 pub(crate) fn sync_roster_capacity(
     mut roster: ResMut<crate::board::Roster>,
     pilot: Res<Pilot>,
     data: Res<GameData>,
 ) {
-    let cap = usize::from(pilot.deploy_cap(&data.config));
+    if roster.pinned_capacity() {
+        return;
+    }
+    let cap = crate::board::Roster::capacity_for(&data.config, &pilot, false);
     if cap == roster.capacity {
         return;
     }

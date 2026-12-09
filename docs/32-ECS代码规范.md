@@ -566,11 +566,20 @@ pub(crate) use ui::{cards, hud, inspect, …};
 ### 9.1 已接入的第三方依赖
 
 `docs/33 §14` 要求每引入一个插件就记一条"它替代了哪段自写代码"。
-目前只有一条：
+目前两条：
 
 | 依赖 | 版本 | 特性门控 | 替代了什么 | 记录 |
 |---|---|---|---|---|
 | `bevy-inspector-egui` | 0.38 | `inspector`（默认关） | 没有替代——它是新能力。在此之前"场上有哪些实体、某资源的值是多少"只能靠 `println!` + 重启 | `docs/33 §15` |
+| `bevy_kira_audio` | 0.27 | 无（常开） | 替代 `bevy_audio` 的播放层：`commands.spawn(AudioPlayer + PlaybackSettings)` 每帧按需建实体，换成 `AudioChannel<SfxChannel>::play`。**判据（节流、开关、类别权重）原样保留**，只换了"怎么出声" | `docs/25 §5.5` |
+
+它同时带进 `kira` 0.12（后端）与 `cpal` / `symphonia`（设备与解码）。
+
+`bevy_kira_audio` 与 Bevy 自带的 `bevy_audio` **不兼容**（两者都注册
+`AudioSource` 加载器与音频后端），所以 `Cargo.toml` 里 `bevy` 改成
+`default-features = false` 并把默认特性 `2d` / `3d` / `ui` 逐字列回来。
+**这是本项目唯一一处关掉引擎默认特性的地方**——再加插件时如果要动默认特性，
+先问"能不能不动"，不能动再照这个格式写清"抄了哪几条、抄错会怎样"。
 
 它同时带进 `bevy_egui` 0.43（直接依赖，只为开 `picking` / `default_fonts`）。
 两者都是 `optional`，不带 `--features inspector` 时不进编译、不进二进制。

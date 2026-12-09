@@ -35,6 +35,7 @@
 mod components;
 mod data;
 mod delegates;
+mod paths;
 mod resources;
 mod systems;
 mod ui;
@@ -48,6 +49,7 @@ pub(crate) use systems::{
 };
 pub(crate) use ui::{cards, gear_ui, hud, inspect, intro, menu, settings, unit_plate};
 
+use bevy::asset::AssetPlugin;
 use bevy::camera::Hdr;
 use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
@@ -94,11 +96,14 @@ fn main() -> AppExit {
     {
         println!("\n{intro}\n");
     }
+    // 报的是**阵容容量**，不是 `pilot.deploy_cap`：演示态两者不等（阵容铺满六尊、
+    // 容量钉在 6，而 Lv1 棋手的基础上限是 3）。这里若报 3，就会和 HUD 上的
+    // 「全队 6/6」对不上——而"同一个量两个数"正是这一轮用户报的那类缺陷。
     println!(
         "棋手：{} Lv{} · 人口上限 {}",
         pilot.name(&data.config),
         pilot.level(),
-        pilot.deploy_cap(&data.config)
+        board::Roster::capacity_for(&data.config, &pilot, board::Roster::demo_pinned())
     );
 
     // 一行说清"这一次跑的是谁的局"。放在这里而不是面板里，理由有两个：
@@ -118,17 +123,38 @@ fn main() -> AppExit {
     let mut app = App::new();
     app.register_disabling_component::<components::god::Fallen>();
 
-    app.add_plugins(DefaultPlugins.set(WindowPlugin {
-        primary_window: Some(Window {
-            title: "水浒108 · Water Margin 108".to_string(),
-            resolution: (1280, 720).into(),
-            ..default()
-        }),
-        ..default()
-    }))
+    app.add_plugins(
+        DefaultPlugins
+            .set(WindowPlugin {
+                primary_window: Some(Window {
+                    title: "水浒108 · Water Margin 108".to_string(),
+                    resolution: (1280, 720).into(),
+                    ..default()
+                }),
+                ..default()
+            })
+            // 素材目录由我们自己定，不用 Bevy 的默认推断。
+            //
+            // 默认推断读的是**运行期**的 `CARGO_MANIFEST_DIR`：`cargo run` 会给，
+            // 直接跑 `target/debug/tog-game.exe` 不给，于是回落到 exe 同级目录——
+            // 那里没有 `assets/`，16 个音效全部加载失败，而游戏其余资源都是程序化
+            // 生成的，症状就只剩"没声音"（2026-12-09 用户报的"音效失效"）。
+            // 详见 [`paths`] 的模块文档。
+            .set(AssetPlugin {
+                file_path: paths::asset_dir().to_string_lossy().into_owned(),
+                ..default()
+            }),
+    )
     // 3D 拾取：己方格子挂了 `Pickable`，点击由 `deploy` 的 observer 接手。
     // UI 与 3D 的优先级由 picking 统一仲裁——布阵因此不需要自己判断"是不是点在面板上"。
     .add_plugins(MeshPickingPlugin)
+    // 音频后端：kira。**必须排在 `sfx::SfxPlugin` 之前**——那个插件在自己的
+    // `build` 里 `add_audio_channel::<SfxChannel>()`，而通道的系统由本插件注册；
+    // 顺序反了的话通道资源在，没人驱动它，症状是"命令都进了队列，一条也不响"。
+    //
+    // 与 Bevy 自带的 `bevy_audio` 二选一：那一个已在 `Cargo.toml` 里
+    // 通过 `default-features = false` 关掉（两者会抢同一个 `AudioSource` 加载器）。
+    .add_plugins(bevy_kira_audio::AudioPlugin)
     .insert_resource(ClearColor(Color::srgb(0.04, 0.05, 0.08)))
     .insert_resource(data)
     .insert_resource(pilot)

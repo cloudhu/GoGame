@@ -312,7 +312,15 @@ pub(crate) fn resolve_special_plays(
                         if after > before {
                             format!(
                                 "棋手经验 +{n}{refund}：Lv{before} → Lv{after}，人口上限 {} 人",
-                                pilot.deploy_cap(&data.config)
+                                // 报**阵容容量**而不是 `pilot.deploy_cap`：演示态两者不等
+                                // （阵容钉在 6，Lv1 棋手基础上限 3）。报棋手的数会和
+                                // HUD 上的「全队 6/6」对不上，而"同一个量两个数"
+                                // 正是这一轮用户报的那类缺陷。
+                                Roster::capacity_for(
+                                    &data.config,
+                                    &pilot,
+                                    roster.pinned_capacity()
+                                )
                             )
                         } else {
                             format!(
