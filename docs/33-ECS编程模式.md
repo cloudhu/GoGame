@@ -192,16 +192,29 @@ if sig.hand.as_deref() != Some(hand_sig.as_str()) {
 ECS 的写法是**实体常驻**，只同步变了的字段：
 
 ```rust
-fn sync_hand_layout(
-    mut cards: Query<(&SlotIndex, &mut Node), (With<InHand>, Changed<SlotIndex>)>,
-) {
-    for (slot, mut node) in &mut cards {
-        node.margin.left = px(hand_step(slot.0));
-    }
+// ui/cards/hand.rs（现在）——增删只看集合差
+fn sync_hand_entities(hand: Res<Hand>, existing: Query<(Entity, &SlotIndex), With<InHand>>) {
+    // 视图有、实体没有 → 补一张；实体有、视图没有 → 只删那一张；都对 → 一根手指都不动
 }
 ```
 
-`Changed<SlotIndex>` 由 Bevy 在写入时自动打标，不需要序列化、不需要存指纹、不会误判。
+> **这一节原来的示例是错的。** 它写的是
+> `Query<(&SlotIndex, &mut Node), (With<InHand>, Changed<SlotIndex>)>` 配
+> `node.margin.left = px(hand_step(slot.0))`，看着很"ECS"，实际漏了一件事：
+> 折叠间距是**这一排有几张**的函数（`hand_step(len, w)`），
+> 所以"补一张 / 删一张"时，**所有**牌的边距都变了，而它们的 `SlotIndex`
+> 一个都没动——`Changed<SlotIndex>` 那天一条都不会触发，手牌会停在旧的折叠宽度上。
+>
+> 判据：**`Changed<T>` 只回答"这个字段变了没"，回答不了"它依赖的集合变了没"。**
+> 依赖集合的派生值要么每帧重算（本项目 `sync_hand_layout` 就是这么做的：
+> 八张牌的边距比较比维护一套失效通知便宜），要么把"集合变了"表达成一个
+> 自己的信号（`Local<usize>` 记上一帧的张数）。
+
+`Changed<T>` 由 Bevy 在写入时自动打标，不需要序列化、不需要存指纹、不会误判。
+本项目目前**0 处**用它，原因不是它不好，而是剩下的派生量都依赖集合而不是单个字段
+（见上面那段）。真正的落地是**增删**与**原地改**，不是"给每个字段加个 `Changed`"：
+`sync_hand_entities` / `sync_shop_entities` 管增删，`sync_card_edges` 管原地改边框，
+三处都是"比对数据本身"，不是"比对字符串"（`docs/33 §16`）。
 
 ### 判据 6：生命周期即回调
 
@@ -1524,3 +1537,123 @@ cargo run                                        # 没编面板，按 F1 无反�
   （插件确实没挂）；`TOG_INSPECTOR=1` → "强制展开"且截图里有面板；
 - 引入任何插件后，`cargo tree -d` 必须仍然为空。
 
+
+---
+
+## 16. 整排重建 → 多退少补：货架那一课
+
+手牌在 2026-12-09 就从"拼指纹 → 变了整排 despawn 重铺"改成了增量同步，
+货架一直留着旧写法（`fill_shop` + `UiSig` 字符串指纹）。这一节记的是
+**把最后一块也搬过来时踩到的三件事**——每一件都不在"重建 vs 同步"这个
+题目本身上，而在它的下游。
+
+### 16.1 症状：一个字符串指纹撑着一整排实体
+
+```rust
+// ui/cards/refresh.rs（改前）
+let mut shop_sig = shop.offers.iter()
+    .map(|o| o.as_ref().map_or("-", |c| c.name.as_str()))
+    .collect::<Vec<_>>().join("|");
+shop_sig.push('#');
+shop_sig.push_str(&roster.gods.iter().map(|g| g.name.as_str()).collect::<Vec<_>>().join("|"));
+if sig.shop.as_deref() != Some(shop_sig.as_str()) {
+    for e in &offer_cards { commands.entity(e).despawn(); }   // 整排删
+    fill_shop(&mut commands, row, &shop);                      // 整排铺
+}
+```
+
+四个代价，前两个是 bug，后两个是它一直没被删的原因：
+
+1. **实体换了 → picking 的连击计数归零。** `PointerState.clicking` 按实体记，
+   重建后第二下点击落到新实体，`count` 从 1 重来 → 货架卡的双击永远被当成
+   两次单击。手牌早就没这个问题，因为它是增量。
+2. **拖拽中断。** 正在拖的实体被 despawn，`PointerDragEnd` 不再触发。
+3. **每帧拼两个 `String`。** 指纹只回答"要不要重建"，却要每帧算一遍
+   （`refresh_card_ui` 没有 `run_if`）。
+4. **整排重排。** 三张卡各是三层嵌套节点，买一张牌重排四次。
+
+### 16.2 判据：能逐格比数据，就别比字符串
+
+`Card` 派生 `PartialEq` 之后，"这一格变没变"直接是 `have == *want`。
+这比指纹**更严**：指纹只比名字，同阶不同价、同阶不同战技的牌在指纹眼里是
+同一个东西；而那种变化恰恰是货架最需要重建的。
+
+派生 `PartialEq` 不是"给规则加接口"——它只服务一件事：**变化判据**。
+`GearCard` / `EffectCard` / `HandCard` 一起派生，投影与货架同步共用。
+
+### 16.3 坑一：`ChildOf` 会把新实体追加到末尾
+
+货架是 `FlexDirection::Row`，**子实体顺序就是屏幕上的左右顺序**。
+`commands.spawn((..., ChildOf(row)))` 把重建的那一格放到最后，于是
+"补第 2 格"变成"第 2 格跑到最右边"——而 `SlotIndex` 还写着 2。
+
+正解：`commands.entity(row).insert_children(slot, &[entity])`。
+按槽位插入，顺序不再依赖 spawn 时机（`insert_children` 在 0.20 的
+`EntityWorldMut` / `EntityCommands` 上都有，已核实）。
+
+手牌是同一个问题：`sync_hand_layout` 按槽位算负边距，却从不排序子实体。
+"买回一张填空"（右手边顶到头之后 `append_slot` 会回头填）时，
+牌会追加到最右边而边距仍按槽位算——间距与位置各说一套，牌叠错。
+
+### 16.4 坑二：`Commands` 是延迟的，算下标要算上本帧新建的
+
+```rust
+// 错：existing 看不到本帧 spawn 的实体
+let index = existing.iter().filter(|(_, s)| s.0 < slot).count();
+```
+
+同一帧补两张（第 0 格与第 2 格）时，两次都数出 0，两张都插到 0 号位，
+顺序直接反过来。**而单张补建的测试永远发现不了**——只有"一帧补多张"才暴露。
+
+正解：自己维护一份 `placed: Vec<(slot, Entity)>`，spawn 完立刻推进去。
+货架那边不需要这一份，因为每一轮循环都先 despawn 掉本格的旧实体，
+子实体列表在每一步都保持"前 i 个是新的、后 len-i 个是旧的"这条不变量。
+
+### 16.5 坑三：烤进卡面的派生状态，不能靠重建刷新
+
+"这张牌的英雄已经上阵"是**边框**的一个取值（青白加粗），但它当年是
+`build_hero_face(deployed: bool)` 的参数——建面那一刻定死。于是"阵容变了"
+只能靠"指纹里塞一份阵容名单"来触发整排重建，**重建成了唯一的状态同步手段**。
+
+正解：它只是边框的第三个取值，每帧算一遍就好：
+
+```rust
+fn edge_style(selected: bool, deployed: bool, base: Color) -> (Color, f32) {
+    if selected { (INK_HOT, 2.0) }          // 操作态压过提示态
+    else if deployed { (DEPLOYED_EDGE, DEPLOYED_EDGE_W) }
+    else { (base, 1.0) }                     // 阵营色
+}
+```
+
+抽成纯函数只为了能单测这条优先级：写错它的症状是"我点过的那张没有金边"，
+很难归因。写的时候还要注意 `Deploy` 里有 `hover`（鼠标划格子也会改它），
+所以循环里必须"值不同才写"，否则整棵 UI 树每帧标脏。
+
+### 16.6 顺带：`ResMut` 一解引用就置脏
+
+投影（`systems::card_view`）原来是每帧 `hand.slots.clone()` 再整体赋回。
+两件事同时发生：**每帧克隆整排牌**（`Card` 里有六个 `String`），
+以及 `Hand` 的变更标记**永远为真**——将来任何 `resource_changed::<Hand>`
+都会失效，而那种失效是静默的。
+
+正解：先扫一遍"有没有一格不同"，没有就一次都不碰 `ResMut`：
+
+```rust
+let stale = cards.iter().any(|(slot, hero, ..)| {
+    hand.slots.get(slot.0).is_some_and(|cur| *cur != compose(hero, ..))
+});
+if !stale { return; }
+```
+
+八次比较换掉一次克隆，顺带让变更检测恢复意义。
+
+### 16.7 验收面
+
+- `cargo test -p tog-game`：新增 4 条——"内容没变不换实体"、"只换变的那一格
+  且按槽位插入"、"买走一格补占位而不是塌缩"、"描边优先级是选中压过已上阵"，
+  外加手牌那条"按槽位插入而不是追加"。这些用 `World::run_system_once`
+  直接跑系统，不需要开窗口；
+- 实机：`TOG_SHOP=1 TOG_SIM_INPUT=gear` 截图——三张卡按槽位顺序排开，
+  买一张后剩余两格**不换实体**（肉眼等价，靠单测钉）；
+- 自动局跑 45 秒（`TOG_AUTOPLAY/TOG_AUTOFLOW/TOG_AUTO_DEPLOY`），
+  买卖与补货路径走满，无 panic、无 ERROR。

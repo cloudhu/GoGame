@@ -4,31 +4,32 @@ use super::*;
 
 // ── 每帧刷新 ──────────────────────────────────────────────────────────
 
-/// 每帧：显隐、文本、买得起与否，以及**按内容指纹重建卡面**。
+/// 每帧：显隐、文本、买得起与否。
 ///
-/// 为什么重建而不是原地改文本：卡面的信息量来自结构（角标、色带、四段版式），
-/// "改一张卡"实际要改六七个节点。买卖是低频事件（一次点击一次重建），
-/// 重建的成本远低于维护一套增量更新卡面的逻辑——后者每加一个字段就要多一处同步。
+/// # 卡面不在这里建
 ///
-/// 参数只剩四个：读的一包（[`CardWorld`]）、节点查询一包（[`CardNodes`]）、
-/// 指纹与命令各一个。拆包之后正文一行没改——离场的是签名，不是逻辑。
-pub(crate) fn refresh_card_ui(
-    world: CardWorld,
-    nodes: CardNodes,
-    mut sig: ResMut<UiSig>,
-    mut commands: Commands,
-) {
+/// 手牌的增删由 `sync_hand_entities` 负责（比对 `Hand.slots` 与实体，
+/// 只动差异的那几张），布局由 `sync_hand_layout` 负责；货架同理，
+/// 由 `sync_shop_entities` 负责。这里曾经是一段"拼指纹 → 变了就整排
+/// despawn 重铺"的代码，它的三个代价写在 `sync_shop_entities` 的文档里。
+///
+/// 拖拽期间的"冻结重建"也随之消失：不再重建，就没有"把正在拖的那张炸掉"
+/// 这条路径。这比加一个 `if dragging` 的守卫更根本——守卫只是在绕开
+/// 重建的副作用，而不是消灭重建本身。
+///
+/// # 参数只剩两个
+///
+/// 读的一包（[`CardWorld`]）、节点查询一包（[`CardNodes`]）。
+/// 指纹（`UiSig`）与命令一起离场：整排重建删掉之后，这里不再增删任何实体。
+pub(crate) fn refresh_card_ui(world: CardWorld, nodes: CardNodes) {
     let CardWorld {
         shop,
-        roster,
         stamina,
         pilot,
         data,
         toast,
     } = world;
     let CardNodes {
-        shop_row,
-        offer_cards,
         mut root,
         mut texts,
         mut offer_bgs,
@@ -45,54 +46,14 @@ pub(crate) fn refresh_card_ui(
         }
     }
 
-    // ② 手牌：**内容**变了才整行重建。
+    // ② 卡面实体：不在这里增删。
     //
-    // 选中态不进指纹——这一条是双击能不能工作的全部原因。选中会让整行重建，
-    // 重建换掉了卡实体，而 picking 的连击计数与"按下的实体"都是按实体记的：
-    // 第二下点击落到一张新实体上，`count` 从 1 重来，`>= 2` 的分支永远进不去。
-    // 选中只是一圈描边，改它不需要动实体树（见 [`sync_selection`]）。
-    // ② 手牌：**不在这里重建**。
-    //
-    // 增删由 `sync_hand_entities` 负责（它比对 `Hand.slots` 与实体，只动
-    // 差异的那几张），布局由 `sync_hand_layout` 负责（它按槽位算折叠间距）。
-    // 这里曾经是一段"拼指纹 → 变了就整排 despawn 重铺"的代码，它的三个代价
-    // 写在 `sync_hand_entities` 的文档里。
-    //
-    // 拖拽期间的"冻结重建"也随之消失：不再重建，就没有"把正在拖的那张炸掉"
-    // 这条路径。这比加一个 `if dragging` 的守卫更根本——守卫只是在绕开
-    // 重建的副作用，而不是消灭重建本身。
+    // 手牌由 `sync_hand_entities`（比对 `Hand.slots` 与实体，只动差异的那几张）、
+    // 货架由 `sync_shop_entities`（同上，逐格比 `Card`）负责，两者都排在
+    // 这条系统之前并 `chain()` 过——所以下面的底色与文本读到的，
+    // 就是这一帧最终的那批实体。
 
-    // ③ 货架：同上。指纹只看"哪几张、还剩几张"，
-    //    买得起买不起不进指纹——那只改底色，进指纹会让每次体力变化都重建整排。
-    let mut shop_sig = shop
-        .offers
-        .iter()
-        .map(|o| o.as_ref().map_or("-", |c| c.name.as_str()))
-        .collect::<Vec<_>>()
-        .join("|");
-    // 高光也进指纹：货架没变但玩家刚把同名卡打上场时，边框要立刻亮起来。
-    // 反过来若漏了这一半，玩家看到的是"我上了他，货架却没反应"——
-    // 和按钮点了没反应一样，属于静默失效。
-    shop_sig.push('#');
-    shop_sig.push_str(
-        &roster
-            .gods
-            .iter()
-            .map(|g| g.name.as_str())
-            .collect::<Vec<_>>()
-            .join("|"),
-    );
-    if sig.shop.as_deref() != Some(shop_sig.as_str()) {
-        for entity in &offer_cards {
-            commands.entity(entity).despawn();
-        }
-        if let Some(row_entity) = shop_row.iter().next() {
-            fill_shop(&mut commands, row_entity, &shop);
-            sig.shop = Some(shop_sig);
-        }
-    }
-
-    // ④ 固定文本
+    // ③ 固定文本
     for (slot, mut text, mut color) in &mut texts {
         let (next, ink) = match *slot {
             CardUi::Stamina => (

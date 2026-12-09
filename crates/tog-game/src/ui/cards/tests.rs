@@ -1406,3 +1406,150 @@ fn 天赋的刷新价手牌格与香火会真的变() {
         "「什一税」的每波香火应写进 Run，而不是在结算后补一笔"
     );
 }
+
+// ── 货架同步：多退少补 ────────────────────────────────────────────────
+//
+// 这一组钉的是"整排重建"消失之后的两条契约：
+// 内容没变 → **实体一个都不换**（双击计数靠它）；变了一格 → 只换那一格，
+// 且仍然按槽位插在正确的位置（货架是 Row，子实体顺序就是左右顺序）。
+
+/// 世界里的货架行：子实体的（槽位, 实体）对，按**子实体顺序**。
+fn row_slots(world: &World, row: Entity) -> Vec<(usize, Entity)> {
+    let Some(children) = world.get::<Children>(row) else {
+        return Vec::new();
+    };
+    children
+        .iter()
+        .filter_map(|e| world.get::<SlotIndex>(e).map(|s| (s.0, e)))
+        .collect()
+}
+
+#[test]
+fn 货架内容没变就不换实体() {
+    use bevy::ecs::system::RunSystemOnce;
+
+    let mut world = World::new();
+    world.insert_resource(shop_with(3));
+    let row = world.spawn(ShopRow).id();
+
+    world
+        .run_system_once(sync_shop_entities)
+        .expect("货架同步应能跑");
+    let first = row_slots(&world, row);
+    assert_eq!(
+        first.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+        vec![0, 1, 2],
+        "三格都要铺出来（第 2 格是已购入占位）"
+    );
+
+    world
+        .run_system_once(sync_shop_entities)
+        .expect("货架同步应能跑");
+    assert_eq!(
+        row_slots(&world, row),
+        first,
+        "内容没变时一个实体都不许换——换了就等于把 picking 的连击计数清掉"
+    );
+}
+
+#[test]
+fn 货架只换变了的那一格且按槽位插入() {
+    use bevy::ecs::system::RunSystemOnce;
+
+    let mut world = World::new();
+    world.insert_resource(shop_with(3));
+    let row = world.spawn(ShopRow).id();
+    world.run_system_once(sync_shop_entities).expect("首铺");
+
+    let before = row_slots(&world, row);
+    assert_eq!(before.len(), 3);
+
+    // 只换第 0 格：另外两格必须原样，且新实体要插回**最左边**。
+    let mut other = card(3);
+    other.name = "丙".to_string();
+    world.resource_mut::<Shop>().offers[0] = Some(other);
+
+    world.run_system_once(sync_shop_entities).expect("改一格");
+    let after = row_slots(&world, row);
+
+    assert_eq!(
+        after.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+        vec![0, 1, 2],
+        "换牌之后顺序仍必须是 0,1,2：`ChildOf` 会把它追加到末尾，那是错的"
+    );
+    assert_ne!(after[0].1, before[0].1, "第 0 格换了内容，实体应当换新");
+    assert_eq!(
+        &after[1..],
+        &before[1..],
+        "其余两格没变，实体不该动（它们是双击与拖拽的载体）"
+    );
+}
+
+#[test]
+fn 买走一格会补占位而不是塌缩() {
+    use bevy::ecs::system::RunSystemOnce;
+
+    let mut world = World::new();
+    world.insert_resource(shop_with(3));
+    let row = world.spawn(ShopRow).id();
+    world.run_system_once(sync_shop_entities).expect("首铺");
+
+    world.resource_mut::<Shop>().offers[0] = None;
+    world.run_system_once(sync_shop_entities).expect("买走");
+
+    let slots = row_slots(&world, row);
+    assert_eq!(
+        slots.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+        vec![0, 1, 2],
+        "买走一格不能塌缩：位置固定，玩家才不会觉得刷新后牌跳了位"
+    );
+    assert!(
+        world.get::<OfferBg>(slots[0].1).is_some(),
+        "被买走的那一格应当变成「已购入」占位"
+    );
+}
+
+#[test]
+fn 描边优先级是选中压过已上阵() {
+    let base = Color::srgb(0.1, 0.2, 0.3);
+    let (c, w) = edge_style(true, true, base);
+    assert_eq!((c, w), (INK_HOT, 2.0), "操作态必须压过提示态");
+
+    let (c, w) = edge_style(false, true, base);
+    assert_eq!((c, w), (DEPLOYED_EDGE, DEPLOYED_EDGE_W));
+
+    let (c, w) = edge_style(false, false, base);
+    assert_eq!((c, w), (base, 1.0), "什么都不发生时回到阵营色");
+}
+
+/// 手牌补建必须**按槽位插入**，而不是追加到末尾。
+///
+/// 这条在"同一帧补两张、中间还空着"时才会暴露：`existing` 看不到本帧的
+/// `Commands`，只按它算下标的话两张会插到同一处，顺序直接反过来。
+/// 而 `sync_hand_layout` 的负边距仍按槽位算——于是间距与位置各说一套。
+#[test]
+fn 手牌按槽位插入而不是追加() {
+    use bevy::ecs::system::RunSystemOnce;
+
+    let mut world = World::new();
+    let mut h = hand(4, 0);
+    // 第 0 格与第 2 格有牌，中间空一格：这正是"买回一张填空"的形状。
+    h.slots[0] = Some(HandCard::Trick);
+    h.slots[2] = Some(HandCard::Trick);
+    world.insert_resource(h);
+    let root = world.spawn(HandRoot).id();
+    // 空提示是常驻的第一个子实体，它没有 `SlotIndex`，不参与排序。
+    world.spawn((HandEmptyHint, Node::default(), ChildOf(root)));
+
+    world.run_system_once(sync_hand_entities).expect("补建手牌");
+
+    let slots: Vec<usize> = world
+        .get::<Children>(root)
+        .map(|kids| {
+            kids.iter()
+                .filter_map(|e| world.get::<SlotIndex>(e).map(|s| s.0))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(slots, vec![0, 2], "子实体顺序必须是槽位顺序");
+}

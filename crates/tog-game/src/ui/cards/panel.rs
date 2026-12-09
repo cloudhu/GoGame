@@ -14,62 +14,130 @@ pub(crate) fn offer_is_deployed(card: &Card, roster: &Roster) -> bool {
     roster.gods.iter().any(|g| g.name == card.name)
 }
 
-/// 把当前货架铺进行里。
-/// 按 `Shop.offers` 把货架铺出来。
+/// 货架实体与 `Shop.offers` 对齐：**多退少补，不动已经对的那几格**。
 ///
-/// 这里**不再接收** `Stamina` / `Roster`：买不买得起、要不要高亮，
-/// 由 `on_hero_face_added` 从资源里自己取。少两个参数的意义不是省字，
-/// 而是"货架的铺排"与"卡面怎么画"解耦——前者改不动后者。
-pub(crate) fn fill_shop(commands: &mut Commands, row: Entity, shop: &Shop) {
-    let m = CardMetrics::of(132.0);
-    for (i, offer) in shop.offers.iter().enumerate() {
-        match offer {
-            Some(card) => {
-                // 同手牌：一条 spawn 说完"哪张牌、第几格"，卡面由 observer 建。
-                let card_e = commands
-                    .spawn((
-                        CardRoot,
-                        ChildOf(row),
-                        InShop,
-                        SlotIndex(i),
-                        HeroFace(card.clone()),
-                    ))
-                    .id();
-                crate::inspect::attach(
-                    &mut commands.entity(card_e),
-                    crate::inspect::Target::Offer(i),
-                );
+/// # 为什么不再整排重建
+///
+/// 旧实现是"拼一个内容指纹（`UiSig`），变了就 despawn 整排再铺一遍"。
+/// 三个代价，第一个是实机 bug，后两个是它一直没被删的原因：
+///
+/// 1. **实体换了 → picking 的连击计数归零。** 与手牌同一条：`PointerState`
+///    按实体记 `clicking`，重建之后第二下点击落到新实体上，`count` 从 1 重来。
+///    症状是"货架上的卡双击没反应"，而手牌是好的——因为手牌早就改成增量了。
+/// 2. **整排重排一次。** 三张卡是三层嵌套节点（框/立绘/文案/色带），
+///    买一张牌重建整排等于重排四次。
+/// 3. **指纹本身要拼字符串。** 它每帧跑（`refresh_card_ui` 无 `run_if`），
+///    于是每帧两次 `Vec<String>` + `join` —— 一个纯为"要不要重建"而生的分配。
+///
+/// 现在判据变成**逐格比 `Card`**（`Card: PartialEq`）。这比指纹更严：
+/// 指纹只比名字，同阶不同价、同阶不同战技的牌在指纹里是同一个东西。
+///
+/// # 为什么用 `insert_children` 而不是 `ChildOf`
+///
+/// 货架是 `FlexDirection::Row`，**子实体顺序就是屏幕上的左右顺序**。
+/// 直接 `ChildOf(row)` 会把重建的那一格追加到末尾，于是"补第 2 格"变成
+/// "第 2 格跑到最右边"。按槽位插入是唯一能让顺序不依赖 spawn 时机的方式。
+pub(crate) fn sync_shop_entities(
+    mut commands: Commands,
+    shop: Res<Shop>,
+    row: Query<Entity, With<ShopRow>>,
+    cards: Query<(Entity, &SlotIndex, &HeroFace), With<InShop>>,
+    slots: Query<(Entity, &SlotIndex), With<OfferBg>>,
+) {
+    let Some(row) = row.iter().next() else {
+        return;
+    };
+
+    // 当前每一格占着谁。两个查询都按槽位找，下面每一格各查一次。
+    for (slot, offer) in shop.offers.iter().enumerate() {
+        let card = cards.iter().find(|(_, s, _)| s.0 == slot);
+        let slot_box = slots.iter().find(|(_, s)| s.0 == slot).map(|(e, _)| e);
+        match (offer, card) {
+            // 内容没变：一格都不动。这是这条系统存在的全部意义。
+            (Some(want), Some((_, _, have))) if have.0 == *want => {}
+            // 内容变了，或这一格现在是占位框：删掉旧的，按槽位插一张新的。
+            (Some(want), _) => {
+                if let Some((old, _, _)) = card {
+                    commands.entity(old).despawn();
+                }
+                if let Some(old) = slot_box {
+                    commands.entity(old).despawn();
+                }
+                let card_e = spawn_offer_card(&mut commands, slot, want);
+                commands.entity(row).insert_children(slot, &[card_e]);
             }
-            None => {
-                // 买走的位留着不塌缩：位置固定，玩家才不会觉得"刷新后牌跳了位"。
-                let box_e = commands
-                    .spawn((
-                        Node {
-                            width: Val::Px(m.w),
-                            height: Val::Px(m.h),
-                            justify_content: JustifyContent::Center,
-                            align_items: AlignItems::Center,
-                            border: UiRect::all(Val::Px(1.0)),
-                            border_radius: BorderRadius::all(Val::Px(7.0)),
-                            ..default()
-                        },
-                        BackgroundColor(EMPTY_BG),
-                        BorderColor::all(LINE),
-                        OfferBg(i),
-                        SlotIndex(i),
-                        Pickable::default(),
-                        ChildOf(row),
-                    ))
-                    .id();
-                commands.spawn((
-                    Text::new("已购入"),
-                    text_style(13.0, INK_DIM),
-                    Pickable::IGNORE,
-                    ChildOf(box_e),
-                ));
+            // 这一格被买走了：删牌，补一个"已购入"占位。
+            (None, Some((old, _, _))) => {
+                commands.entity(old).despawn();
+                let box_e = spawn_empty_slot(&mut commands, slot);
+                commands.entity(row).insert_children(slot, &[box_e]);
+            }
+            // 买走且占位已在：什么都不做。
+            (None, None) => {
+                if slot_box.is_none() {
+                    let box_e = spawn_empty_slot(&mut commands, slot);
+                    commands.entity(row).insert_children(slot, &[box_e]);
+                }
             }
         }
     }
+
+    // 槽位变少（`offers` 被缩短）：多出来的实体必须清掉。
+    // 正常情况下 `offers` 长度是配置常量，这条分支不会走到——但"实体比数据多"
+    // 这类不一致只要有一条路径能造成，它就会永远留在屏幕上。
+    let len = shop.offers.len();
+    for (entity, slot, _) in &cards {
+        if slot.0 >= len {
+            commands.entity(entity).despawn();
+        }
+    }
+    for (entity, slot) in &slots {
+        if slot.0 >= len {
+            commands.entity(entity).despawn();
+        }
+    }
+}
+
+/// 货架上的一张牌：**只声明"哪张牌、第几格"**，卡面由 `on_hero_face_added` 建。
+fn spawn_offer_card(commands: &mut Commands, slot: usize, card: &Card) -> Entity {
+    let card_e = commands
+        .spawn((CardRoot, InShop, SlotIndex(slot), HeroFace(card.clone())))
+        .id();
+    crate::inspect::attach(
+        &mut commands.entity(card_e),
+        crate::inspect::Target::Offer(slot),
+    );
+    card_e
+}
+
+/// 已被买走的那一格。留着不塌缩，位置固定，玩家才不会觉得"刷新后牌跳了位"。
+fn spawn_empty_slot(commands: &mut Commands, slot: usize) -> Entity {
+    let m = CardMetrics::of(SHOP_CARD_W);
+    let box_e = commands
+        .spawn((
+            Node {
+                width: Val::Px(m.w),
+                height: Val::Px(m.h),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                border: UiRect::all(Val::Px(1.0)),
+                border_radius: BorderRadius::all(Val::Px(7.0)),
+                ..default()
+            },
+            BackgroundColor(EMPTY_BG),
+            BorderColor::all(LINE),
+            OfferBg(slot),
+            SlotIndex(slot),
+            Pickable::default(),
+        ))
+        .id();
+    commands.spawn((
+        Text::new("已购入"),
+        text_style(13.0, INK_DIM),
+        Pickable::IGNORE,
+        ChildOf(box_e),
+    ));
+    box_e
 }
 
 // ── UI 骨架 ────────────────────────────────────────────────────────────

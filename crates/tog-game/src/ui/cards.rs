@@ -245,7 +245,7 @@ impl Toast {
 pub(crate) use crate::components::card::{
     CardBorder, CardRoot, CardUi, EffectFace, GearFace, HandEmptyHint, HandRoot, HeroFace, InHand,
     InShop, OfferBg, PilotBookBody, PilotBookButton, PilotBookRoot, PilotUpgradeButton, ShopButton,
-    ShopRoot, ShopRow, SlotIndex, TrickFace, UiSig,
+    ShopRoot, ShopRow, SlotIndex, TrickFace,
 };
 
 // ── 系统参数 ──────────────────────────────────────────────────────────
@@ -264,8 +264,6 @@ pub(crate) use crate::components::card::{
 pub(crate) struct CardWorld<'w> {
     /// 商店候选与开关。
     pub(crate) shop: Res<'w, Shop>,
-    /// 上阵阵容：货架高光要读它，但不改它。
-    pub(crate) roster: Res<'w, Roster>,
     /// 体力。
     pub(crate) stamina: Res<'w, Stamina>,
     /// 棋手（阶位上限与人口）。
@@ -278,15 +276,14 @@ pub(crate) struct CardWorld<'w> {
 
 /// 卡牌 UI 的节点查询。
 ///
-/// 六个 `Entity` 查询带标记、三个带 `&mut`。分开写本来是九个参数，
-/// 而这九个只在一个系统里用——收成一份之后，`refresh_card_ui` 的签名
-/// 只剩"读什么、改什么、发什么命令"，与业务顺序无关的东西不再占位置。
+/// 三个查询，一个带 `&mut`。它们只在一个系统里用——收成一份之后，
+/// `refresh_card_ui` 的签名只剩"读什么、改什么"，与业务顺序无关的东西不再占位置。
+///
+/// 曾经还有 `shop_row` 与 `offer_cards` 两项（"货架整排重建时要删的那批实体"），
+/// 随整排重建一起删掉了：现在货架的增删归 `sync_shop_entities`，
+/// 它自己开查询——**一个系统要删的实体，应该由删它的那个系统查**。
 #[derive(SystemParam)]
 pub(crate) struct CardNodes<'w, 's> {
-    /// 商店候选行的根节点。
-    pub(crate) shop_row: Query<'w, 's, Entity, With<ShopRow>>,
-    /// 已生成的候选实体（重建时要删）。
-    pub(crate) offer_cards: Query<'w, 's, Entity, With<OfferBg>>,
     /// 商店面板根节点（显隐）。
     pub(crate) root: Query<'w, 's, &'static mut Node, With<ShopRoot>>,
     /// 卡面上的文字。
@@ -338,7 +335,6 @@ impl Plugin for CardPlugin {
             .add_observer(on_gear_face_added)
             .add_observer(on_effect_face_added)
             .add_observer(on_trick_face_added)
-            .init_resource::<UiSig>()
             .add_message::<SpecialPlay>()
             .add_message::<EquipRequest>()
             .add_systems(Startup, setup_card_ui)
@@ -388,10 +384,20 @@ impl Plugin for CardPlugin {
                     // 其他 UI 刷新。三者必须**串行**：布局要读到本帧补建的实体，
                     // 而 `Commands` 是延迟的——`chain()` 会在中间插一次
                     // `apply_deferred`，这就是它必须在这里而不是并列的原因。
-                    (sync_hand_entities, sync_hand_layout, refresh_card_ui).chain(),
+                    // 手牌与货架：先对齐实体（多退少补），再排布局，最后才轮到
+                    // 其他 UI 刷新。三者必须**串行**：布局要读到本帧补建的实体，
+                    // 而 `Commands` 是延迟的——`chain()` 会在中间插一次
+                    // `apply_deferred`，这就是它必须在这里而不是并列的原因。
+                    (
+                        sync_hand_entities,
+                        sync_hand_layout,
+                        sync_shop_entities,
+                        refresh_card_ui,
+                    )
+                        .chain(),
                     refresh_pilot_book,
                     debug_open_talent_book,
-                    sync_selection,
+                    sync_card_edges,
                     tick_toast,
                 ),
             )

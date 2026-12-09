@@ -38,8 +38,8 @@ pub(crate) const AWAKE_GOLD: Color = Color::srgb(1.00, 0.96, 0.74);
 /// 选青白而不是金：金色已经属于选中与觉醒，同一个颜色两种含义会让玩家
 /// 分不清"我点过了"和"这张能合"。加粗到 2.6px 是因为卡在 132px 宽、
 /// 三张并排时，1px 的亮边在 1280×720 下几乎看不见。
-const DEPLOYED_EDGE: Color = Color::srgb(0.55, 0.94, 0.95);
-const DEPLOYED_EDGE_W: f32 = 2.6;
+pub(crate) const DEPLOYED_EDGE: Color = Color::srgb(0.55, 0.94, 0.95);
+pub(crate) const DEPLOYED_EDGE_W: f32 = 2.6;
 
 // ── 卡面 ──────────────────────────────────────────────────────────────
 
@@ -488,7 +488,10 @@ pub(crate) fn attach_face(commands: &mut EntityCommands, card: &HandCard) {
 }
 
 /// 货架卡宽。比手牌宽一点，但比例同源（见 [`CardMetrics`]）。
-const SHOP_CARD_W: f32 = 132.0;
+///
+/// `pub(crate)`：占位框（`spawn_empty_slot`）要跟真卡一样宽，
+/// 否则买走一格之后整排会重新排版——而"位置固定"正是占位框存在的理由。
+pub(crate) const SHOP_CARD_W: f32 = 132.0;
 
 /// 建卡面所需的上下文，全部由 observer 从**实体与资源**里推导。
 ///

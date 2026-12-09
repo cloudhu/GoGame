@@ -588,12 +588,14 @@ pub(crate) use ui::{cards, hud, inspect, …};
    拆法与每步的判据见 `docs/33 §13.6`。
    遗留一条：`tests.rs` 仍有 1408 行——它是 8 个职能的测试堆在一起，
    但测试不共享状态、不需要按职能隔离，**暂不拆**（见 `docs/33 §13.7`）。
-2. **卡牌位置状态：手牌已消费，货架未**。
-   手牌侧已完成（2026-12-09 第二批，见 `docs/33 §7`）：`InHand` + `SlotIndex`
-   是唯一真源，`Hand.slots` 降级为投影，增删走 `ui::cards::sync_hand_entities`。
-   货架侧仍用 `Shop.offers` 推进，`fill_shop` 还在整排重建。下一步照抄手牌那套，
-   但 `buy` / `reroll` / `refill_slot` 三个写点必须一起改。
-   具体方案见 `docs/34 §5`。
+2. **卡牌位置状态：UI 侧已同构，写点未迁**。
+   手牌侧完成于 2026-12-09 第二批（`docs/33 §7`）：`InHand` + `SlotIndex` 是真源，
+   `Hand.slots` 降级为投影，增删走 `sync_hand_entities`。
+   货架侧完成于第十一批（`docs/33 §16`）：`fill_shop` + `UiSig` 指纹删除，
+   改走 `sync_shop_entities`（逐格比 `Card`，`insert_children` 保顺序），
+   "已上阵"高光从"烤进卡面"改成 `sync_card_edges` 原地刷边。
+   **剩下的**是三个写点（`buy` / `reroll` / `refill_slot`）仍在写 `Shop.offers`，
+   与手牌同一条迁移期妥协：先写视图、下一帧补实体。要收口就得让它们直接操作实体。
 3. ~~`entities/board.rs` 仍带 `setup_board` / `handle_input`~~ **已还清**
    （2026-12-09 第四批）：前者搬到 `ui/board_view.rs`，后者搬到
    `delegates/board_input.rs`，`systems/board.rs` 只剩装配与插件。
@@ -609,17 +611,27 @@ pub(crate) use ui::{cards, hud, inspect, …};
 以下四项是第二轮精读（`docs/35 §7`）后新量出来的，与上面的"真源迁移"不同——
 它们不改数据归属，只改**表达方式**，成本低、风险小，但收益是"调度器能看见意图"。
 
-7. **`Changed<` 全仓只有个位数**（上万行代码）。后果：HUD、血条、单位面板、
-   棋盘等级发光都在每帧全量重写，值多半没变。这是 `docs/33 判据 9` 的直接反面。
-   先做三处最热的：`hud` / `unit_plate` / `board_view::apply_level_visuals`。
+7. **`Changed<` 全仓 0 处**（唯一一处是 `components/card.rs` 的注释）。
+   **但"每帧全量重写"这条罪名不成立**，逐个查过：
+   `hud` 有 `hud_dirty` + `HudCache`（内容没变不写）、
+   `apply_level_visuals` 有 `if !roster.is_changed() { return }`、
+   `sync_plates` 是屏幕投影（相机与单位每帧都在动，本来就该每帧算）、
+   `sync_hand_layout` 是 ≤8 次边距比较（比维护失效通知便宜）。
+   真正修掉的是**投影**：`card_view` 原来每帧 `clone` 整排牌再整体赋值，
+   顺带让 `Hand` 的变更标记永远为真——现在先比后写（`docs/33 §16.6`）。
+   剩下该问的不是"为什么没有 `Changed<`"，而是"这个派生量依赖的是字段还是集合"
+   （判据见 `docs/33 判据 5` 那段注）。
 
-8. **`#[require]` 全仓 0 处**。`spawn_god` 手写四件套；`CardRoot` 在 `ui/cards.rs`
-   四个 spawn 点（1522 / 1789 / 2099 / 2191）各写一遍 `Pickable::default()`。
-   挂到类型上之后，新 spawn 点想漏也漏不掉（§4.5）。
+8. **`#[require]` 已落 1 处**（第十一批）：`GodRoot` 带
+   `#[require(Transform, Visibility)]`——少一个组件不会报错，只会让那尊神
+   悄悄不参与行军/倒下/挂牌，而这类失效没有日志。`CardRoot` 暂不加：
+   它要的 `SlotIndex` 带值，`Node` 由卡面 observer 建，能加的只剩 `Pickable`
+   （低收益）；将来若有"忘了挂 Pickable 所以点不动"的事故，再补。
 
 9. **`Single<` 全仓 0 处，`.single()` 7 处**（已全部是 `let Ok(..) else`，没有 `unwrap`，
-   这点是干净的）。逐步把"确实唯一"的换成 `Single`，收益是把运行时判断提到参数解析（§6.5）。
-   **不要顺手全改**：`Single` 不满足时系统静默跳过，而 `let Ok else` 的 `return` 至少还能打日志。
+   这点是干净的）。第十一批审过一次，**决定不改**：这几处的 `else` 分支要么
+   顺手做了别的事（`unit_plate` 同时取相机），要么静默跳过会掩盖"UI 根没建好"
+   这种真错误。收益只有"把判断提到参数解析"，代价是丢掉那条 `else` 里的信息量。
 
 10. **`#[component(immutable)]` 与自定义关系全仓 0 处**。不是缺陷，是"还没到那一步"。
     记在这里是为了让新代码知道有这两样工具，而不是每次都手写 `id: usize` + `Vec`。
@@ -630,13 +642,14 @@ pub(crate) use ui::{cards, hud, inspect, …};
 
 | 批 | 内容 | 验收 |
 |---|---|---|
-| 一 | `#[require]` 落到 `GodRoot` / `CardRoot`（§4.5） | 514 测试全绿；实机 25s 无裸模 |
-| 二 | `Changed<T>` 驱动 HUD / 单位面板（§9-7） | 同局截图对比 + 日志条数下降 |
-| 三 | `SystemSet` 替掉散落的 `chain`（§6.4） | 顺序声明只剩装配处一处 |
-| 四 | `Shop.offers` 实体化（§9-2，最大一处） | 与手牌同构，`fill_shop` 删除 |
-| 五 | `Roster.gods` 实体化（§9-1，191 处） | `GodRoot{id}` 退化为关系组件 |
+| 一 | ~~`#[require]` 落到 `GodRoot`~~ **已做**（`CardRoot` 见 §9-8） | 528 测试全绿 |
+| 二 | ~~`Changed<T>` 驱动 HUD / 单位面板~~ **改成**"投影先比后写"（§9-7） | 单测 + 实机无回归 |
+| 三 | ~~`SystemSet` 替掉散落的 `chain`~~ **暂缓**：`chain` 本身就是显式顺序，`SystemSet` 只在跨文件时才有额外价值 | —— |
+| 四 | ~~`Shop.offers` 的 UI 侧~~ **已做**（多退少补，§9-2） | 4 条新单测 + 实机截图 |
+| 五 | `Shop.offers` 的三个写点直接操作实体（§9-2 剩余） | `buy`/`reroll`/`refill` 不再写视图 |
+| 六 | `Roster.gods` 实体化（§9-1，191 处） | `GodRoot{id}` 退化为关系组件 |
 
-前四批都不动真源，**第五批才是真正的所有权迁移**。别把第五批和前面混在一次提交里。
+前四批都不动真源，**第六批才是真正的所有权迁移**。别把它和前面混在一次提交里。
 
 ---
 
@@ -663,6 +676,18 @@ pub(crate) use ui::{cards, hud, inspect, …};
 - [ ] 系统顺序是约束还是巧合？`chain()` / `in_set()` 写出来了吗？
 - [ ] 跨文件的顺序是不是只在装配处声明了一次？（三处各写一半 = 谁也说不清）
 - [ ] 状态是不是从规则层派生的？自己记的那份会不会和规则层不一致？
+
+**表现层**
+
+- [ ] 这个实体是**常驻**的吗？"内容变了就 despawn 重铺"= 换掉实体身份，
+      而 picking 的连击计数、拖拽中的实体、焦点全都按实体记（§7.4、`docs/33 §16`）。
+- [ ] 增删走"多退少补"了吗？只动差异的那几个，其余一根手指都别碰。
+- [ ] 父节点是 Row / Column 吗？是 → **子实体顺序就是视觉顺序**，
+      新建的用 `insert_children(槽位, ..)` 插，别用 `ChildOf` 追加。
+- [ ] 本帧新建的实体会影响下标计算吗？`Commands` 是延迟的，
+      "按已有兄弟数下标"必须算上本帧 spawn 的那些。
+- [ ] 有派生状态被烤进实体了吗（"已上阵"→边框）？→ 改成每帧原地写，
+      不要靠重建来同步。
 
 **查询形态**
 

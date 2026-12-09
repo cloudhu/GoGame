@@ -30,7 +30,19 @@ use crate::gear::WornGearVisual;
 use crate::resources::board::{BoardShape, GodAssets, GodEntry};
 
 /// 神祇根实体。部件通过 `ChildOf` 挂在它下面。
+///
+/// # 为什么带 `#[require]`
+///
+/// `march` / `sync_god_lifecycle` / `animate_deaths` / `sync_plates` 全都按
+/// `(&GodRoot, &mut Transform)` 或 `&GlobalTransform` 查。一个只有 `GodRoot`
+/// 的实体**不会报错**——它只是悄悄不参与行军、不倒下、不挂牌。
+/// 这类失效没有日志、没有 panic，只有"这尊神好像不动"。
+///
+/// `#[require]` 把"有根就有时空"写成类型的一部分，于是"忘了写全"从
+/// 一个运行期症状变成一个编译期不可能。`Visibility` 同理：漏了它，
+/// 模型建得出来，但 `animate_deaths` 写 `Visibility::Hidden` 时无处可写。
 #[derive(Component)]
+#[require(Transform, Visibility)]
 pub struct GodRoot {
     /// 对应 `GodEntry::id`。**不是 `Vec` 下标**——增删会让下标失效。
     pub id: u32,

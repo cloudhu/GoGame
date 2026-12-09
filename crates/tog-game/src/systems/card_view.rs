@@ -68,6 +68,15 @@ fn compose(
 ///
 /// 这个守卫是**迁移期的补丁**，不是设计。等 `buy` 改成直接操作实体
 /// （见 `docs/33` §4 第 2 步）之后，它可以删掉，投影变成严格覆盖。
+///
+/// # 为什么先问一遍"有没有不同"
+///
+/// `ResMut<Hand>` 一旦解引用就置脏。无条件写一遍的话：**每帧**克隆整排牌
+/// （`Card` 里有六个 `String`），并且 `Hand` 的变更标记永远为真——将来任何
+/// `resource_changed::<Hand>` / `Changed<Hand>` 都会失效，而那种失效是静默的。
+///
+/// 先扫一遍"有没有一格不同"，没有就**一次都不碰** `ResMut`。牌最多 8 张，
+/// 这一遍是八次比较，比一次克隆便宜得多。
 #[allow(clippy::type_complexity)]
 // 五个元组不是"懒得抽类型"，而是查询本身：槽位 + 四个互斥的 Face。
 // 抽成一个 `CardFaceQuery` 别名只是把同样的五元组挪到别处，反而让
@@ -85,29 +94,46 @@ fn project_hand_view(
     >,
     mut hand: ResMut<Hand>,
 ) {
-    let mut next: Vec<Option<HandCard>> = hand.slots.clone();
+    // 越界的槽位两遍都不管：`Hand` 是定长槽位，而实体上的 `SlotIndex`
+    // 是表现层自己写的，出现越界时"看不见"比"写崩"好。
+    let stale = cards.iter().any(|(slot, hero, gear, effect, trick)| {
+        let want = compose(hero, gear, effect, trick);
+        hand.slots.get(slot.0).is_some_and(|cur| *cur != want)
+    });
+    if !stale {
+        return;
+    }
+
     for (slot, hero, gear, effect, trick) in &cards {
-        let Some(cell) = next.get_mut(slot.0) else {
+        let Some(cell) = hand.slots.get_mut(slot.0) else {
             continue;
         };
         *cell = compose(hero, gear, effect, trick);
     }
-    hand.slots = next;
 }
 
 /// 货架实体 → `Shop.offers`。
 ///
 /// 与手牌同一条守卫：只覆盖实体存在的槽位。货架的空格子（`None`）
-/// 由 `fill_shop` 的占位实体表达，投影不需要也不应该替它决定。
+/// 由 `sync_shop_entities` 的占位实体表达，投影不需要也不应该替它决定。
+///
+/// 同样先问一遍"有没有不同"：理由与手牌那份逐字相同，见上。
 fn project_shop_view(offers: Query<(&SlotIndex, &HeroFace), With<InShop>>, mut shop: ResMut<Shop>) {
-    let mut next: Vec<Option<crate::cards::Card>> = shop.offers.clone();
+    let stale = offers.iter().any(|(slot, hero)| {
+        shop.offers
+            .get(slot.0)
+            .is_some_and(|cur| cur.as_ref() != Some(&hero.0))
+    });
+    if !stale {
+        return;
+    }
+
     for (slot, hero) in &offers {
-        let Some(cell) = next.get_mut(slot.0) else {
+        let Some(cell) = shop.offers.get_mut(slot.0) else {
             continue;
         };
         *cell = Some(hero.0.clone());
     }
-    shop.offers = next;
 }
 
 /// 卡牌视图的投影插件。

@@ -41,10 +41,16 @@ pub(crate) fn sync_hand_entities(
         return;
     };
     let mut occupied: Vec<Option<Entity>> = vec![None; hand.slots.len()];
+    // 已就位的（槽位, 实体），含**本帧刚 spawn 的**。
+    //
+    // `existing` 看不到本帧的 `Commands`——只按它算插入下标的话，
+    // "同一帧补两张牌"会把两张都插到同一个位置，顺序反过来。
+    let mut placed: Vec<(usize, Entity)> = Vec::with_capacity(existing.iter().len());
     for (entity, slot) in &existing {
         if let Some(cell) = occupied.get_mut(slot.0) {
             *cell = Some(entity);
         }
+        placed.push((slot.0, entity));
     }
 
     let mut has_card = false;
@@ -58,15 +64,21 @@ pub(crate) fn sync_hand_entities(
                 // 只声明"这是哪张牌、在第几格"。卡面由 `on_*_face_added`
                 // 这组 observer 建——spawn 点不再知道版式（diplopod 的
                 // `commands.spawn((Food, position))` 同形）。
+                //
+                // **不挂 `ChildOf`**：那会把它追加到末尾。手牌是 Row，
+                // 子实体顺序就是左右顺序，而"补第 1 格"在买回一张牌时
+                // 完全可能发生（右手边顶到头之后 `append_slot` 会回头填空）。
+                // 追加的话牌会跑到最右边，而 `sync_hand_layout` 的负边距
+                // 仍按槽位算——于是间距与位置各说一套，牌叠错。
                 let entity = commands
-                    .spawn((
-                        CardRoot,
-                        ChildOf(root),
-                        SlotIndex(slot),
-                        InHand,
-                        UiTransform::IDENTITY,
-                    ))
+                    .spawn((CardRoot, SlotIndex(slot), InHand, UiTransform::IDENTITY))
                     .id();
+                // 插在"槽位比它小的那些牌"之后。空提示没有 `SlotIndex`，
+                // 不参与计数——它会因此被挤到牌后面，而它在有牌时是
+                // `Display::None`，位置不影响任何东西。
+                let index = placed.iter().filter(|(s, _)| *s < slot).count();
+                commands.entity(root).insert_children(index, &[entity]);
+                placed.push((slot, entity));
                 commands
                     .entity(entity)
                     // 三条手势挂在同一张卡上。分开挂是因为它们回答三个不同的问题：

@@ -165,27 +165,16 @@ pub(crate) struct PilotBookRoot;
 #[derive(Component)]
 pub(crate) struct PilotBookBody;
 
-/// 上一次铺货架时用的内容指纹。
-///
-/// # 只剩货架了
-///
-/// 手牌曾经也有一份 `hand` 指纹，靠"序列化后比字符串"决定要不要整排重建。
-/// 那条路已经删掉：手牌的增删由 `ui::cards::sync_hand_entities` 比对
-/// 实体集合完成，布局由 `sync_hand_layout` 按数量重算——都不需要指纹
-/// （`docs/33` 判据 5）。
-///
-/// 货架还留着这一份，是迁移中的中间态：`fill_shop` 仍是整排重建。
-/// 等它也改成"多退少补"之后，这个资源整个删掉。
-#[derive(Resource, Default)]
-pub(crate) struct UiSig {
-    pub(crate) shop: Option<String>,
-}
-
 /// 一张可招募的神祇卡。
 ///
 /// 字段全是**卡面要显示的东西**，不是规则数据：等级、血量、倍率都不在这里，
 /// 那些在 `tog-core` 与 `config/*.ron`。卡是"招募入口"，不是单位快照。
-#[derive(Clone, Debug)]
+///
+/// `PartialEq` 不是给规则用的，是"这一格的内容变没变"的判据：
+/// 投影（`systems::card_view`）与货架同步（`ui::cards::sync_shop_entities`）
+/// 都靠它决定要不要写。拿名字当判据会漏掉"同名不同阶"——那正好是
+/// 货架最需要区分的一种变化。
+#[derive(Clone, Debug, PartialEq)]
 pub struct Card {
     /// 神名。
     pub name: String,
@@ -272,7 +261,7 @@ pub struct Card {
 /// 卡面要写的名字、适配原型、适配神系，`GearPool` 里那一条全都有。
 /// 存一份副本就等于允许"牌上写着破军、打出来给的是天书"——
 /// 而这种错不会报错，它只会让玩家觉得"我记错了"。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct GearCard {
     /// `GearPool.entries` 的下标。
     pub idx: usize,
@@ -289,7 +278,7 @@ pub struct GearCard {
 // `GearCard::subtitle` 同样搬到了 `ui/card_text.rs`。
 
 /// 一张效果牌。**只装已经有落点的那些**（见 `EffectKind`）。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct EffectCard {
     /// 配置 id。
     pub id: String,
@@ -317,7 +306,7 @@ pub struct EffectCard {
 /// （1–2 阶 / 3–4 阶 / 5–6 阶对应三档效果牌）。若在发出时就定死档位，
 /// 玩家攒到 Lv5 才开的锦囊会退化成一张 Lv1 的牌——
 /// 而攒着不开本来就是"策略"，不该被惩罚。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum HandCard {
     /// 英雄牌：上阵或同名转化。
     Hero(Card),
