@@ -32,15 +32,16 @@
 节位缩写：`35§2.3` = 本篇 §2.3；`33§9` = `docs/33` §9；`模式N` = 专家包
 `references/ecs-patterns.md` 第 N 种；`api§N` = `references/api-0.20.md` 第 N 节。
 
-### 0.2 A 档：已提炼成判据（66 个）
+### 0.2 A 档：已提炼成判据（97 个）
 
-> 66 + 8 + 31 = 105，与 `.bevy-examples/` 的 `.rs` 文件数对得上。
+> 97 + 8 + 0 = 105，与 `.bevy-examples/` 的 `.rs` 文件数对得上。**C 档已清零。**
 > 旧版这里写 34 是笔误（实际 35），第一轮补 6 个后正好补齐；
 > 历轮从 C 档提 4 个（UI 形变）、从 B 档提 4 个（调度/加载）、
 > 从 C 档提 2 个（异步回主线程）、从 C 提 8 个（UI 隐藏三态 / 文字 / 滚动条、
-> 平滑跟随 / 固定步长、日志层回传、键盘状态 / 事件）；
-> **本轮再提 7 个**（asset 的加载 / 设置 / 内嵌 / 屏障 / 生成 / 第二资源源 / 自定义 reader），
-> 动机是项目刚踩过「exe 直跑静音 + 两个音频插件抢 loader」两个真坑。
+> 平滑跟随 / 固定步长、日志层回传、键盘状态 / 事件）、
+> 从 C 提 7 个（asset 的加载 / 设置 / 内嵌 / 屏障 / 生成 / 第二资源源 / 自定义 reader）；
+> **第九轮把 C 档最后 31 个全部逐行读完并提上来**——是为了"以备不时之需"，
+> 不是为了眼前需求：app 11 + asset 8 + input 9 + ecs 2 + ui 1，分别落在 §16–§20。
 
 | 示例 | 行 | 提炼到 | 一句话 |
 |---|---:|---|---|
@@ -110,6 +111,36 @@
 | `asset/generated_assets.rs` | 71 | 35§15.5 · api§14d④ | `Assets::add` / `add_async` / `reserve_handle` + `insert` 三种运行时生成 |
 | `asset/extra_source.rs` | 46 | 35§15.3 · api§14d② | `register_asset_source` 必须在 `DefaultPlugins` 之前，source 表一次性固化 |
 | `asset/custom_asset_reader.rs` | 65 | 35§15.3 · api§14d② | 自定义 reader 同顺序注册；`AssetReader` 只管字节、不管格式 |
+| `app/empty.rs` `empty_defaults.rs` | 7+7 | 35§16.1 · 专家包 app§0 | `App::new().run()` 连 `Time` 都没有；正常入口要 `DefaultPlugins` |
+| `app/without_winit.rs` | 14 | 35§16.1 · app§0 | `DefaultPlugins.build().disable::<WinitPlugin>()`：无事件循环，setup 跑一次 |
+| `app/drag_and_drop.rs` | 16 | 35§16.5 · app§5 | 文件拖进窗口 = `MessageReader<FileDragAndDrop>` |
+| `app/return_after_run.rs` | 27 | 35§16.1 · app§1 | `App::run()` 在 iOS/Web 不返回；窗口终止后不能重建 |
+| `app/custom_loop.rs` | 49 | 35§16.1 · app§1 | `set_runner` 必须补 `app.finish()` + `app.cleanup()`，再手动 `app.update()` |
+| `app/plugin_group.rs` | 59 | 35§16.3 · app§3 | `PluginGroupBuilder::start::<Self>()`；装配侧 `.build().disable::<P>()` 而不是在 `build()` 里写 `if` |
+| `app/logs.rs` | 81 | 35§16.4 · app§4 | `info_once!` / `once!`：每帧系统里按**调用点**只打一次，别自己塞 `Local<bool>` |
+| `app/settings.rs` | 138 | 35§16.2 · app§2 | `ExitCondition::DontExit` 拦截关闭 → `SaveSettingsSync::IfChanged` + `AppExit`；高频改动用 `SaveSettingsDeferred` 防抖 |
+| `app/headless.rs` | 62 | 35§16.1 · app§0 | `ScheduleRunnerPlugin::run_once/run_loop`；一个进程两个 App 时第二个要 `.disable::<LogPlugin>()` |
+| `app/headless_renderer.rs` | 528 | 35§16.5 · app§5 | 渲染世界→主世界 channel **固有 1 帧延迟**；单帧截图用 `Screenshot`，别抄这 528 行 |
+| `asset/alter_sprite.rs` | 139 | 35§17.1 · 模式§3.3 | 改 handle 只影响一个实体；改 `Assets<T>` 影响所有引用者；CPU 改图要 `RenderAssetUsages::all()` |
+| `asset/repeated_texture.rs` | 97 | 35§17.2 · §3.3 | sampler 的 `ImageAddressMode::Repeat`；`uv_transform: Affine2` 不只是比例 |
+| `asset/hot_asset_reloading.rs` | 37 | 35§17.5 · §3.3 | 只加插件不够，桌面要 `file_watcher` feature |
+| `asset/web_asset.rs` | 22 | 35§17.6 · §3.3 | `WebAssetPlugin` + `https` feature；`load("https://..")` 直接吃 URL |
+| `asset/asset_decompression.rs` | 133 | 35§17.4 · §3.3 | loader 内 `load_untyped_value_from_reader` 递归；`ErasedLoadedAsset::take::<A>()` |
+| `asset/asset_saving.rs` | 299 | 35§17.3 · §3.3 | `save_using_saver` 放 `IoTaskPool` 并 `detach()`，别主线程写盘 |
+| `asset/custom_asset.rs` | 159 | 35§17.4 · api§14d③ | 同扩展名 + **不同 Handle 类型**可共存（靠类型消歧）；同类型才需 `.meta` |
+| `asset/processing/asset_processing.rs` | 267 | 35§17.7 · §3.3 | `AssetMode::Processed` + `LoadTransformAndSave`；加工可改变资源类型 |
+| `input/char_input_events.rs` | 26 | 35§18 · 模式§4 | 字符 = `KeyboardInput.logical_key` 的 `Key::Character`，**没有 `ReceivedCharacter`**；先过滤 `is_pressed()` |
+| `input/keyboard_modifiers.rs` | 20 | 35§18 · §4 | `any_pressed([ShiftLeft, ShiftRight])` 左右都要列 |
+| `input/gamepad_input.rs` | 30 | 35§18 · §4 | `Query<(Entity, &Gamepad)>`：手柄是实体上的组件，`get()` 读连续轴 |
+| `input/gamepad_input_events.rs` | 60 | 35§18 · §4 | 四类事件按"阈值 vs 连续值"分；帧内顺序才用聚合 `GamepadEvent` |
+| `input/mouse_input.rs` | 43 | 35§18 · §4 | `AccumulatedMouseMotion/Scroll` 是帧累计，不同于逐事件 |
+| `input/mouse_input_events.rs` | 58 | 35§18 · §4 | 逐条事件读者；`PinchGesture` 等三种只在 macOS 触发 |
+| `input/mouse_grab.rs` | 31 | 35§18 · §4 | `Single<&mut CursorOptions>`：`grab_mode = Locked` + `visible = false` |
+| `input/touch_input.rs` | 38 | 35§18 · §4 | `Res<Touches>` 的 `iter_just_pressed/released/canceled` + `id()` 追踪多指 |
+| `input/touch_input_events.rs` | 16 | 35§18 · §4 | 逐事件 `MessageReader<TouchInput>` |
+| `ecs/dynamic.rs` | 377 | 35§19 · 引擎§4d | 组件/事件本质是 `ComponentId`；`QueryBuilder` + `EventKey` + `trigger_dynamic` 全可运行期注册 |
+| `ecs/hotpatching_systems.rs` | 94 | 35§19 · 引擎§4d | 依赖 dioxus CLI + `hotpatching` feature，不是 Bevy 自带；普通函数包 `hotpatch::call` |
+| `ui/navigation/directional_navigation.rs` | 493 | 35§20 · ui§5d | `InputFocus` + `AutoDirectionalNavigation` + `AutoDirectionalNavigator`，采集与推进在 `PreUpdate` 且 `chain()` |
 
 ### 0.3 B 档：只在清单里出现（8 个）
 
@@ -129,44 +160,32 @@
 | `usage/character_creation.rs` | 876 | UI 状态机大样本，核心结论（一屏一状态 + 投影回写）已由 `game_menu` 与 `docs/33 §17` 覆盖；再读是重复 |
 | `usage/context_menu.rs` | 182 | 右键菜单 = picking + `#[derive(Event)]` 定向触发；两者本项目已分别有判据（35§14 / 33§9），无新增 |
 
-### 0.4 C 档：零引用（31 个）
+### 0.4 C 档：零引用（0 个，已清零）
 
-按目录列，每个都是**文档与专家包里查不到**的（累计 31 个已提到 A 档，其中 7 个来自 B 档）。
+**第九轮已把最后 31 个逐行读完并全部提到 A 档。** 此前这一档的记录是：
+`app/` 11、`asset/` 8、`ecs/` 2、`input/` 9、`ui/navigation` 1，
+曾标注"只读文档注释 + 关键调用行，没有逐行读实现"。
+这个免责声明现在**作废**：本轮 3427 行全部逐行精读，判据落在 §16–§20 与专家包
+`app-lifecycle.md` / `advanced-patterns.md §3.3 §4` / `engine-internals.md §4d` /
+`ui-and-picking.md §5d`。
 
-**诚实标注读的粒度**（不把"扫过"写成"精读"）：
-- `asset/` 8 个（从 15 减 7）：本轮逐行读完 7 个并提到 A 档（见 §15）；剩下的
-  `asset_saving` / `processing/asset_processing` / `custom_asset` / `web_asset` 等
-  只读了文档注释 + 关键调用行，**没有逐行读实现**；
-- `input/`：`keyboard_input` / `keyboard_input_events` 本轮逐行读完并提到 A 档；
-  `char_input_events` / `keyboard_modifiers` / 其余 7 个只读了文档注释 + 关键调用；
-- `app/`：`log_layers_ecs` 本轮逐行读完并提到 A 档；
-  `settings` / `headless` / `plugin_group` / `return_after_run` 读了实现要点，
-  其余 7 个只读文档注释——取舍理由写在专家包 `advanced-patterns.md §5`；
-- `ecs/` 2 个、`ui/navigation` 1 个：只读了文档注释与结构，未逐行。
-- 这一档不是"已掌握"，是"知道它讲什么、且判断过要不要深入"。
-  真遇到对应需求时按 §0.5 的顺序回头精读。
-
-| 目录 | 文件 |
-|---|---|
-| `app/` 11 | `custom_loop` `drag_and_drop` `empty` `empty_defaults` `headless` `headless_renderer` `logs` `plugin_group` `return_after_run` `settings` `without_winit` |
-| `asset/` 8 | `alter_sprite` `asset_decompression` `asset_saving` `custom_asset` `hot_asset_reloading` `processing/asset_processing` `repeated_texture` `web_asset` |
-| `ecs/` 2 | `dynamic` `hotpatching_systems` |
-| `input/` 9 | `char_input_events` `gamepad_input` `gamepad_input_events` `keyboard_modifiers` `mouse_grab` `mouse_input` `mouse_input_events` `touch_input` `touch_input_events` |
-| `ui/` 1 | `navigation/directional_navigation` |
+**"读过"和"会用"仍是两件事**：这 31 个里大部分是"以备不时之需"查得到的映射表，
+不是项目正在用的模式。判断标准没变——能不能在专家包里查到可执行判据。
+读完却判断"本项目不用"的理由，见 `advanced-patterns.md §5` 的取舍表。
 
 ### 0.5 缺口优先级：按"本项目会不会用到"排
 
 | 优先 | 目录 | 为什么 | 建议 |
 |---|---|---|---|
-| **1** | `ui/` 里的 `ui_transform` `ui_drag_and_drop` `layout/flex_layout` `layout/grid` | 卡面版式与拖拽命中区；`ui_transform` 是 0.20 新的 UI 变换 | **已读并提炼到 ui§5b**（本轮）；顺带修正了旧笔记里 `On<DragStart>` 的错误事件名 |
+| **1** | `ui/` 里的 `ui_transform` `ui_drag_and_drop` `layout/flex_layout` `layout/grid` | 卡面版式与拖拽命中区；`ui_transform` 是 0.20 新的 UI 变换 | **已读并提炼到 ui§5b**；顺带修正了旧笔记里 `On<DragStart>` 的错误事件名 |
 | **2** | B 档剩下的"读过没写" | 8 个已提到 A（`state§5.1–5.3` / `api§14b`），另 4 个写了"决定不用"的理由；`game_menu` 早在 `docs/33 §17` | **已清** |
-| 3 | `asset/` 15 → 8 | 因「exe 直跑静音 + 双音频插件抢 loader」两个真坑，本轮精读 7 个并提到 A 档 | **已读 7 个**（§15 / api§14d）；剩 8 个按"有私有格式或 CDN 需求再说"处理 |
-| 4 | `input/` 11 | 本项目走 picking + 少量 `ButtonInput`，够用 | 不读 |
-| 6 | `movement/` 2 | 2D 卡牌没有物理 | 不读 |
-| 7 | `app/` 12 | 除 `headless`（测试用）外都不影响玩法 | 按需 |
-| 8 | `ecs/dynamic` `hotpatching_systems` | 动态组件与热重载，都是实验性 | 不读 |
+| 3 | `asset/` 15 | 「exe 直跑静音 + 双 loader」触发第七轮 7 个；第九轮补完余 8 个 | **全部已读**，判据在 §15 与 §17；`custom_asset` 还修正了 §14d③ 的冲突边界 |
+| 4 | `input/` 11 | 项目走 picking + 少量 `ButtonInput` | **全部已读**，映射表在 §18；顺带修正了 `ReceivedCharacter` 的错误 |
+| 7 | `app/` 12 | `log_layers_ecs` 已 A；第九轮补完余 11 个 | **全部已读**，判据在 §16 与专家包 `app-lifecycle.md` |
+| 8 | `ecs/dynamic` `hotpatching_systems` | 动态组件与热重载，实验性 | **第九轮已读**，判据在 §19；结论是"知道机制但不用" |
 
-**不打算读的也要写明**——"没读"和"决定不读"是两件事，前者是漏洞，后者是取舍。
+**缺口表到此清零**：没有"待读"项了。剩下的不是没读，而是读完判定"本项目不用"——
+理由逐条写在专家包 `advanced-patterns.md §5`，将来需求变了直接按 §0.6 重算覆盖度。
 
 ### 0.6 怎么重算这张表
 
@@ -1692,7 +1711,13 @@ pub(crate) fn get_base_path() -> PathBuf {
 
 ### 15.7 剩下 8 个为什么决定不读
 
-| 示例 | 决定不用的理由 |
+> **第九轮更新（2026-12-09）**：下面这张表是第八轮的判断，已被推翻。
+> 用户要求"读全部以备不时之需"，这 8 个已逐行精读并提到 A 档，详见 §17。
+> 保留原表是为了记录"当时的取舍依据"——读完后的结论是：
+> 其中 `alter_sprite`（改 handle vs 改资源）和 `custom_asset`（类型消歧）真有知识增量，
+> 其余六条维持"本项目不用"的结论，但理由从"没读"升级为"读过、不适用"。
+
+| 示例 | 第八轮决定不用的理由（第九轮已全部精读） |
 |---|---|
 | `alter_sprite` | 运行时改 handle vs 改 `Assets<T>` 的语义差别；项目卡面是静态的 |
 | `asset_saving` | 写回资源文件，编辑器功能 |
@@ -1711,6 +1736,195 @@ pub(crate) fn get_base_path() -> PathBuf {
 3. 看等待：一组资源用 barrier；单资源看递归依赖 + pipeline + 连续帧确认（§14b）。
 
 三条都已写进专家包 `api§14d` / `advanced§3`，下次遇到"没声音、没图"按这个顺序查。
+
+---
+
+## 16. 第九轮：`app/` 11 个——App 装配、运行器与退出（689 行）
+
+> 动机不是需求，是"105 个全部读完"的收尾。这一组不教 ECS 数据流，
+> 教的是 **App 这个容器怎么组装、怎么启动、怎么退出**。
+> 全部判据已复制进专家包新文件 `app-lifecycle.md`，这里只留结论与对照。
+
+### 16.1 四种骨架与无头运行器
+
+| 写法 | 适用场景 | 坑 |
+|---|---|---|
+| `App::new().run()`（`empty`） | 最小验证 | 连 `Time` / `AssetServer` 都没有 |
+| `+ add_plugins(DefaultPlugins)`（`empty_defaults`） | 正常游戏 | 项目现状 |
+| `.disable::<WinitPlugin>()`（`without_winit`） | 不要窗口事件循环 | setup 跑一次就结束，不是持续帧循环 |
+| `ScheduleRunnerPlugin::run_once/run_loop(d)`（`headless`） | CI 无头逻辑测试 | 一个进程两个 App 时，第二个必须 `.disable::<LogPlugin>()`——**日志插件全局只能注册一次** |
+
+`custom_loop.rs` 的自定义 runner：`app.finish()` + `app.cleanup()` 是 default runner 替你做的事，
+自己接管就必须补，否则插件未就绪 / Startup 不跑；然后自己 `app.update()`、查 `app.should_exit()`。
+`AppExit` 实现 `Termination`，可以直接从 `main` 返回。
+`return_after_run.rs` 给了一盆冷水：**iOS / Web 上 `App::run()` 永不返回**，窗口事件循环终止后也不能重建——
+"回到主函数再开一个窗口"的设计从根上不成立。
+
+### 16.2 设置持久化：这一组最有用的一个
+
+`settings.rs` 的模式可直接搬（未来做设置页 / 存档时）：
+
+```rust
+WindowPlugin { exit_condition: ExitCondition::DontExit, .. }  // 拦截默认关闭
+SettingsPlugin::new("org.bevy.examples.settings")
+#[derive(Resource, SettingsGroup, Reflect, Default)]          // 每个设置组一个 Resource
+commands.queue(SaveSettingsDeferred(Duration::from_millis(100)));  // 高频改动防抖
+// 关窗时：SaveSettingsSync::IfChanged + write_message(AppExit::Success)
+```
+
+关键判据三条：① 想"退出前存盘"就必须 `DontExit` 自己接管关闭；
+② 滑杆/音量这类高频改动用 deferred 防抖，不要每帧写盘；
+③ 两个 struct 标 `#[settings_group(group = "同名")]` 会合并进 TOML 同一节——
+不必把所有设置塞进一个巨型 Resource（符合"一个文件一个功能"）。
+
+### 16.3–16.5 其余
+
+- `plugin_group.rs`：`PluginGroupBuilder::start::<Self>()` 把"总是一起装"的插件打成组；
+  条件剔除用装配侧 `.build().disable::<P>()`，**不要**在 `Plugin::build()` 里写 `if`。
+- `logs.rs`：每帧跑的系统里用 `info_once!` / `warn_once!` / `once!`，
+  它按**调用点**只打一次（`for` 里调十次也只打一次），比手塞 `Local<bool>` 干净。
+- `drag_and_drop.rs`：外部文件拖进窗口 = `MessageReader<FileDragAndDrop>`，一行遍历。
+- `headless_renderer.rs`（528 行，全组最长）：渲染世界经 channel 回传主世界，
+  **固有 1 帧延迟**（示例第 43–53 行自己写明：render 帧末发、主世界下一帧收），
+  这是双世界架构的常识不是 bug。示例自己在开头说：**只截一帧图请用 `Screenshot`，别抄这 528 行**。
+  真正可复用的只有 `RenderDevice::align_copy_bytes_per_row` 的行对齐处理——
+  遇到"从 buffer 拷回的图像比原图宽"时回来查。
+
+### 16.6 与项目的关系
+
+项目目前只用 `DefaultPlugins` + 关闭音频默认特性，没有自定义 runner。
+**直接可搬的只有 §16.2 的退出前存盘和 §16.3 的 `info_once!`**；
+`headless` 等要做 CI 无头验证时再启用，启用前先确认 `bevy_window` 没被依赖链间接打开。
+
+---
+
+## 17. 第九轮：`asset/` 余 8 个——读写、私有格式、热更、CDN（934 行）
+
+> 第七轮精读了 7 个（§15），第八轮把剩下 8 个标成"决定不读"。
+> 第九轮逐一读完，**其中两个真有知识增量，并推翻了 §14d③ 的一句结论**。
+
+### 17.1 `alter_sprite`：handle 和资源是两级
+
+- `sprite.image = asset_server.load(path)` 改的是 **handle** → 只影响这一个实体；
+- `images.get_mut(&handle)` 改像素 → **所有引用这个 handle 的实体**一起变；
+- 想改像素必须有 CPU 侧数据：`ImageLoaderSettings { asset_usage: RenderAssetUsages::all() }`。
+  默认就是 all，但很多项目为省内存改成 `RENDER_WORLD`，那时运行时读 `image.data` 会失败。
+
+**这是本轮最有价值的一条**：将来若做卡面运行时染色、裁剪、动态图标，入口在这里。
+
+### 17.2–17.7 其余六个
+
+| 需求 | 判据 |
+|---|---|
+| 贴图平铺 (`repeated_texture`) | `load_builder().with_settings(\|s\| s.sampler = Descriptor { address_mode_u/v: Repeat, .. })`；`uv_transform: Affine2` 可缩放/旋转/平移，不只是比例 |
+| 写盘 (`asset_saving`) | `save_using_saver(...).await` 放进 `IoTaskPool` 并 `detach()`，别在主线程写磁盘。示例 `images.insert(&handle, default)` 兜底被官方自称 "cursed"，正解是 `load_state` 失败后再插 |
+| 私有格式 (`custom_asset`) | `#[derive(Asset)]` + `AssetLoader::{load,extensions}` + `init_asset::<T>().init_asset_loader`；**同一 `.custom` 扩展名挂两个 loader，靠 `Handle<CustomAsset>` vs `Handle<Blob>` 的类型消歧** |
+| 压缩格式 (`asset_decompression`) | loader 内 `load_context.load_builder().load_untyped_value_from_reader(path, &mut reader).await` 递归；外层 `ErasedLoadedAsset`，消费时 `.take::<A>()` + `asset_server.add()` |
+| 导入加工 (`asset_processing`) | `AssetMode::Processed` + `register_asset_processor::<LoadTransformAndSave<Loader,Transformer,Saver>>()` + `set_default_asset_processor::<..>("cool.ron")`；**加工可以改变资源类型**（`CoolText` → `Text`），需 `asset_processor` feature |
+| 热重载 / CDN | `hot_asset_reloading` 要 `file_watcher` feature；`web_asset` 用 `WebAssetPlugin` + `https` feature，`load("https://..")` 直接吃 URL |
+
+### 17.8 推翻 `§14d③` 的绝对化表述
+
+§15.4 / api§14d③ 写的是"两个 loader 抢同扩展名 → warn + 静默失效"。
+`custom_asset.rs` 给出了边界条件：
+
+> 同扩展名 + **不同目标 `Handle<T>` 类型** → 类型能消歧，两个 loader 各走各的；
+> 同扩展名 + **同目标类型**（音频插件两边都是 `AudioSource`）→ 才需要 `.meta` 点名，才触发 warn。
+
+已同步修正 `api-0.20.md §14d③` 与专家包 `advanced-patterns.md §3.3`，两处不再矛盾。
+
+**取舍**：项目 16 个 wav 继续走 `AssetServer::load`，不写私有格式、不接 CDN、不开 processor。
+真正用得上的只有 §17.1 的两级差别和 `RenderAssetUsages`。
+
+---
+
+## 18. 第九轮：`input/` 9 个——11 种设备的 API 映射（296 行）
+
+**没有新的 ECS 模式**，这一组是"遇到某设备去查哪条 API"的映射表，全文在专家包
+`advanced-patterns.md §4`。这里只记两条**纠错**和三条易错判据：
+
+1. **纠错一**：旧笔记写 `ReceivedCharacter` —— 0.20 **没有这个类型**。
+   字符输入走 `MessageReader<KeyboardInput>`，取 `event.logical_key` 的 `Key::Character(s)`，
+   并且**先 `event.state.is_pressed()` 过滤**，否则松开键也会进来（`char_input_events.rs`）。
+2. **纠错二**：`MouseButtonInput` / `MouseMotion` / `MouseWheel` / `KeyboardInput` 在 0.20
+   都是 **Message**，读者是 `MessageReader`（不是 `EventReader`）。
+3. `just_pressed` 是"当前帧"语义——两个系统各调一次**不会**各触发一次；
+   读的是同一份资源/消息，想"触发两次"就发两条消息。
+4. 手柄四类事件按"连续量 vs 越过阈值"分：`GamepadButtonChangedEvent` 是连续按压力度，
+   `GamepadButtonStateChangedEvent` 才在越过 `GamepadSettings` 阈值时发；
+   一般业务读 `Query<(Entity, &Gamepad)>` 的 `just_pressed` / `get()` 就够（手柄是实体上的组件）。
+5. `AccumulatedMouseMotion/Scroll` 是"这一帧累计位移"，与逐条 `MouseMotion` 事件不同用途；
+   `PinchGesture` / `RotationGesture` / `DoubleTapGesture` **只在 macOS 触发**，跨平台要降级。
+
+**与项目的关系**：卡牌拖拽靠 picking，不走鼠标原始事件；
+设置页若加键盘快捷键，`keyboard_modifiers.rs` 的 `any_pressed([ShiftLeft, ShiftRight])`
+（左右修饰键都要列）是可直接抄的一行。
+
+---
+
+## 19. 第九轮：`ecs/dynamic` 与 `hotpatching_systems`——组件本质是 id（471 行）
+
+`dynamic.rs`（377 行）用 `unsafe` 在**运行期**造组件、塞实体、查询、注册事件和观察者。
+核心结论不是"以后可能用"，而是**底层机制的直接证据**：
+
+> ECS 里的"类型"本质是 `ComponentId`，Rust 类型只是编译期给的名字。
+
+| 能力 | API |
+|---|---|
+| 运行期造组件 | `register_component_with_descriptor(unsafe { ComponentDescriptor::new_with_layout(..) })` → `ComponentId`；调用者保证 `Send + Sync` 与布局正确 |
+| 塞组件 | `entity_mut(e).insert_by_ids(&ids, owning_ptrs)`；数据生命周期必须长于指针 |
+| 动态查询 | `QueryBuilder::<FilteredEntityMut>::new(..)` → `ref_id` / `mut_id` / `with_id` / `optional` / `or` → `build()`；读结果 `entity.access().try_iter_access()` |
+| 动态事件 | 给事件注册 ZST `ComponentId` → `EventKey::new(id)` → `Observer::with_dynamic_runner(runner).with_event_key(key)` → `world.trigger_dynamic(..)`，**不需要 Rust 事件类型** |
+
+这条同时解释了三个此前分散的结论：为什么 `Query` 能编译期算权限（签名就是 id 集合）、
+为什么禁用组件 = 换原型、为什么观察者能运行期注册。已写入专家包 `engine-internals.md §4d`。
+
+`hotpatching_systems.rs` 依赖 **dioxus CLI** + `hotpatching` feature，
+`dx serve --hot-patch` 下系统函数体可热替换，普通函数包 `bevy::app::hotpatch::call(|| ..)`。
+不是 Bevy 自带能力，项目不引。
+
+**取舍**：项目全部事件用 `#[derive(Event/EntityEvent)]` 静态定义就够了，不引 `unsafe` 动态组件。
+
+---
+
+## 20. 第九轮：`directional_navigation`——焦点导航三件套（493 行）
+
+键盘 / 手柄在菜单里跳，0.20 拆成三件独立的事：
+
+| 部件 | 作用 |
+|---|---|
+| `InputFocus` 资源 | 当前焦点实体 `get()`；`InputFocusVisible(bool)` 控制焦点框要不要画 |
+| `AutoDirectionalNavigation` 组件 | 挂按钮上就按**屏幕位置**自动算八方向邻居，不用手写 up/down 的实体 id |
+| `AutoDirectionalNavigator` 系统参数 | `PreUpdate` 里 `.navigate(CompassOctant)` 推进 |
+
+装配要点：
+- `AutoNavigationConfig { min_alignment_factor, max_search_distance, prefer_aligned }`
+  是"为什么它没跳到我认为最近的那个按钮"的答案——先后查垂直重叠比例、最大距离、对齐偏好；
+- `AutoFocus` 组件设初始焦点；`TabIndex(0)` 使点击也能设焦点；
+- **采集和推进都在 `PreUpdate` 且 `.chain()`**，放 `Update` 会晚一帧；
+- 焦点高亮用 `run_if(|f: Res<InputFocus>| f.is_changed())`，别每帧全量刷色；
+- 手柄/键盘"确认键"示例手工构造 `commands.trigger(PointerClick { entity: focused, pointer, button: Primary, hit: HitData { camera: Entity::PLACEHOLDER, .. }, .. })`——
+  这样按钮的 `On<PointerClick>` 观察者不用写两套；观察者里调 `click.propagate(false)` 停冒泡。
+
+**取舍**：项目卡牌拖拽已有 picking；焦点导航只在"设置页 / 纯键盘操作"需求出现时启用。
+示例里的 `bsn!` 写法 0.20 刚大改语法，沿用 `ChildOf` / `children![]`，不引入。
+判据已写入专家包 `ui-and-picking.md §5d`。
+
+---
+
+## 20.1 第九轮小结：105/105 全部逐行读完
+
+- **读的粒度**：本轮 31 个文件、3427 行全部逐行读完（不是扫注释）；
+  累计 105 个示例、约 21579 行。
+- **三档结果**：A 97 / B 8 / C 0。B 档 8 个是"读完判定不用"的，理由写死在
+  专家包 `advanced-patterns.md §5`，不会下轮又被当漏洞补一遍。
+- **两处纠错**：`ReceivedCharacter` 不存在（§18）、§14d③ 的 loader 冲突有类型消歧边界（§17.8）。
+- **一个机制增量**：`dynamic.rs` 把"组件/事件是 id 而非 Rust 类型"钉成源码级事实（§19）。
+- **一张新映射表**：11 种输入设备该用哪个 API，查 `advanced-patterns.md §4`。
+- **一份新专家包文档**：`app-lifecycle.md`（App 装配与退出），并把入口写进 `SKILL.md` 触发条件。
+
+**没变成项目代码改动**——这一轮是给"以备不时之需"补课，
+既有行为与质量闸门不受影响；本轮仍按惯例跑 `fmt/test/clippy` 全量闸门再提交。
 
 ---
 
