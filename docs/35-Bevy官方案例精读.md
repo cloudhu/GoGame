@@ -32,13 +32,16 @@
 节位缩写：`35§2.3` = 本篇 §2.3；`33§9` = `docs/33` §9；`模式N` = 专家包
 `references/ecs-patterns.md` 第 N 种；`api§N` = `references/api-0.20.md` 第 N 节。
 
-### 0.2 A 档：已提炼成判据（34 个）
+### 0.2 A 档：已提炼成判据（38 个）
+
+> 38 + 12 + 55 = 105，与 `.bevy-examples/` 的文件数对得上。
+> 旧版这里写 34 是笔误（实际 35），本轮补 3 个后正好补齐。
 
 | 示例 | 行 | 提炼到 | 一句话 |
 |---|---:|---|---|
 | `ecs/ecs_guide.rs` | 366 | 35§1.1–1.2 | Schedule 是唯一执行入口；**System 参数列表就是权限声明** |
 | `ecs/message.rs` | 166 | 35§1.4 §2.6 · 模式6 | `Message`（缓冲多读者）与 `Event`（立即回调）是两套 |
-| `ecs/observers.rs` | 236 | 35§2.3 · 模式3 | `On<Add<T>>` 不用注册、不会漏；系统不跑也触发 |
+| `ecs/observers.rs` | 236 | 35§2.3 §13.2 · 模式3 | `On<Add<T>>` 不用注册、不会漏；观察者本身是实体；`Add<B>` 的 B 是 Bundle 且 OR 过滤 |
 | `ecs/relationships.rs` | 215 | 35§2.2 · 模式2 | `#[relationship]` 自动维护反向索引，别手写 `id + Vec` |
 | `ecs/component_hooks.rs` | 149 | 35§2.4 · 模式4 | 钩子只在维护外部索引/强制不变量时用（官方自己说不灵活） |
 | `ecs/change_detection.rs` | 106 | 35§2.5 · 模式5 · 33判据5 | `Changed<T>` 免费，别拼字符串指纹 |
@@ -71,20 +74,20 @@
 | `showcase/alien_cake_addict.rs` | 410 | 33判据2 · 35§4 | 资源边界取舍：查询表留 Resource，格子做实体 |
 | `app/plugin.rs` | 52 | 33判据8 · 35§6.1 | Plugin 是装配单位，不是逻辑单位 |
 | `ecs/entity_disabling.rs` | 152 | 33§11 · 35§12 · 模式14 | 禁用组件 = 默认查询过滤器；`Option<&T>` 在多组件查询里不算提及，必须 `Allow<T>` |
+| `ecs/observer_propagation.rs` | 122 | 35§13.3 · 模式3 | `Traversal` 可换（默认 `&ChildOf`）；每层都跑全局观察者；`propagate(false)` 只停往上 |
+| `ecs/iter_combinations.rs` | 159 | 35§13.1 | 两两配对的 O(n²)；可变版不是 `Iterator`（soundness）；`K > N` 是空集 |
+| `ecs/removal_detection.rs` | 56 | 35§13.2③④⑤ · 33判据6 | `Remove` 触发时组件还在；`despawn` 依次发 `Despawn`/`Discard`/`Remove` |
 
-### 0.3 B 档：只在清单里出现（15 个）
+### 0.3 B 档：只在清单里出现（12 个）
 
 读过签名或全文，但**没有写成可执行判据**。这一档是"看起来覆盖了、其实查不到"的假象。
 
 | 示例 | 行 | 现在的状态 |
 |---|---:|---|
-| `ecs/removal_detection.rs` | 56 | **全文读过**。`On<Remove<T>>` 触发时组件还在查询里；只在 33判据6 末尾提了一句 |
-| `ecs/observer_propagation.rs` | 122 | **全文读过**。`propagate` 让事件沿 `ChildOf` 上行；模式3 没写这一段 |
 | `ecs/custom_query_param.rs` | 227 | 扫过签名。`QueryData` / `QueryFilter` 自定义；本项目用不到 |
 | `ecs/custom_schedule.rs` | 84 | 扫过签名。自建 `Schedule` 并手动跑 |
 | `ecs/fixed_timestep.rs` | 40 | 扫过。与 `movement/physics_in_fixed_timestep` 同题，两个都没读 |
 | `ecs/generic_system.rs` | 89 | 扫过。泛型系统 + `IntoSystem` 约束 |
-| `ecs/iter_combinations.rs` | 159 | 扫过。组合遍历；本项目用不上 |
 | `ecs/run_conditions.rs` | 107 | 扫过。`run_if` 的组合子（`and`/`or`/`not`） |
 | `ecs/system_closure.rs` | 47 | 扫过。闭包系统 |
 | `ecs/system_piping.rs` | 77 | 扫过。`.pipe()` 串联，与失败分级有关 |
@@ -115,7 +118,7 @@
 |---|---|---|---|
 | **1** | `picking/` 3 | 本项目卡牌/棋盘全靠 picking 交互，`dragdrop_picking` 与拖拽穿戴直接对应 | **下一轮读这 3 个** |
 | **2** | `ui/` 里的 `ui_transform` `ui_drag_and_drop` `layout/flex_layout` `layout/grid` | 卡面版式与拖拽命中区；`ui_transform` 是 0.20 新的 UI 变换 | 同下一轮 |
-| **3** | B 档剩下的 3 个"读过没写" | `removal_detection` / `observer_propagation` / `game_menu`——**成本最低，只差动笔**（`entity_disabling` 已于 §12 补完） | 半天可清 |
+| **3** | B 档剩下的"读过没写" | `game_menu`（UI 状态机样本）——**成本最低，只差动笔**（`entity_disabling` 于 §12 补完；`observer_propagation` / `iter_combinations` / `removal_detection` 于 §13 补完） | 半天可清 |
 | 4 | `asset/` 15 | 只有做资源热更、自定义格式、打包压缩时才需要 | 等有需求 |
 | 5 | `input/` 11 | 本项目走 picking + 少量 `ButtonInput`，够用 | 不读 |
 | 6 | `movement/` 2 | 2D 卡牌没有物理 | 不读 |
@@ -1128,6 +1131,296 @@ pub fn register_disabling_component<C: Component>(&mut self) {
 
 **只跑一波测不出来**——这是它最容易被漏测的地方。判据与项目对照写在
 `docs/33 §11`，这里只留源码事实。
+
+---
+
+## 13. 第六轮补读：组合遍历与观察者传播（3 个示例）
+
+`iter_combinations` / `observers` / `observer_propagation` 这三个，最容易被当成
+"语法糖"打包带走。实际是三套**代价模型完全不同**的机制，混用会出两类问题：
+慢得莫名其妙，或者触发了三次而没人发现。
+
+### 13.1 `iter_combinations`：两两配对，代价是 O(n²)（`ecs/iter_combinations.rs`，159 行）
+
+示例是 N-body 引力：100 个天体，两两算一次力，两边加速度都改。
+
+```rust
+let mut iter = query.iter_combinations_mut();
+while let Some([(Mass(m1), transform1, mut acc1), (Mass(m2), transform2, mut acc2)]) =
+    iter.fetch_next()
+{
+    acc1.0 += force_unit_mass * *m2;
+    acc2.0 -= force_unit_mass * *m1;
+}
+```
+
+#### 为什么可变版不能用 `for`
+
+`QueryCombinationIter` 内部是 `[QueryIterationCursor; K]`（`query/iter.rs:2812`）。
+推进算法（`iter.rs:2870`）：第 `i` 个游标前进一次，后面 `K-i` 个游标
+依次"克隆前一个再前进一次"，保证下标严格递增、不重复。
+
+`Iterator` 只为 `ReadOnlyQueryData` 实现。源码注释写得很直接
+（`iter.rs:2920`）：给可变引用实现 `next` 会同时产出两个 `&mut`，unsound。
+所以可变版只有 `fetch_next()`，而它的返回值生命周期**绑在 `&mut self` 上**——
+这既是它安全的原因，也是"不能收集成 `Vec` 慢慢用"的原因。
+
+顺带一个好处：返回的是 `[D::Item; K]` 数组，能直接解构，长度编译期保证，
+比 `Vec` 少一次堆分配。
+
+#### 三个边界（`query/state.rs:1251` 文档）
+
+| 情形 | 结果 |
+|---|---|
+| `K == N` | 一组，包含全部 |
+| `K < N` | 全部 `K` 元组合，不含重复 |
+| `K > N` | 空集（不存在这么大的组合） |
+
+`size_hint` 用二项式系数算（`iter.rs:2939` 的 `choose`），所以 `len()` 是准的。
+
+#### 判据：什么时候该用
+
+1. 实体之间是**两两**关系，不是一对多。一对多用关系组件（`ChildOf`、`#[relationship]`）。
+2. 关系是**双向**的：a 影响 b 的同时 b 也影响 a。单向的用一次遍历就够，不需要组合。
+3. 规模小（几十到几百），或者能接受 O(n²)。
+
+100 个天体、`K=2` 是 4950 对；1000 个就是 50 万对，每对两次 `&mut` 写。
+示例自己把它放在 `FixedUpdate`，且只有 100 个——这个量级是刻意的。
+
+#### 判据：什么时候不该用
+
+| 想做 | 该用什么 | 为什么不用组合 |
+|---|---|---|
+| 相邻两个（有序） | `slice.windows(2)` / `iter.zip(iter.skip(1))` | 组合是无序的，`[a,b]` 和 `[b,a]` 只出一次 |
+| 找附近的东西 | 空间索引（格子 / 网格） | 棋盘查邻居是 O(1)，别退化成 O(n²) |
+| 每个实体查一次表 | `for a { for b { lookup } }` | 查表不写组件，不需要 `&mut`，也不需要组合保证 |
+
+**本项目的账：0 处，且短期内不该增加。** 三个理由：
+
+- 战斗是**轮流出手**，不是同时结算（`tog-core/src/combat.rs:1374` 的 `for idx in ready`）。
+  同时结算才需要"两两配对"。
+- 棋盘靠 `(row, col)` 索引，邻居查询是 O(1)。
+- 词条 / 连携是**计数**不是配对（数有几个同阵营），不是组合。
+
+唯一候选是将来做"单位推挤 / 站位重叠修正"时——那时才是真正的两两关系。
+**现在为了"用上这个 API"去找地方用它，是本末倒置。**
+
+### 13.2 `observers`：六个细节，五个不在示例注释里（`ecs/observers.rs`，236 行）
+
+示例讲了两件事：自定义事件（地雷连锁爆炸）和组件生命周期事件（`On<Add<Mine>>`
+把地雷登记进空间索引）。示例本身写得不错，但六个关键事实里只有两个写在注释里。
+
+#### ① 观察者本身是实体
+
+`Observer::new(system)` 返回的是 `Observer` 组件，`commands.spawn(observer)` 才激活。
+`watch_entity(e)` 让**一个**观察者实例盯多个实体：
+
+```rust
+let mut observer = Observer::new(explode_mine);
+for _ in 0..1000 {
+    let entity = commands.spawn(Mine::random(&mut rng)).id();
+    observer.watch_entity(entity);
+}
+commands.spawn(observer);   // 不 spawn 就永远不跑
+```
+
+示例注释说"重复观察者开销低，不必担心"——单次开销确实低，但 1000 个 vs 1 个
+是数量级差别。**规则：观察者逻辑相同、目标不同时，复用一个实例。**
+
+#### ② `On<Add<B>>` 的 `B` 是 Bundle，而且是 **OR** 过滤
+
+`lifecycle.rs:348` 原文：
+
+> All components specified in the `Bundle` are treated as an `OR` filter
+> **not** an `AND` filter.
+
+`Add<(A, B)>` 表示"A 或 B 任一被添加"，不是"两个同时"。想要 AND 就注册两个观察者
+各判一次，或者在一个观察者里判另一个组件存不存在。
+
+#### ③ 生命周期事件有五个，不是一个
+
+| 事件 | 何时 | 组件还在吗 |
+|---|---|---|
+| `Add` | 组件**原本没有**，被加上 | 在 |
+| `Insert` | 每次插入，含覆盖已有值 | 在（新值） |
+| `Discard` | 值被替换 / 移除之前 | 在（旧值） |
+| `Remove` | 被移除之前 | 在（旧值） |
+| `Despawn` | 实体销毁，逐组件发 | 在 |
+
+0.20 里 `Replace` 只是 `Discard` 的 `#[doc(alias)]`，不是独立事件。
+
+#### ④ `despawn` 会依次触发 `Despawn` → `Discard` → `Remove`
+
+`world/entity_access/world_mut.rs:1722-1775` 三段 `trigger_raw`。
+所以示例里 `on_remove_mine` 在地雷被销毁时也会跑——注释说的
+"including despawning it" 是真的，但机制是**三条事件都发**，不是 `Remove` 特殊对待。
+
+推论：**挂 `On<Remove<T>>` 做清理，`despawn` 时同样会清理**，不必再挂一个
+`On<Despawn<T>>` 重复一遍。
+
+#### ⑤ `Remove` 触发时组件还在
+
+`lifecycle.rs:418`："runs before the component is removed, so you can still access
+the component data"。所以 `on_remove_mine` 里 `query.get(remove.entity).unwrap()`
+能拿到 `pos` 去反算格子，再把实体从索引里删掉。
+
+这也是清理逻辑**必须**用 `Remove` 而不是 `Despawn` 的理由之一：
+`Remove` 给你旧值，`Despawn` 只给你实体号。
+
+#### ⑥ 示例自己的一处瑕疵：先 despawn 再读
+
+```rust
+fn explode_mine(explode: On<Explode>, query: Query<&Mine>, mut commands: Commands) {
+    let Ok(mut entity) = commands.get_entity(explode.entity) else { return; };
+    entity.despawn();                              // 排队
+    let mine = query.get(explode.entity).unwrap(); // 立即读——还能读到
+```
+
+能跑通是因为 `despawn` 是 command，此刻还没应用。但**读一个已排队销毁的目标**
+是危险习惯：同一函数里再加一条 `commands.entity(..).insert(..)` 就会失败。
+正确顺序永远是**先取数据，再销毁**。
+
+#### ⑦ 观察者不受禁用组件影响（实测）
+
+这一条是本轮新增的，也是 §12 那套 `Fallen` 的**另一半**。
+
+`Fallen` 的作用是"从默认查询里消失"，而观察者不经 `QueryState`：
+`trigger` 按事件键直接找观察者，压根不查 `DefaultQueryFilters`。
+于是 §12 留下的隐患成立——**阵亡并隐藏的角色，照样收得到事件**。
+
+项目里已用测试钉住（`systems/lifecycle.rs` 的 `fallen_挡不住观察者`）：
+被禁用的实体查询数得到 0，事件照样收得到 1。
+
+现在没出事，靠的是"点角色 = 点脚下的格子"（`click_tile` 只认 `CellTile`），
+不是靠禁用。将来若给 `GodRoot` 直接挂 `On<PointerClick>`，得自己判 `Fallen`。
+
+**判据：禁用和观察者是两套过滤器，谁也挡不住谁。**
+禁用挡查询，观察者挡不住；想让观察者也停，只能在观察者里自己判。
+
+### 13.3 `observer_propagation`：事件冒泡，和它藏起来的成本（`ecs/observer_propagation.rs`，122 行）
+
+示例：哥布林穿三件护甲。攻击事件从护甲开始，护甲够厚就截停，不够就带着剩余伤害
+往上冒泡到本体。
+
+```rust
+#[derive(Clone, Component, EntityEvent)]
+#[entity_event(propagate, auto_propagate)]
+struct Attack { entity: Entity, damage: u16 }
+```
+
+#### 声明的三个要点
+
+- `propagate`：开启传播。
+- `auto_propagate`：默认值设为 `true`。**不写这个，首次触发不传播**，
+  得在第一个观察者里手动 `propagate(true)`。
+- `Clone` + `Component` 是必需的：事件每层要复制一份，且要能挂在实体上。
+
+#### 传播路径在 0.20 是**可换的**
+
+`Traversal` 是个 trait（`bevy_ecs/src/traversal.rs:28`）：
+
+```rust
+pub trait Traversal<D: ?Sized> {
+    fn traverse(item: Self::Item<'_, '_>, data: &D) -> Option<Entity>;
+}
+```
+
+默认值是 `&'static ChildOf`（`bevy_ecs_macros/src/event.rs:133` 的 `unwrap_or_else`）。
+而且有这条 blanket impl：
+
+```rust
+impl<R: Relationship, D> Traversal<D> for &R { ... }
+```
+
+**任何关系组件都能当传播方向**，不只是父子。这是 0.20 相对 0.16 初版最大的变化。
+
+#### picking 就是一个自定义 Traversal——项目一直在用它
+
+`PointerTraversal`（`bevy_picking/src/events.rs:114-155`）：有 `ChildOf` 就往父走，
+到根之后转向 pointer 的 window 实体。
+
+而 picking 的**每一个**事件都是这么声明的（`events.rs` 里 20 处）：
+
+```rust
+#[entity_event(propagate = PointerTraversal, auto_propagate)]
+```
+
+所以：**给卡牌根挂 `.observe(click_hand_card)` 能响应子节点的点击，
+不是理所当然，是传播在背后工作。** 项目里所有 `On<PointerClick>` / `On<PointerOver>`
+（`cards.rs`、`deploy.rs`、`sale.rs`、`route.rs`、`menu.rs`）都吃这条红利。
+
+#### 三个必须知道的事实（都已实测）
+
+**① 每层都跑全局观察者。**
+
+`add_observer` 注册的观察者在传播链的**每一层**各触发一次。3 层 = 3 次。
+实体级 `.observe()` 只在自己那一层跑。
+
+项目测试 `传播事件每层都跑全局观察者` 钉的就是这个：leaf → mid → root，计数是 3。
+
+推论：如果哪天把"悬停音效"写成全局观察者，鼠标停在一个三层嵌套的卡面上就会播三次。
+项目现在把 `hover_sfx` 挂在按钮根上（实体级），恰好每层只跑挂它的那个。
+
+**② `propagate(false)` 只停"往上"，同层其余观察者照样跑完。**
+
+源码顺序是：先跑完当前层所有观察者，再看 `self.propagate` 决定要不要往上。
+所以护甲截停伤害后，护甲自己的音效、减伤记录仍然执行。
+项目测试 `停止传播不影响当前层` 钉住这一点。
+
+**③ `event.entity` 每层被改写。**
+
+derive 会生成 `SetEntityEventTarget` 实现（`event.rs:139`），传播每上一层就把
+`entity` 字段改成当前层实体。原始目标存在 `trigger.original_event_target`。
+
+所以示例里 `attack_hits` 打印的是**当层**实体的名字，不是最初被打的那个。
+注释说 "whenever an attack hits an entity" 字面正确，但容易误读成"只打印一次"。
+
+#### 坑：父子都挂同一事件 = 双触发
+
+项目里的具体形状：`hover_sfx` 挂在按钮根，文字是子节点。
+鼠标停在文字上 → 事件在文字层触发（没观察者）→ 冒泡到按钮根（触发一次）→ 继续往 window。
+**正好一次**。
+
+但如果哪天给按钮的文字也挂上 `hover_sfx`，就会响两次。
+**规则：同一个事件，一条祖先链上只挂一个观察者。**
+
+#### 判据：什么时候该冒泡
+
+1. **部件要能被当作整体操作**：UI 子节点 → 卡牌根、装备模型 → 角色。
+2. **拦截语义天然分层**：护甲挡伤害、护盾挡 debuff、格挡挡击退。
+   这类"每层都有机会消化一点"的逻辑，冒泡是最贴形状的写法。
+3. **一次触发多处响应，且响应有内外顺序**。
+
+不该用：
+
+| 想做 | 该用什么 | 为什么 |
+|---|---|---|
+| 全局一次性通知（音效、成就、统计） | `Message` | 传播会按层数放大 |
+| 需要知道"谁引发的" | `Message`，或事件里自带 origin 字段 | `entity` 会被改写 |
+| 深度不可控的动态树 | 慎用 | 成本 = 层数 × 观察者数 |
+
+#### 本项目的账
+
+- **已在用（不自知）**：所有 picking 交互。这是最大的发现——不是"要不要引入"，
+  而是"已经在用，得知道它的成本"。
+- **可用而未用**：`GodRoot` 的子部件（`GearPart` 等）现在是 `Pickable::IGNORE`，
+  靠"点格子"绕过。若将来部件可拾取，`PointerTraversal` 会自动冒泡到 `GodRoot`——
+  但 `GodRoot` 上现在没有 `On<PointerClick>`，得先挂。
+- **将来的形状**：装备减伤现在在 `tog-core` 纯逻辑里算。若装备实体化
+  （`docs/32 §9` 第 4 批），"护甲挡伤害"就是示例的同构版本。
+
+### 13.4 三个示例的共同点
+
+都在解决"多个实体之间怎么建立关系"，但代价模型完全不同：
+
+| 机制 | 代价 | 选错的症状 |
+|---|---|---|
+| 组合遍历 | O(n²) 显式配对 | 能跑，单位一多就卡 |
+| 观察者 | O(1) 事件派发 | 能跑，但漏了生命周期清理 |
+| 传播 | O(深度) 冒泡 | 能跑，但触发了三次 |
+
+一句话：**配对用组合，通知用 `Message`，分层拦截用传播。**
+三者都不该拿来当"更高级的 for 循环"。
 
 ---
 

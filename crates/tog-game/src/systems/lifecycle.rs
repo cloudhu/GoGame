@@ -536,6 +536,116 @@ mod tests {
         let _ = fallen;
     }
 
+    /// 探针事件：只用于测观察者，不参与业务。
+    #[derive(EntityEvent)]
+    struct Probe {
+        entity: Entity,
+    }
+
+    #[derive(Resource, Default)]
+    struct ProbeCount(usize);
+
+    /// 禁用组件**挡不住观察者**。
+    ///
+    /// # 为什么这条必须钉住
+    ///
+    /// `Fallen` 的作用是"从默认查询里消失"，而观察者不经 `QueryState`：
+    /// `trigger` 按事件键直接找观察者，压根不查 `DefaultQueryFilters`。
+    /// 于是上一轮留下的隐患成立——**阵亡并隐藏的角色，照样收得到事件**。
+    ///
+    /// 现在没出事，靠的是"点角色 = 点脚下的格子"（`click_tile` 只认 `CellTile`），
+    /// 不是靠禁用。将来若给 `GodRoot` 直接挂 `On<PointerClick>`，这条测试会提醒：
+    /// 禁用挡不住点击，得自己判 `Fallen`。
+    #[test]
+    fn fallen_挡不住观察者() {
+        let mut world = World::new();
+        world.register_disabling_component::<Fallen>();
+        world.init_resource::<ProbeCount>();
+
+        let fallen = world.spawn((GodRoot { id: 0 }, DiedState, Fallen)).id();
+
+        world.add_observer(|_: On<Probe>, mut n: ResMut<ProbeCount>| n.0 += 1);
+        world.trigger(Probe { entity: fallen });
+
+        assert_eq!(
+            world.resource::<ProbeCount>().0,
+            1,
+            "被禁用的实体照样收得到事件——禁用是查询过滤器，不是事件过滤器"
+        );
+
+        // 对照：查询确实看不见它。两者不矛盾，是两套机制。
+        let mut plain = world.query_filtered::<Entity, With<GodRoot>>();
+        assert_eq!(plain.iter(&world).count(), 0, "查询侧仍然看不见");
+    }
+
+    /// 传播事件在**每一层**都会跑全局观察者。
+    ///
+    /// # 为什么项目要在意
+    ///
+    /// 项目里所有 `On<PointerClick>` / `On<PointerOver>` 都靠传播工作：
+    /// picking 的事件是 `#[entity_event(propagate = PointerTraversal, auto_propagate)]`，
+    /// 从命中的节点一路冒泡到根，再到 window。
+    ///
+    /// 这带来一个反直觉的推论：**全局观察者（`add_observer`）会按层数触发多次。**
+    /// 如果哪天把"悬停音效"写成全局观察者，鼠标停在一个三层嵌套的卡面上
+    /// 就会播三次。项目现在把 `hover_sfx` 挂在按钮根上是实体级观察者，
+    /// 恰好每层只跑挂它的那个，所以没暴露。
+    #[test]
+    fn 传播事件每层都跑全局观察者() {
+        #[derive(Clone, Component, EntityEvent)]
+        #[entity_event(propagate, auto_propagate)]
+        struct Bubbles {
+            entity: Entity,
+        }
+
+        let mut world = World::new();
+        world.init_resource::<ProbeCount>();
+
+        let root = world.spawn_empty().id();
+        let mid = world.spawn(ChildOf(root)).id();
+        let leaf = world.spawn(ChildOf(mid)).id();
+
+        world.add_observer(|_: On<Bubbles>, mut n: ResMut<ProbeCount>| n.0 += 1);
+        world.trigger(Bubbles { entity: leaf });
+
+        assert_eq!(
+            world.resource::<ProbeCount>().0,
+            3,
+            "leaf → mid → root，全局观察者跑了三次"
+        );
+    }
+
+    /// `propagate(false)` 只停**往上**，当前层的其余观察者照样跑完。
+    ///
+    /// 装备挡伤害就是这个形状：护甲判定挡住了 → 不再传给穿甲的人，
+    /// 但护甲自己的观察者（减伤、音效）该跑的还是跑了。
+    #[test]
+    fn 停止传播不影响当前层() {
+        #[derive(Clone, Component, EntityEvent)]
+        #[entity_event(propagate, auto_propagate)]
+        struct Hit {
+            entity: Entity,
+        }
+
+        let mut world = World::new();
+        world.init_resource::<ProbeCount>();
+
+        let root = world.spawn_empty().id();
+        let leaf = world.spawn(ChildOf(root)).id();
+
+        // 第一个观察者挡住传播。
+        world.add_observer(|mut hit: On<Hit>| hit.propagate(false));
+        // 第二个观察者仍在同一层跑。
+        world.add_observer(|_: On<Hit>, mut n: ResMut<ProbeCount>| n.0 += 1);
+        world.trigger(Hit { entity: leaf });
+
+        assert_eq!(
+            world.resource::<ProbeCount>().0,
+            1,
+            "挡传播只影响上一层，同层后面的观察者不受影响"
+        );
+    }
+
     /// 三个状态组件必须互斥，且由规则层唯一决定。
     ///
     /// 这条钉的是 `phase_from` 的三个分支：没有会话 → 整备；
