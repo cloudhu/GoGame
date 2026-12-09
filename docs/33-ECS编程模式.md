@@ -324,6 +324,16 @@ pub struct Shop {
 4. **`Hand.slots` / `Shop.offers` 仍是 `Vec`**，只是语义降级成"投影"。
    等第 1 项做完，它们可以进一步收成只读访问器。
 
+### 第三批（2026-12-09，见 `docs/34`）
+
+| 位置 | 改前 | 改后 |
+|---|---|---|
+| `ui/cards.rs` | `spawn_card` 七参构造卡面 | `build_hero_face(commands, root, ..)`：建在已有实体上 |
+| `ui/cards.rs` | `spawn_hand_card` 按 enum 分派两套版式 | 删除。分派交给"挂哪个 Face 组件" |
+| `ui/cards.rs` | 无 observer | `on_hero/gear/effect/trick_face_added` 四个 `On<Add<T>>` |
+| `ui/cards.rs` | `fill_shop(.., stamina, roster)` | `fill_shop(..)`：表现参数由 observer 推导 |
+| `ui/cards.rs` | spawn 点算 `affordable` / `deployed` / `selected` | `FaceCtx` 从 `Stamina` / `Roster` / `Deploy` 推导 |
+
 ### 这一批的验证面
 
 - `cargo test --workspace`：514 项全绿；

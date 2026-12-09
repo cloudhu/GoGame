@@ -291,6 +291,14 @@ pub struct CardPlugin;
 impl Plugin for CardPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(PreStartup, init_cards)
+            // 四个"事实 → 表现"的 observer。这是本项目第一次用 `On<Add<T>>`：
+            // 卡面不再由 spawn 点构造，而是由"这张牌被放进了世界"这件事触发。
+            // 收益是**加一种牌不用改任何 spawn 点**——写个新 Face 组件，
+            // 再挂一个 observer 就够了。
+            .add_observer(on_hero_face_added)
+            .add_observer(on_gear_face_added)
+            .add_observer(on_effect_face_added)
+            .add_observer(on_trick_face_added)
             .init_resource::<UiSig>()
             .add_message::<SpecialPlay>()
             .add_message::<EquipRequest>()
@@ -1463,8 +1471,9 @@ fn shade(color: Color, k: f32) -> Color {
 /// `deployed` 仅在货架上为"这张牌与场上某尊同名"时为真：描一圈高光，
 /// 玩家不用记住上阵名单就知道"买它可以直接合成"。
 #[allow(clippy::too_many_arguments)] // 版面参数一律来自一次绘制调用，打包成结构只会多一层间接
-fn spawn_card(
+fn build_hero_face(
     commands: &mut Commands,
+    root: Entity,
     card: &Card,
     w: f32,
     affordable: bool,
@@ -1472,45 +1481,43 @@ fn spawn_card(
     offer: Option<usize>,
     deployed: bool,
     selected: bool,
-) -> Entity {
+) {
     let m = CardMetrics::of(w);
     // 阵营色描边是"未选中"的样子，也是选中被取消后要还原的那一色。
     let accent = shade(card.color, 0.95);
 
-    let root = commands
-        .spawn((
-            Node {
-                width: Val::Px(m.w),
-                height: Val::Px(m.h),
-                margin: UiRect::left(Val::Px(margin_left)),
-                flex_direction: FlexDirection::Column,
-                border: UiRect::all(Val::Px(if deployed {
-                    DEPLOYED_EDGE_W
-                } else if selected {
-                    2.0
-                } else {
-                    1.0
-                })),
-                border_radius: BorderRadius::all(Val::Px(7.0)),
-                ..default()
-            },
-            BackgroundColor(if affordable { CARD_BG } else { POOR_BG }),
-            // 选中与"已上阵"都改边框：折叠状态下每张卡只露出 80% 宽，
-            // 换个底色反而看不出来，边框是唯一"每张都完整可见"的边。
-            // 两者撞在一起时以选中为准——拖拽/选中是正在发生的操作，
-            // 高光是静态提示，操作态必须赢。
-            BorderColor::all(if selected {
-                INK_HOT
-            } else if deployed {
-                DEPLOYED_EDGE
+    commands.entity(root).insert((
+        Node {
+            width: Val::Px(m.w),
+            height: Val::Px(m.h),
+            margin: UiRect::left(Val::Px(margin_left)),
+            flex_direction: FlexDirection::Column,
+            border: UiRect::all(Val::Px(if deployed {
+                DEPLOYED_EDGE_W
+            } else if selected {
+                2.0
             } else {
-                accent
-            }),
-            CardBorder(accent),
-            CardRoot,
-            Pickable::default(),
-        ))
-        .id();
+                1.0
+            })),
+            border_radius: BorderRadius::all(Val::Px(7.0)),
+            ..default()
+        },
+        BackgroundColor(if affordable { CARD_BG } else { POOR_BG }),
+        // 选中与"已上阵"都改边框：折叠状态下每张卡只露出 80% 宽，
+        // 换个底色反而看不出来，边框是唯一"每张都完整可见"的边。
+        // 两者撞在一起时以选中为准——拖拽/选中是正在发生的操作，
+        // 高光是静态提示，操作态必须赢。
+        BorderColor::all(if selected {
+            INK_HOT
+        } else if deployed {
+            DEPLOYED_EDGE
+        } else {
+            accent
+        }),
+        CardBorder(accent),
+        CardRoot,
+        Pickable::default(),
+    ));
 
     // ① 立绘区
     let portrait = commands
@@ -1682,7 +1689,6 @@ fn spawn_card(
             .insert(OfferBg(i))
             .observe(click_offer);
     }
-    root
 }
 
 /// 手牌卡宽与间距。
@@ -1730,13 +1736,14 @@ const EFFECT_TINT: Color = Color::srgb(0.78, 0.64, 0.96);
 /// 而这三类牌只有一个动作：穿上 / 打开 / 生效。给装备牌也摆一块立绘占位，
 /// 手牌栏里三种牌看起来就都是"某个角色"，而它们的用法完全不同——
 /// 这正是玩家第一局最容易误会的地方（把装备牌当英雄打出去）。
-fn spawn_plain_card(
+fn build_plain_face(
     commands: &mut Commands,
+    root: Entity,
     card: &HandCard,
     w: f32,
     margin_left: f32,
     selected: bool,
-) -> Entity {
+) {
     let m = CardMetrics::of(w);
     let (label, accent, title, sub) = match card {
         HandCard::Gear(g) => ("装备", GEAR_TINT, g.name.clone(), gear_subtitle(g)),
@@ -1758,28 +1765,26 @@ fn spawn_plain_card(
         ),
     };
 
-    let root = commands
-        .spawn((
-            Node {
-                width: Val::Px(m.w),
-                height: Val::Px(m.h),
-                margin: UiRect::left(Val::Px(margin_left)),
-                flex_direction: FlexDirection::Column,
-                justify_content: JustifyContent::Center,
-                align_items: AlignItems::Center,
-                row_gap: Val::Px(w * 0.03),
-                padding: UiRect::all(Val::Px(w * 0.04)),
-                border: UiRect::all(Val::Px(if selected { 2.0 } else { 1.0 })),
-                border_radius: BorderRadius::all(Val::Px(7.0)),
-                ..default()
-            },
-            BackgroundColor(CARD_BG),
-            BorderColor::all(if selected { INK_HOT } else { accent }),
-            CardBorder(accent),
-            CardRoot,
-            Pickable::default(),
-        ))
-        .id();
+    commands.entity(root).insert((
+        Node {
+            width: Val::Px(m.w),
+            height: Val::Px(m.h),
+            margin: UiRect::left(Val::Px(margin_left)),
+            flex_direction: FlexDirection::Column,
+            justify_content: JustifyContent::Center,
+            align_items: AlignItems::Center,
+            row_gap: Val::Px(w * 0.03),
+            padding: UiRect::all(Val::Px(w * 0.04)),
+            border: UiRect::all(Val::Px(if selected { 2.0 } else { 1.0 })),
+            border_radius: BorderRadius::all(Val::Px(7.0)),
+            ..default()
+        },
+        BackgroundColor(CARD_BG),
+        BorderColor::all(if selected { INK_HOT } else { accent }),
+        CardBorder(accent),
+        CardRoot,
+        Pickable::default(),
+    ));
 
     // ① 类型标签。它比名字更靠上，因为"这是什么"比"它叫什么"重要——
     //    第一局的玩家还不认识任何一件装备的名字。
@@ -1818,8 +1823,6 @@ fn spawn_plain_card(
         Pickable::IGNORE,
         ChildOf(line),
     ));
-
-    root
 }
 
 /// 英雄牌用它的阵营色（非英雄分支不该用到，兜底成中性色）。
@@ -1850,18 +1853,185 @@ fn attach_face(commands: &mut EntityCommands, card: &HandCard) {
     }
 }
 
-/// 手牌栏里的一张卡：按类型分流到两套版式。
-fn spawn_hand_card(
-    commands: &mut Commands,
-    card: &HandCard,
+/// 货架卡宽。比手牌宽一点，但比例同源（见 [`CardMetrics`]）。
+const SHOP_CARD_W: f32 = 132.0;
+
+/// 建卡面所需的上下文，全部由 observer 从**实体与资源**里推导。
+///
+/// 这是 diplopod 的 `add_mesh` 在本项目的对应物：spawn 点只说
+/// "这是哪张牌、在第几格"，至于画多宽、买不买得起、要不要高亮，
+/// 由这里统一回答。以前这些答案是从 `spawn_card` 的七个实参传进去的，
+/// 于是每一个 spawn 点都被迫知道卡面版式——`gear_ui` 拆装备时
+/// 差点也要知道，上一轮只好退成"只写视图、下一帧补建"。
+#[derive(Clone, Copy)]
+struct FaceCtx {
     w: f32,
-    margin_left: f32,
+    offer: Option<usize>,
+    affordable: bool,
+    deployed: bool,
     selected: bool,
-) -> Entity {
-    match card {
-        HandCard::Hero(c) => spawn_card(commands, c, w, true, margin_left, None, false, selected),
-        other => spawn_plain_card(commands, other, w, margin_left, selected),
-    }
+}
+
+/// 从实体自身推导卡面参数。推导不出（没挂 `SlotIndex`）就放弃——
+/// 卡面是表现，表现层不该因为数据不全而 panic。
+fn face_ctx(
+    entity: Entity,
+    slots: &Query<(&SlotIndex, Has<InShop>)>,
+    stamina: Option<&Stamina>,
+    roster: Option<&Roster>,
+    deploy: Option<&Deploy>,
+    card: Option<&Card>,
+) -> Option<FaceCtx> {
+    let (slot, in_shop) = slots.get(entity).ok()?;
+    Some(FaceCtx {
+        w: if in_shop { SHOP_CARD_W } else { HAND_CARD_W },
+        offer: if in_shop { Some(slot.0) } else { None },
+        affordable: match (card, stamina) {
+            (Some(c), Some(s)) => c.cost <= s.current,
+            _ => true,
+        },
+        deployed: match (card, roster) {
+            (Some(c), Some(r)) => in_shop && offer_is_deployed(c, r),
+            _ => false,
+        },
+        selected: matches!(deploy, Some(d) if d.selected == Some(slot.0)),
+    })
+}
+
+// ── 四个 observer：事实出现 → 表现跟上 ──────────────────────────────
+//
+// 这四个函数就是 diplopod 的 `food::add_mesh`。注册在 `CardPlugin` 上，
+// 于是"往世界里放一张英雄牌"这件事，从**一条 spawn 语句**就完成了，
+// 不需要调用方再记得"顺便把卡面建出来"。
+//
+// 分开写而不是合成一个泛型，是因为 `On<Add<T>>` 的 T 各不相同——
+// 泛型 observer 在 Bevy 里要额外包一层，可读性反而更差。
+
+fn on_hero_face_added(
+    face: On<Add<HeroFace>>,
+    faces: Query<&HeroFace>,
+    slots: Query<(&SlotIndex, Has<InShop>)>,
+    stamina: Option<Res<Stamina>>,
+    roster: Option<Res<Roster>>,
+    deploy: Option<Res<Deploy>>,
+    mut commands: Commands,
+) {
+    let Ok(hero) = faces.get(face.entity) else {
+        return;
+    };
+    let Some(ctx) = face_ctx(
+        face.entity,
+        &slots,
+        stamina.as_deref(),
+        roster.as_deref(),
+        deploy.as_deref(),
+        Some(&hero.0),
+    ) else {
+        return;
+    };
+    build_hero_face(
+        &mut commands,
+        face.entity,
+        &hero.0,
+        ctx.w,
+        ctx.affordable,
+        0.0,
+        ctx.offer,
+        ctx.deployed,
+        ctx.selected,
+    );
+}
+
+fn on_gear_face_added(
+    face: On<Add<GearFace>>,
+    faces: Query<&GearFace>,
+    slots: Query<(&SlotIndex, Has<InShop>)>,
+    stamina: Option<Res<Stamina>>,
+    roster: Option<Res<Roster>>,
+    deploy: Option<Res<Deploy>>,
+    mut commands: Commands,
+) {
+    let Ok(g) = faces.get(face.entity) else {
+        return;
+    };
+    let Some(ctx) = face_ctx(
+        face.entity,
+        &slots,
+        stamina.as_deref(),
+        roster.as_deref(),
+        deploy.as_deref(),
+        None,
+    ) else {
+        return;
+    };
+    build_plain_face(
+        &mut commands,
+        face.entity,
+        &HandCard::Gear(g.0.clone()),
+        ctx.w,
+        0.0,
+        ctx.selected,
+    );
+}
+
+fn on_effect_face_added(
+    face: On<Add<EffectFace>>,
+    faces: Query<&EffectFace>,
+    slots: Query<(&SlotIndex, Has<InShop>)>,
+    stamina: Option<Res<Stamina>>,
+    roster: Option<Res<Roster>>,
+    deploy: Option<Res<Deploy>>,
+    mut commands: Commands,
+) {
+    let Ok(e) = faces.get(face.entity) else {
+        return;
+    };
+    let Some(ctx) = face_ctx(
+        face.entity,
+        &slots,
+        stamina.as_deref(),
+        roster.as_deref(),
+        deploy.as_deref(),
+        None,
+    ) else {
+        return;
+    };
+    build_plain_face(
+        &mut commands,
+        face.entity,
+        &HandCard::Effect(e.0.clone()),
+        ctx.w,
+        0.0,
+        ctx.selected,
+    );
+}
+
+fn on_trick_face_added(
+    face: On<Add<TrickFace>>,
+    slots: Query<(&SlotIndex, Has<InShop>)>,
+    stamina: Option<Res<Stamina>>,
+    roster: Option<Res<Roster>>,
+    deploy: Option<Res<Deploy>>,
+    mut commands: Commands,
+) {
+    let Some(ctx) = face_ctx(
+        face.entity,
+        &slots,
+        stamina.as_deref(),
+        roster.as_deref(),
+        deploy.as_deref(),
+        None,
+    ) else {
+        return;
+    };
+    build_plain_face(
+        &mut commands,
+        face.entity,
+        &HandCard::Trick,
+        ctx.w,
+        0.0,
+        ctx.selected,
+    );
 }
 
 /// 从手牌删掉某一格的实体。
@@ -1917,15 +2087,20 @@ fn sync_hand_entities(
             // 而"这一排有几张"要等这一帧的补建都做完才知道。
             (Some(card), None) => {
                 has_card = true;
-                let entity = spawn_hand_card(&mut commands, card, HAND_CARD_W, 0.0, false);
-                commands
-                    .entity(entity)
-                    .insert((
+                // 只声明"这是哪张牌、在第几格"。卡面由 `on_*_face_added`
+                // 这组 observer 建——spawn 点不再知道版式（diplopod 的
+                // `commands.spawn((Food, position))` 同形）。
+                let entity = commands
+                    .spawn((
+                        CardRoot,
                         ChildOf(root),
                         SlotIndex(slot),
                         InHand,
                         UiTransform::IDENTITY,
                     ))
+                    .id();
+                commands
+                    .entity(entity)
                     // 三条手势挂在同一张卡上。分开挂是因为它们回答三个不同的问题：
                     // 点了几下（click）、有没有按住拖走（drag）、拖到哪儿松手（drag end）。
                     .observe(click_hand_card)
@@ -1996,33 +2171,26 @@ pub(crate) fn offer_is_deployed(card: &Card, roster: &Roster) -> bool {
 }
 
 /// 把当前货架铺进行里。
-fn fill_shop(
-    commands: &mut Commands,
-    row: Entity,
-    shop: &Shop,
-    stamina: &Stamina,
-    roster: &Roster,
-) {
+/// 按 `Shop.offers` 把货架铺出来。
+///
+/// 这里**不再接收** `Stamina` / `Roster`：买不买得起、要不要高亮，
+/// 由 `on_hero_face_added` 从资源里自己取。少两个参数的意义不是省字，
+/// 而是"货架的铺排"与"卡面怎么画"解耦——前者改不动后者。
+fn fill_shop(commands: &mut Commands, row: Entity, shop: &Shop) {
     let m = CardMetrics::of(132.0);
     for (i, offer) in shop.offers.iter().enumerate() {
         match offer {
             Some(card) => {
-                let card_e = spawn_card(
-                    commands,
-                    card,
-                    132.0,
-                    card.cost <= stamina.current,
-                    0.0,
-                    Some(i),
-                    offer_is_deployed(card, roster),
-                    false,
-                );
-                commands.entity(card_e).insert((
-                    ChildOf(row),
-                    InShop,
-                    SlotIndex(i),
-                    HeroFace(card.clone()),
-                ));
+                // 同手牌：一条 spawn 说完"哪张牌、第几格"，卡面由 observer 建。
+                let card_e = commands
+                    .spawn((
+                        CardRoot,
+                        ChildOf(row),
+                        InShop,
+                        SlotIndex(i),
+                        HeroFace(card.clone()),
+                    ))
+                    .id();
                 crate::inspect::attach(
                     &mut commands.entity(card_e),
                     crate::inspect::Target::Offer(i),
@@ -3433,7 +3601,7 @@ fn refresh_card_ui(
             commands.entity(entity).despawn();
         }
         if let Some(row_entity) = shop_row.iter().next() {
-            fill_shop(&mut commands, row_entity, &shop, &stamina, &roster);
+            fill_shop(&mut commands, row_entity, &shop);
             sig.shop = Some(shop_sig);
         }
     }

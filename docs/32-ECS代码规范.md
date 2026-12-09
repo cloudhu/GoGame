@@ -299,6 +299,7 @@ pub(crate) use ui::{cards, hud, inspect, …};
    是唯一真源，`Hand.slots` 降级为投影，增删走 `ui::cards::sync_hand_entities`。
    货架侧仍用 `Shop.offers` 推进，`fill_shop` 还在整排重建。下一步照抄手牌那套，
    但 `buy` / `reroll` / `refill_slot` 三个写点必须一起改。
+   具体方案见 `docs/34 §5`。
 3. **`entities/board.rs` 仍带 `setup_board` / `handle_input`**。
    前者是 UI 装配、后者是输入代理，各自应搬到 `ui/board.rs` 与
    `delegates/board_input.rs`。
