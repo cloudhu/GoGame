@@ -1,25 +1,142 @@
 # 35 · Bevy 官方案例精读：什么叫「地道」的 ECS
 
 > `32` 立目录，`33` 立数据所有权，`34` 借 diplopod 看别人的写法。
-> 这一篇是**对着官方源码**做的：54 个示例文件逐行读过，只提炼与本项目有关的部分。
+> 这一篇是**对着官方源码**做的：`.bevy-examples/` 下 105 个文件、18152 行，
+> 但**不是每个都读到了能写成判据的程度**——覆盖情况见 §0，别按"读过"理解。
 >
 > 结论先放这里：**Bevy 的 ECS 不是一个数据结构，是一台调度器 + 一套权限声明。**
 > 「地道」的唯一判据是——你写的东西，调度器能不能看见、能不能并行、能不能只跑该跑的那一帧。
 
-## 0. 读了什么
+## 0. 覆盖表：105 个文件，读到什么程度
+
+### 0.1 为什么要这张表
+
+之前这里写的是「54 个示例逐行读过」。那句话掩盖了一件事：
+**下载并扫过 ≠ 提炼成判据。** 于是出现"问一个补一个"的循环——
+`callbacks` 和 `delayed_commands` 都是被点名之后才真正读进去的。
+
+所以这里改成一张可查的表。三档定义：
+
+| 档 | 含义 | 判定 |
+|---|---|---|
+| **A 已提炼** | 文档或专家包里有专节/具体判据，能直接查到"该怎么写" | 有节位引用 |
+| **B 仅提及** | 只在清单、一行表格、一句话里出现，没有可执行判据 | 只有 `§0` 或单行 |
+| **C 空白** | 文档与专家包零引用 | 无 |
+
+**这张表衡量的是「Agent 能不能查到」，不是「我眼睛扫过多少行」。**
+有些 B 档我读过全文却没写成判据（下面标了），那才是真正的浪费。
 
 源码取自 `bevyengine/bevy` 的 `v0.20.1` tag（`showcase/*` 与 `scene/bsn.rs` 取 `latest`，
-因为 0.20.1 的 games 示例已挪进 `showcase/`）。副本落在仓库 `.bevy-examples/`，共 54 个文件、约 1.2 万行。
+因为 0.20.1 的 games 示例已挪进 `showcase/`）。副本在 `.bevy-examples/`，已 gitignore。
 
-| 组 | 文件 | 为什么读 |
-|---|---|---|
-| 核心 ECS | `ecs_guide` `change_detection` `component_hooks` `relationships` `removal_detection` `message` `observers` `observer_propagation` `callbacks` `delayed_commands` `entity_disabling` `iter_combinations` `one_shot_systems` `system_piping` `run_conditions` `state_scoped` `fallible_params` `custom_query_param` `hierarchy` `nondeterministic_system_order` `fixed_timestep` `generic_system` `system_closure` `startup_system` `custom_schedule` | 行为单位、数据流、调度 |
-| 状态 | `states` `sub_states` `computed_states` `custom_transitions` | 流程控制 |
-| 游戏 | `showcase/breakout` `showcase/alien_cake_addict` `showcase/game_menu` `showcase/loading_screen` | 完整项目怎么组织 |
-| UI / 用法 | `ui/widgets/standard_widgets(_observers)` `usage/cooldown` `usage/context_menu` `usage/character_creation` | 观察者驱动 UI |
-| 其它 | `picking/*` `asset/*` `async_tasks/*` `movement/*` `app/plugin*` `scene/bsn` | 拾取、资产、异步、插件 |
+节位缩写：`35§2.3` = 本篇 §2.3；`33§9` = `docs/33` §9；`模式N` = 专家包
+`references/ecs-patterns.md` 第 N 种；`api§N` = `references/api-0.20.md` 第 N 节。
 
-**读法**：不看"它能做什么"，只看"它把状态放在哪、谁有权改、改完谁知道"。
+### 0.2 A 档：已提炼成判据（34 个）
+
+| 示例 | 行 | 提炼到 | 一句话 |
+|---|---:|---|---|
+| `ecs/ecs_guide.rs` | 366 | 35§1.1–1.2 | Schedule 是唯一执行入口；**System 参数列表就是权限声明** |
+| `ecs/message.rs` | 166 | 35§1.4 §2.6 · 模式6 | `Message`（缓冲多读者）与 `Event`（立即回调）是两套 |
+| `ecs/observers.rs` | 236 | 35§2.3 · 模式3 | `On<Add<T>>` 不用注册、不会漏；系统不跑也触发 |
+| `ecs/relationships.rs` | 215 | 35§2.2 · 模式2 | `#[relationship]` 自动维护反向索引，别手写 `id + Vec` |
+| `ecs/component_hooks.rs` | 149 | 35§2.4 · 模式4 | 钩子只在维护外部索引/强制不变量时用（官方自己说不灵活） |
+| `ecs/change_detection.rs` | 106 | 35§2.5 · 模式5 · 33判据5 | `Changed<T>` 免费，别拼字符串指纹 |
+| `ecs/state_scoped.rs` | 187 | 35§2.7 · 模式7 | `DespawnOnExit` 比手写 cleanup 可靠 |
+| `ecs/hierarchy.rs` | 381 | 35§2.7 | `ChildOf` / `children![]`；`despawn` 即递归 |
+| `ecs/nondeterministic_system_order.rs` | 100 | 35§1.3 | 顺序不声明就是概率；B0001 从这来 |
+| `ecs/startup_system.rs` | 20 | 35§1.1 | `Startup` 也是 Schedule，能挂 `run_if` |
+| `ecs/callbacks.rs` | 85 | 33§9 · 35§10 · 模式12 | `SystemId` 存组件；**每帧全跑是示例的简化，别照抄** |
+| `ecs/one_shot_systems.rs` | 111 | 33§9 · 35§10.4 · 模式12 | `Triggered` 标记 + 跑完摘掉，才是地道形态 |
+| `ecs/delayed_commands.rs` | 60 | 33§10 · 35§11 · 模式13 | 不可取消；判据是「排上后会不会被改主意」 |
+| `ecs/contiguous_query.rs` | 67 | 35§9.1 · 模式9 | 返回 `Option<切片>`，非 dense 时为 `None` |
+| `ecs/parallel_query.rs` | 79 | 35§9.2 · 模式9 | 官方自己说 128 个元素的加法并行不会更快 |
+| `ecs/system_param.rs` | 47 | 35§9.4 · 模式11 | `SystemParam` 只减参数个数，**不减权限** |
+| `ecs/system_stepping.rs` | 208 | 35§9.7 · 模式11 | 「值不对但不知谁改的」→ 单步比加日志快十倍 |
+| `ecs/error_handling.rs` | 198 | 35§9.5 · 模式10 · 33判据8 | `-> Result` 默认 `Severity::Panic`，不配 handler 等于 `unwrap` |
+| `ecs/fallible_params.rs` | 165 | 35§3 · 33判据8 | `Single` / `Option<Single>` / `Result` 三种严格度 |
+| `ecs/immutable_components.rs` | 205 | 35§9.6 · 32§4.6 | `immutable` + `on_insert`/`on_discard` = 完整捕获变更 |
+| `ecs/extraction.rs` | 130 | 35§9.9 | 主世界→渲染世界三段式；2D 项目知道结构就够 |
+| `ecs/custom_executor.rs` | 56 | 35§9.8 | 自定义执行器要 `unsafe`，本项目不用 |
+| `state/states.rs` | 160 | 35§2.7 · api§7 | `init_state` + `OnEnter`/`OnExit` |
+| `state/sub_states.rs` | 239 | 35§2.7 | 子状态随父状态存在/消失 |
+| `state/computed_states.rs` | 638 | 35§2.7 | 派生状态，不手写同步 |
+| `state/custom_transitions.rs` | 326 | 35§2.7 | 转移条件写成 `run_if`，不散在系统里 |
+| `usage/cooldown.rs` | 202 | 35§2.1 · 模式1 | 冷却 = 组件存在与否 + `run_if` 让空转归零 |
+| `ui/widgets/button.rs` | 150 | 35§2.3 · ui§0 | `Button` + `On<Activate>` + `Pressed`，键盘可达性白送 |
+| `ui/widgets/standard_widgets.rs` | 986 | 35§2.3 · 模式8 | 全套标准件；本项目只在设置页那类界面用 |
+| `ui/widgets/standard_widgets_observers.rs` | 482 | 35§2.3 · 模式8 | 一个泛型观察者注册五次 = 生命周期矩阵 |
+| `scene/bsn.rs` | 62 | 35§5 · api§11 | `bsn!` 0.20 刚大改语法，**存量项目不引入** |
+| `showcase/breakout.rs` | 422 | 33判据1/3 | 完整项目的最小骨架；数据与行为分离的正面样本 |
+| `showcase/alien_cake_addict.rs` | 410 | 33判据2 · 35§4 | 资源边界取舍：查询表留 Resource，格子做实体 |
+| `app/plugin.rs` | 52 | 33判据8 · 35§6.1 | Plugin 是装配单位，不是逻辑单位 |
+
+### 0.3 B 档：只在清单里出现（16 个）
+
+读过签名或全文，但**没有写成可执行判据**。这一档是"看起来覆盖了、其实查不到"的假象。
+
+| 示例 | 行 | 现在的状态 |
+|---|---:|---|
+| `ecs/entity_disabling.rs` | 152 | **全文读过**。`Disabled` 组件能停掉实体的一切系统；没写进判据 |
+| `ecs/removal_detection.rs` | 56 | **全文读过**。`On<Remove<T>>` 触发时组件还在查询里；只在 33判据6 末尾提了一句 |
+| `ecs/observer_propagation.rs` | 122 | **全文读过**。`propagate` 让事件沿 `ChildOf` 上行；模式3 没写这一段 |
+| `ecs/custom_query_param.rs` | 227 | 扫过签名。`QueryData` / `QueryFilter` 自定义；本项目用不到 |
+| `ecs/custom_schedule.rs` | 84 | 扫过签名。自建 `Schedule` 并手动跑 |
+| `ecs/fixed_timestep.rs` | 40 | 扫过。与 `movement/physics_in_fixed_timestep` 同题，两个都没读 |
+| `ecs/generic_system.rs` | 89 | 扫过。泛型系统 + `IntoSystem` 约束 |
+| `ecs/iter_combinations.rs` | 159 | 扫过。组合遍历；本项目用不上 |
+| `ecs/run_conditions.rs` | 107 | 扫过。`run_if` 的组合子（`and`/`or`/`not`） |
+| `ecs/system_closure.rs` | 47 | 扫过。闭包系统 |
+| `ecs/system_piping.rs` | 77 | 扫过。`.pipe()` 串联，与失败分级有关 |
+| `app/thread_pool_resources.rs` | 12 | api§12 一行：`TaskPoolOptions` 线程数 |
+| `showcase/game_menu.rs` | 785 | 扫过 `States`/`DespawnOnExit`/`OnEnter`，没成文；**UI 状态机的好样本** |
+| `showcase/loading_screen.rs` | 305 | 扫过。`AssetServer` 进度 + 状态切换 |
+| `usage/character_creation.rs` | 876 | 扫过。876 行的 UI 状态机大样本 |
+| `usage/context_menu.rs` | 182 | 扫过。右键菜单 = picking + UI |
+
+### 0.4 C 档：零引用（55 个，7366 行）
+
+按目录列，每个都是**文档与专家包里查不到**的：
+
+| 目录 | 文件 |
+|---|---|
+| `app/` 12 | `custom_loop` `drag_and_drop` `empty` `empty_defaults` `headless` `headless_renderer` `log_layers_ecs` `logs` `plugin_group` `return_after_run` `settings` `without_winit` |
+| `asset/` 15 | `alter_sprite` `asset_decompression` `asset_loading` `asset_saving` `asset_settings` `custom_asset` `custom_asset_reader` `embedded_asset` `extra_source` `generated_assets` `hot_asset_reloading` `multi_asset_sync` `processing/asset_processing` `repeated_texture` `web_asset` |
+| `async_tasks/` 2 | `async_channel_pattern` `async_compute` |
+| `ecs/` 2 | `dynamic` `hotpatching_systems` |
+| `input/` 11 | `char_input_events` `gamepad_input` `gamepad_input_events` `keyboard_input` `keyboard_input_events` `keyboard_modifiers` `mouse_grab` `mouse_input` `mouse_input_events` `touch_input` `touch_input_events` |
+| `movement/` 2 | `physics_in_fixed_timestep` `smooth_follow` |
+| `picking/` 3 | `dragdrop_picking` `mesh_picking` `sprite_picking` |
+| `ui/` 8 | `layout/display_and_visibility` `layout/flex_layout` `layout/grid` `navigation/directional_navigation` `scroll_and_overflow/scrollbars` `text/text` `ui_drag_and_drop` `ui_transform` |
+
+### 0.5 缺口优先级：按"本项目会不会用到"排
+
+| 优先 | 目录 | 为什么 | 建议 |
+|---|---|---|---|
+| **1** | `picking/` 3 | 本项目卡牌/棋盘全靠 picking 交互，`dragdrop_picking` 与拖拽穿戴直接对应 | **下一轮读这 3 个** |
+| **2** | `ui/` 里的 `ui_transform` `ui_drag_and_drop` `layout/flex_layout` `layout/grid` | 卡面版式与拖拽命中区；`ui_transform` 是 0.20 新的 UI 变换 | 同下一轮 |
+| **3** | B 档的 4 个"读过没写" | `entity_disabling` / `removal_detection` / `observer_propagation` / `game_menu`——**成本最低，只差动笔** | 半天可清 |
+| 4 | `asset/` 15 | 只有做资源热更、自定义格式、打包压缩时才需要 | 等有需求 |
+| 5 | `input/` 11 | 本项目走 picking + 少量 `ButtonInput`，够用 | 不读 |
+| 6 | `movement/` 2 | 2D 卡牌没有物理 | 不读 |
+| 7 | `app/` 12 | 除 `headless`（测试用）外都不影响玩法 | 按需 |
+| 8 | `ecs/dynamic` `hotpatching_systems` | 动态组件与热重载，都是实验性 | 不读 |
+
+**不打算读的也要写明**——"没读"和"决定不读"是两件事，前者是漏洞，后者是取舍。
+
+### 0.6 怎么重算这张表
+
+引用度是脚本算的，不是估的。换一台机器或改完文档后可以重跑：
+
+```python
+# 1) 用 _tree.json 把本地文件名还原成仓库路径（ui_widgets_button.rs → ui/widgets/button.rs）
+# 2) 在 docs/32–35 与专家包 references/ 里统计该路径、去扩展名路径、末段名 的出现次数
+# 3) 次数 ≥3 且有节位 → A；1–2 → B；0 → C
+```
+
+判定必须人工复核一次：`headless`、`settings`、`button` 这类词会和项目自己的模块名撞车，
+纯靠计数会把 `app/settings.rs` 误判成"已提炼"（实际匹配的是 `ui/settings.rs`）。
+**脚本给候选，人给结论。**
 
 ## 1. 运行时骨架：一帧里到底发生什么
 
@@ -115,7 +232,7 @@ delayed.secs(delay).entity(entity).insert(Sprite::from_color(WHITE, SIZE));
 它既不是"稍后"，也不是"广播"，只是"改一个 Resource 里的字符串"。
 正确的形态是 `ToastMsg` 消息 + 一个消费系统，或带 `Lifetime` 的实体（`docs/33 §7` 已列）。
 
-## 2. 七种数据流模式
+## 2. 七种数据流模式（第一轮提炼；后续补充见 §9–§11，专家包已合为十三种）
 
 下面每一条都是「官方怎么写 → 为什么 → 本项目怎么用」。**这是本篇的主体。**
 
@@ -477,7 +594,7 @@ commands.spawn((Transform::from_xyz(i as f32, height - 0.2, j as f32), WorldAsse
 | `alien_cake_addict` 的单体 `Game` 资源 | 它是 400 行的教学示例；本项目已有分层，别把东西往一个大 Resource 里塞 |
 | `ecs_guide` 的 `exclusive_player_system` | 独占系统只为演示；生产代码用 `Commands` |
 
-## 7. 写代码前的 12 问
+## 7. 写代码前的 12 问（第一轮；完整版是专家包 `review-checklist.md` 的 17 问）
 
 按顺序问，任何一条答不上来就先别写：
 
@@ -863,9 +980,10 @@ delayed.secs(2.0).entity(e).despawn();          // 1 秒后它才存在，但这
 
 ## 附：源码副本
 
-`.bevy-examples/` 下 106 个文件（第一轮 54、第二轮 52），按 `目录_文件名.rs` 命名
+`.bevy-examples/` 下 105 个文件、18152 行（第一轮 54、第二轮 51），按 `目录_文件名.rs` 命名
 （`showcase_breakout.rs`、`ecs_contiguous_query.rs` 等）。它们是**只读参考**，
 不参与构建；`.gitignore` 已排除。要复查某条结论，直接读对应文件。
+**覆盖到哪一档，查 §0 的表，别按"读过"理解。**
 
 对照口径：官网 `bevy.org/examples/` 列 **289** 个案例，`v0.20.1` 的 `Cargo.toml` 注册
 **438** 个，其中 149 个官网没列（含 30 个 `ecs/`）。**要读全，必须去 GitHub 拉源码。**
