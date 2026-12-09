@@ -23,6 +23,11 @@
 //! `Startup` / `build` 阶段读一次的开关（`TOG_SHOP`、`TOG_CAPTURE`、
 //! `TOG_DEMO_LEVELS`…）留在原地：它们本来就不在热路径上，搬过来只是
 //! 把"这里读环境变量"这件事挪远了一层。
+//!
+//! 唯一的例外是 [`Flags::dev_session`]：它读的正是上面那几个开关，
+//! 但**不改变**它们的归属——那几个系统照旧自己读自己的，这里只是
+//! 把"这一局到底是谁的局"汇总成一个判据，供调试面板使用。
+//! 汇总必须只有一处，否则面板的判断和实际跑起来的东西会各说各话。
 
 use std::sync::LazyLock;
 
@@ -132,15 +137,75 @@ pub struct Flags {
     /// 每场战斗覆盖同一个文件：无人值守跑一局之后，文件里是**最后一战**
     /// （通常是止步的那一场），而那正是要查的对象。
     pub export_party: Option<String>,
+    /// 开发者模式：这一局是"我自己坐在键盘前调东西"的那一局。
+    ///
+    /// # 为什么它没有自己的环境变量
+    ///
+    /// 加一个 `TOG_DEV=1` 就等于加一个**可以和别人打架**的开关：设了
+    /// `TOG_DEV=1` 又设了 `TOG_CAPTURE`，谁是真理？推导没有这个问题——
+    /// 外部目的一律优先，因为"这张图要给别人看"比"我在调东西"更硬。
+    ///
+    /// 判据见 [`is_developer_session`]：release 构建、演示形态、截图、
+    /// 无人值守，四者任一成立就不是开发者模式。
+    ///
+    /// 唯一的消费者是调试面板（`delegates/inspector.rs`）：它只在开发者
+    /// 模式下默认展开，其余模式下**根本不挂载**——不是"打开但收起来"，
+    /// 是连 egui 那一趟 pass 都不跑。
+    pub dev_session: bool,
+    /// `TOG_INSPECTOR`：**强制**挂载并展开调试面板，压过 [`dev_session`]。
+    ///
+    /// 存在的场合是"面板本身就是被拍的对象"：给面板拍一张图必然同时是
+    /// `TOG_CAPTURE`（于是不是开发者模式），而那张图恰恰要拍到面板。
+    ///
+    /// 它进这张表而不是留在面板里，理由和 `dev_session` 一样：启动日志
+    /// （`main::report_mode`）与面板自己都要读它。留在面板里的话，
+    /// 面板说"我挂载了"而日志说"不挂载"，两句里必有一句是假的。
+    pub force_inspector: bool,
+}
+
+/// 判定 [`is_developer_session`] 的四个输入。
+///
+/// 单独抽成结构体而不是在函数里直接读环境变量，是为了能单测：真实环境
+/// 变量在一个进程里只有一个值，而这张表要钉的组合有十六种，其中三种
+/// "不是开发者模式"的理由各不相同——一条断言钉不住。
+#[derive(Debug, Clone, Copy)]
+pub struct SessionInputs {
+    /// `cfg!(debug_assertions)`：release 构建是发给玩家的那个二进制。
+    ///
+    /// 这一条最容易被忽略：`--features inspector` 只说明"面板编进来了"，
+    /// 不说明"这一次该显示"。把面板打进 release，等于给玩家发一个
+    /// 按 F1 就能看穿全部实体与资源的游戏。
+    pub debug_build: bool,
+    /// `TOG_DEMO_*`：把一局摆成演示形态（等级、棋手、手牌）。
+    pub staged: bool,
+    /// `TOG_CAPTURE`：这一局只为一帧画面。
+    pub capture: bool,
+    /// `TOG_AUTOPLAY` / `TOG_SIM_INPUT` / `TOG_AUTO_RESTART`：没人坐在键盘前。
+    pub unattended: bool,
+}
+
+/// 开发者模式 = debug 构建 + 没有外部目的。
+///
+/// # 为什么"外部目的"这一栏里没有 `TOG_AUTO_DEPLOY` / `TOG_AUTOBATTLE`
+///
+/// 这两个只是**省掉手点**：`TOG_AUTO_DEPLOY` 让整备页自己布阵，
+/// `TOG_AUTOBATTLE` 跳过整备直接开打——但人都还在看，而且看的时候
+/// 往往正需要面板（调战斗数值就是在这个场景下发生的）。
+///
+/// 进这一栏的是"这一局不是给我看的"：摆成演示形态给人演示、拍一张图、
+/// 或者整局自己跑完没人盯。判据是**有没有人在看**，不是"有没有自动成分"。
+pub fn is_developer_session(inputs: SessionInputs) -> bool {
+    inputs.debug_build && !inputs.staged && !inputs.capture && !inputs.unattended
 }
 
 static FLAGS: LazyLock<Flags> = LazyLock::new(|| {
     let on = |name: &str| std::env::var(name).is_ok();
     let autoplay = on("TOG_AUTOPLAY");
+    let auto_restart = on("TOG_AUTO_RESTART");
     Flags {
         autoflow: on("TOG_AUTOFLOW"),
         autoplay,
-        auto_restart: on("TOG_AUTO_RESTART"),
+        auto_restart,
         auto_pick: std::env::var("TOG_AUTO_PICK")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok()),
@@ -181,6 +246,21 @@ static FLAGS: LazyLock<Flags> = LazyLock::new(|| {
         export_party: std::env::var("TOG_EXPORT_PARTY")
             .ok()
             .filter(|s| !s.trim().is_empty()),
+        // 推导值放在最后：它读的是上面那些开关，不是又一个新开关。
+        //
+        // `TOG_DEMO_PILOT_LV` 与 `TOG_DEMO_PILOT` 分开列而不是"有 TOG_DEMO_
+        // 前缀就算"：环境变量没有前缀匹配这回事，写死的名单才能被读的人
+        // 一眼核完。漏一个的代价是"演示时面板还占着屏幕"。
+        dev_session: is_developer_session(SessionInputs {
+            debug_build: cfg!(debug_assertions),
+            staged: on("TOG_DEMO_LEVELS")
+                || on("TOG_DEMO_PILOT")
+                || on("TOG_DEMO_PILOT_LV")
+                || on("TOG_DEMO_HAND"),
+            capture: on("TOG_CAPTURE"),
+            unattended: autoplay || on("TOG_SIM_INPUT") || auto_restart,
+        }),
+        force_inspector: on("TOG_INSPECTOR"),
     }
 });
 
@@ -201,5 +281,78 @@ mod tests {
         let a: *const Flags = get();
         let b: *const Flags = get();
         assert!(std::ptr::eq(a, b), "每次调用都重新读了环境变量");
+    }
+
+    /// 干净的一次 debug 运行就是开发者模式。
+    ///
+    /// 这是**唯一**该让面板默认展开的组合，所以它单独一条。
+    #[test]
+    fn 干净的_debug_运行是开发者模式() {
+        assert!(is_developer_session(SessionInputs {
+            debug_build: true,
+            staged: false,
+            capture: false,
+            unattended: false,
+        }));
+    }
+
+    /// 其余三种"有外部目的"的运行各自一条，不许被合并成一条。
+    ///
+    /// 合并成 `assert!(!a && !b && !c)` 的话，将来某个条件被写坏成
+    /// 恒真，另外两条仍会通过，而失败信息只会说"false 不成立"。
+    #[test]
+    fn 演示形态不是开发者模式() {
+        assert!(!is_developer_session(SessionInputs {
+            debug_build: true,
+            staged: true,
+            capture: false,
+            unattended: false,
+        }));
+    }
+
+    #[test]
+    fn 截图不是开发者模式() {
+        assert!(!is_developer_session(SessionInputs {
+            debug_build: true,
+            staged: false,
+            capture: true,
+            unattended: false,
+        }));
+    }
+
+    #[test]
+    fn 无人值守不是开发者模式() {
+        assert!(!is_developer_session(SessionInputs {
+            debug_build: true,
+            staged: false,
+            capture: false,
+            unattended: true,
+        }));
+    }
+
+    /// release 构建永远不是：`--features inspector` 只说明面板编进来了。
+    ///
+    /// 这条断言的价值在**发布**那一刻：面板进了 release 二进制，玩家按
+    /// 一下 F1 就能看穿全部实体与资源。它必须由构建属性挡住，而不是
+    /// 靠"记得别开那个 feature"。
+    #[test]
+    fn release_构建永远不是开发者模式() {
+        for (staged, capture, unattended) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            assert!(
+                !is_developer_session(SessionInputs {
+                    debug_build: false,
+                    staged,
+                    capture,
+                    unattended,
+                }),
+                "release 构建被判成了开发者模式（staged={staged} capture={capture} \
+                 unattended={unattended}）"
+            );
+        }
     }
 }

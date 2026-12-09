@@ -1447,21 +1447,70 @@ output.write(PointerHits::new(
 **判据：工具不该改变被它观察的东西。** 一个资源如果为了能被面板显示
 而要拆结构，那它就不该被面板显示。
 
-### 15.7 用法
+### 15.7 两道门：编进来了 ≠ 该出现
+
+只靠 `--features inspector` 决定显不显示是不够的。那个开关说的是
+"面板在这个二进制里"，不是"这一帧该看见它"。同一个二进制有五种跑法：
+
+| 跑法 | `dev_session` | 面板 |
+|---|---|---|
+| `cargo run --features inspector`（debug，无开关） | ✔ | **默认展开**，F1 收起 |
+| `TOG_DEMO_LEVELS=1` / `TOG_DEMO_PILOT` / `TOG_DEMO_HAND` | ✘ | 不挂载 |
+| `TOG_CAPTURE=…` | ✘ | 不挂载 |
+| `TOG_AUTOPLAY` / `TOG_SIM_INPUT` / `TOG_AUTO_RESTART` | ✘ | 不挂载 |
+| release 构建 | ✘ | 不挂载 |
+
+判据是一个纯函数（`flags::is_developer_session`），**没有自己的环境变量**：
+
+```rust
+debug_build && !staged && !capture && !unattended
+```
+
+四个输入都是现成开关的结论。加一个 `TOG_DEV=1` 就等于加一个可以和
+`TOG_CAPTURE` 打架的开关——设了两个，谁是真理？推导没有这个问题：
+外部目的一律优先，因为"这张图要给别人看"比"我在调东西"更硬。
+
+**判据是"有没有人在看"，不是"有没有自动成分"。** `TOG_AUTO_DEPLOY`
+（整备页自己布阵）与 `TOG_AUTOBATTLE`（跳过整备直接开打）只是省掉手点，
+人还在看，而且看的时候往往正需要面板——调战斗数值就在这个场景发生。
+进"不挂载"那一栏的是摆成演示形态、拍一张图、整局自己跑完没人盯。
 
 ```text
-cargo run --features inspector                          # 进游戏后按 F1
-TOG_INSPECTOR=1 cargo run --features inspector          # 启动即展开（截图用）
-cargo run                                               # 不带面板，按 F1 无反应
+cargo run --features inspector                   # 开发者模式：面板默认展开
+TOG_DEMO_LEVELS=1 cargo run --features inspector # 演示形态：不挂载
+TOG_INSPECTOR=1 cargo run --features inspector   # 强制展开（演示/截图里也要看）
+cargo run                                        # 没编面板，按 F1 无反应
 ```
+
+`TOG_INSPECTOR=1` **压过以上全部**：它是"我就是要这个面板"，而它最常用的
+场合恰恰是给面板本身拍一张图——那必然同时是 `TOG_CAPTURE`，也就必然
+不是开发者模式。显式要求压过模式推导，因为推导猜的是意图，这个是说出来的。
+
+不挂载 ≠ 挂载后收起。收起来的窗口仍然要付"存在"的钱（egui 那一趟 pass、
+指针捕获、每帧遍历实体树的系统），而且在演示里按到 F1 还会弹出来。
+`run_if(is_open)` 管的是**系统跑不跑**——`WorldInspectorPlugin` 每帧遍历
+全部实体并生成 widget 树，实体上千时这笔开销不该在收起状态下付；
+模式判断管的是**插件在不在**，比它更早一层。
+
+启动时打一行把结论说出来（`main::report_mode`），因为"我明明编译了面板
+却看不见"有五种原因，而它们从画面上无法区分：
+
+```text
+▶ 运行模式：开发者 · 调试面板：默认展开（F1 收起）
+▶ 运行模式：非开发者（演示 / 截图 / 无人值守 / 发布） · 调试面板：不挂载（要强制展开请设 TOG_INSPECTOR=1）
+▶ 运行模式：非开发者（演示 / 截图 / 无人值守 / 发布） · 调试面板：强制展开（TOG_INSPECTOR，F1 收起）
+▶ 运行模式：开发者 · 调试面板：未编译
+```
+
+第三行必须单独一支：它是唯一"模式说不开、人说要开"的情况，
+混进第二支就看不出这一局为什么和上一局不一样了。
+
+`TOG_INSPECTOR` 因此也进了 `flags`，而不是留在面板里读第二遍——
+面板说"我挂载了"而日志说"不挂载"，两句里必有一句是假的。
 
 不带 feature 时按 F1 什么都不会发生——`toggle_inspector` 根本没注册。
 若设了 `TOG_INSPECTOR` 却没编译，启动时会打一行明确提示，
 而不是静默什么都不做。
-
-`run_if(is_open)` 控制的是**系统跑不跑**，不是"画一个隐藏的窗口"：
-`WorldInspectorPlugin` 每帧遍历全部实体并生成 widget 树，
-实体上千时这笔开销不该在收起状态下付。
 
 ### 15.8 验收面
 
@@ -1470,5 +1519,8 @@ cargo run                                               # 不带面板，按 F1 
 - `cargo clippy --features inspector -- -D warnings` 零 error；
 - 实机截图：面板标题与标签必须是中文而不是方框；
 - 面板打开时跑一局自动战斗，日志里不能出现 panic 或渲染错误；
+- **模式四连**：裸跑 → "默认展开"；`TOG_DEMO_LEVELS=1` / `TOG_CAPTURE=…` /
+  `TOG_AUTOPLAY=1` → "不挂载"且日志里**没有** `bevy_egui::render` 那一行
+  （插件确实没挂）；`TOG_INSPECTOR=1` → "强制展开"且截图里有面板；
 - 引入任何插件后，`cargo tree -d` 必须仍然为空。
 

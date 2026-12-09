@@ -124,8 +124,8 @@ crates/tog-game/src/
     ├── board_input.rs       数字键 1–6 选神
     ├── input_sim.rs         键鼠与自动演示的注入
     ├── esc.rs               ESC 键
-    ├── flags.rs             环境变量开关
-    └── inspector.rs         调试面板（F1，`--features inspector`）
+    ├── flags.rs             环境变量开关（含推导值 `dev_session`）
+    └── inspector.rs         调试面板（F1，`--features inspector`，且只在开发者模式挂载）
 ```
 
 ### 3.1 文件边界：一个文件一个功能
@@ -676,6 +676,10 @@ pub(crate) use ui::{cards, hud, inspect, …};
 - [ ] 失败该中断还是该记一笔？表现层一律 `-> Result` + `set_error_handler`，不 `unwrap`。
 - [ ] 这个行为有可 grep 的验收面吗？半秒内结束的动画尤其需要。
 - [ ] 只在状态真的变化时打日志吗？（每帧打会淹掉日志）
+- [ ] 新增 `TOG_*` 开关了吗？三处要同步：`flags.rs`（热路径或推导）、
+      `run.bat` 的 `CLEAR_ENV`（漏一个 = 上一次运行的开关漏进这一次）、
+      README 的开关表。**开发工具还要问一句"它在什么模式下该消失"**——
+      编进来了不等于该出现（`docs/33 §15.7`）。
 
 **入口与过渡**
 

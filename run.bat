@@ -32,12 +32,13 @@ echo   [8]  Battle sim - 8 archetypes x 1000 runs
 echo   [9]  Open screenshots folder
 echo   [A]  Attribute snapshot (6 prototypes x level x party size)
 echo   [F]  First run - clean manual start (27 waves / 3 acts)
+echo   [I]  Dev mode - inspector panel on (F1 toggles)
 echo   [P]  Party dissection (same PV split across n units)
 echo   [0]  Exit
 echo  ============================================================
 echo.
 set "SEL="
-set /p "SEL=Select [0-9 / A / F / P]: "
+set /p "SEL=Select [0-9 / A / F / I / P]: "
 
 :DISPATCH
 if "%SEL%"=="1" goto LAUNCH
@@ -51,6 +52,7 @@ if "%SEL%"=="8" goto SIM
 if "%SEL%"=="9" goto FOLDER
 if /i "%SEL%"=="A" goto CURVE
 if /i "%SEL%"=="F" goto FIRST_RUN
+if /i "%SEL%"=="I" goto DEV_MODE
 if /i "%SEL%"=="P" goto UNITS
 if "%SEL%"=="0" goto END
 echo  Invalid selection.
@@ -83,6 +85,7 @@ set "TOG_DEMO_LEVELS="
 set "TOG_DEMO_PILOT="
 set "TOG_DEMO_PILOT_LV="
 set "TOG_EXPORT_PARTY="
+set "TOG_INSPECTOR="
 set "TOG_MENU_PAGE="
 set "TOG_SHOP="
 set "TOG_SIM_INPUT="
@@ -119,6 +122,26 @@ echo  Launching prototype with demo levels...
 cargo run
 echo.
 echo  Prototype exited with code !ERRORLEVEL!.
+pause
+goto MENU
+
+rem ------------------------------------------------------------
+rem  Developer mode. Two conditions, both required:
+rem    1. --features inspector  -> the panel is compiled in at all
+rem    2. no demo/capture/unattended switch -> flags::dev_session
+rem  Both hold here because CLEAR_ENV wiped the environment first,
+rem  so the panel opens on start. Any of those switches set would
+rem  make dev_session false and the panel would not mount at all.
+rem  To force it inside a demo/capture run: set TOG_INSPECTOR=1.
+rem ------------------------------------------------------------
+:DEV_MODE
+call :CLEAR_ENV
+call :NEED_CARGO
+echo.
+echo  Launching dev mode (inspector panel open, F1 toggles)...
+cargo run --features inspector
+echo.
+echo  Dev mode exited with code !ERRORLEVEL!.
 pause
 goto MENU
 

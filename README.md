@@ -51,6 +51,7 @@ run.bat 5      :: clippy
 run.bat 7      :: RON 配置校验
 run.bat 8      :: 八流派千局模拟
 run.bat F      :: 第一局（干净起手，手动验收）
+run.bat I      :: 开发者模式（编译调试面板，启动即展开，F1 收起）
 ```
 
 `run.bat F` 与 `run.bat 1` 都启动默认游戏，区别是前者按**第一局验收**来跑：
@@ -58,6 +59,13 @@ run.bat F      :: 第一局（干净起手，手动验收）
 `DEMO_PILOT` 这些此前漏清的），再打印验收清单——序章、幕一「放」、幕二「并」、
 幕三「舍」，以及藏在整备窗口里的 D1–D3 三个决策点。
 从跑过自动化的 shell 里点它，不会把无人值守的开关带进手动测试。
+
+`run.bat I` 是**开发者模式**：加 `--features inspector` 编译调试面板，且因为
+`CLEAR_ENV` 已经把演示 / 截图 / 无人值守开关清空，`flags::dev_session` 成立，
+面板启动即展开。反过来，同一个二进制用 `TOG_DEMO_LEVELS=1` 或 `TOG_CAPTURE=…`
+跑起来时面板**根本不挂载**（连 egui 那一趟 pass 都不跑）——判据见
+[docs/33 §15.7](docs/33-ECS编程模式.md)。要在演示或截图里强制看面板：
+`set TOG_INSPECTOR=1`。
 
 脚本正文有意全用 ASCII —— `cmd.exe` 按系统代码页（zh-CN 为 GBK）解码 `.bat`，
 写中文会乱码；中文说明统一放在这里。

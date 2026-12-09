@@ -1,5 +1,26 @@
 //! 开发期可视化调试面板：**按 F1 开合**，`--features inspector` 才编译。
 //!
+//! # 两道门：编进来了，还得"这一局是开发者自己的"
+//!
+//! 只靠 `--features inspector` 决定显不显示是不够的：那个开关说的是
+//! "面板在这个二进制里"，不是"这一帧该看见它"。同一个二进制会用三种
+//! 完全不同的方式跑起来——
+//!
+//! | 跑法 | 面板 |
+//! |---|---|
+//! | `cargo run --features inspector`（debug，无开关） | **默认展开**，F1 收起 |
+//! | `TOG_DEMO_*` / `TOG_CAPTURE` / `TOG_AUTOPLAY` / `TOG_SIM_INPUT` | **不挂载** |
+//! | release 构建 | **不挂载** |
+//!
+//! 判据在 [`crate::flags::is_developer_session`]，理由在那一页；这里只消费
+//! 它的结论。第二、三行是"不挂载"而不是"挂载但收起"：egui 那一趟 pass、
+//! 指针捕获、每帧遍历实体树的系统，在演示与截图里一个都不该存在——
+//! 一个收起来的窗口仍然要付"存在"的钱，而且在演示里按到 F1 还会弹出来。
+//!
+//! `TOG_INSPECTOR=1` **覆盖以上全部**：它是"我就是要这个面板"，而它最常用
+//! 的场合恰恰是给面板本身拍一张图（那必然同时是 `TOG_CAPTURE`）。
+//! 显式要求压过模式推导，是因为推导猜的是意图，而这个是说出来的。
+//!
 //! # 它解决什么问题
 //!
 //! 在这之前，"这一帧场上有几个实体、各挂了什么组件、`Stamina.current` 现在是多少"
@@ -17,8 +38,10 @@
 //! 用法：
 //!
 //! ```text
-//! cargo run --features inspector     # 进游戏后按 F1
-//! TOG_INSPECTOR=1 cargo run --features inspector   # 启动即展开（截图用）
+//! cargo run --features inspector                   # 开发者模式：面板默认展开
+//! TOG_DEMO_LEVELS=1 cargo run --features inspector # 演示形态：不挂载
+//! TOG_INSPECTOR=1 cargo run --features inspector   # 强制展开（演示/截图里也要看）
+//! cargo run                                        # 没编面板，按 F1 无反应
 //! ```
 //!
 //! 没开这个特性时按 F1 不会有任何反应——`toggle_inspector` 根本没注册。
@@ -78,13 +101,26 @@ pub struct InspectorPlugin;
 
 impl Plugin for InspectorPlugin {
     fn build(&self, app: &mut App) {
-        // `TOG_INSPECTOR=1` 让面板启动即展开——截图与"一进游戏就要调"的场合
-        // 不必再按一次 F1。没设则从收起开始，不挡画面。
-        let start_open = std::env::var("TOG_INSPECTOR").is_ok();
+        // 两个开关都在 `flags` 里：面板与启动日志读同一份判断，
+        // 否则"面板说我挂载了、日志说没挂载"必有一句是假的。
+        let flags = crate::flags::get();
 
         #[cfg(feature = "inspector")]
         {
-            app.insert_resource(InspectorOpen(start_open));
+            // 判据在 `flags`：release 构建 / 演示形态 / 截图 / 无人值守，
+            // 四者任一成立就不是开发者模式。这里只消费结论。
+            //
+            // 不挂载时**不在这里打日志**：这一句由 `main::report_mode` 统一说，
+            // 因为那个判断的读者不止面板（发布构建也要能从日志里确认自己
+            // 确实没带开发者工具），而面板在非开发者模式下根本不存在。
+            if !flags.force_inspector && !flags.dev_session {
+                return;
+            }
+
+            // 挂载即展开。收起来是 F1 的事，不是启动状态的事：
+            // 既然这次运行被判定为"开发者自己的"（或者被明确要求），
+            // 第一眼就该看见它。
+            app.insert_resource(InspectorOpen(true));
             build_ui(app);
         }
 
@@ -95,7 +131,7 @@ impl Plugin for InspectorPlugin {
             // 这个构建里 `app` 没有任何用途。显式丢弃比把参数改成 `_app`
             // 更好读——后者会让人以为作者忘了用它。
             let _ = app;
-            if start_open {
+            if flags.force_inspector {
                 println!(
                     "✖ TOG_INSPECTOR 已设，但这个构建没编译调试面板。\n  \
                      用 `cargo run --features inspector` 重新构建。"
