@@ -29,3 +29,6 @@ Thumbs.db
 # 原型截图（验证用，二进制不入库）
 screenshots/
 .tmp/
+
+# 官方示例源码副本（docs/35 的阅读材料，随时可重新下载，不入库）
+.bevy-examples/

@@ -1,0 +1,515 @@
+# 35 · Bevy 官方案例精读：什么叫「地道」的 ECS
+
+> `32` 立目录，`33` 立数据所有权，`34` 借 diplopod 看别人的写法。
+> 这一篇是**对着官方源码**做的：54 个示例文件逐行读过，只提炼与本项目有关的部分。
+>
+> 结论先放这里：**Bevy 的 ECS 不是一个数据结构，是一台调度器 + 一套权限声明。**
+> 「地道」的唯一判据是——你写的东西，调度器能不能看见、能不能并行、能不能只跑该跑的那一帧。
+
+## 0. 读了什么
+
+源码取自 `bevyengine/bevy` 的 `v0.20.1` tag（`showcase/*` 与 `scene/bsn.rs` 取 `latest`，
+因为 0.20.1 的 games 示例已挪进 `showcase/`）。副本落在仓库 `.bevy-examples/`，共 54 个文件、约 1.2 万行。
+
+| 组 | 文件 | 为什么读 |
+|---|---|---|
+| 核心 ECS | `ecs_guide` `change_detection` `component_hooks` `relationships` `removal_detection` `message` `observers` `observer_propagation` `callbacks` `delayed_commands` `entity_disabling` `iter_combinations` `one_shot_systems` `system_piping` `run_conditions` `state_scoped` `fallible_params` `custom_query_param` `hierarchy` `nondeterministic_system_order` `fixed_timestep` `generic_system` `system_closure` `startup_system` `custom_schedule` | 行为单位、数据流、调度 |
+| 状态 | `states` `sub_states` `computed_states` `custom_transitions` | 流程控制 |
+| 游戏 | `showcase/breakout` `showcase/alien_cake_addict` `showcase/game_menu` `showcase/loading_screen` | 完整项目怎么组织 |
+| UI / 用法 | `ui/widgets/standard_widgets(_observers)` `usage/cooldown` `usage/context_menu` `usage/character_creation` | 观察者驱动 UI |
+| 其它 | `picking/*` `asset/*` `async_tasks/*` `movement/*` `app/plugin*` `scene/bsn` | 拾取、资产、异步、插件 |
+
+**读法**：不看"它能做什么"，只看"它把状态放在哪、谁有权改、改完谁知道"。
+
+## 1. 运行时骨架：一帧里到底发生什么
+
+### 1.1 Schedule 是唯一的执行入口
+
+`ecs_guide.rs` 把这件事说得最直白：
+
+```rust
+App::new()
+    .add_systems(Startup, startup_system)        // 只跑一次
+    .add_systems(Update, print_message_system)   // 每帧
+    .add_systems(Last, print_at_end_round)       // 帧末
+    .configure_sets(Update, (Before, Round, After).chain());
+```
+
+`Main` 里的顺序是固定的：`First → PreUpdate → Update → PostUpdate → Last`，
+状态切换插在 `PreUpdate` 与 `Update` 之间（`StateTransition`），`OnEnter`/`OnExit` 在那里跑。
+这不是"约定"，是 `MainScheduleOrder` 里写死的资源。
+
+**对本项目的意义**：`CardViewPlugin` 把投影放在 `PostUpdate`，这是对的——
+`Update` 里所有人写完，`PostUpdate` 才把实体投影回 `Hand.slots`，消费者下一帧读到的是完整结果。
+如果放进 `Update`，投影和写点谁先谁后就成了掷骰子。
+
+### 1.2 System 的参数列表 = 权限声明
+
+这是 Bevy 与"随便一个 ECS 库"最大的区别。`ecs_guide.rs` 的注释原文：
+
+> Systems can also read and modify resources. `Res<GameRules>` is read-only. `ResMut<GameState>` can modify the resource.
+
+调度器读你的签名，决定两件事：
+
+| 签名 | 调度器读到的信息 |
+|---|---|
+| `Res<T>` | 只读，可与其它只读系统并行 |
+| `ResMut<T>` | 独占写，与任何碰 `T` 的系统互斥 |
+| `Query<&T>` | 只读该组件 |
+| `Query<&mut T>` | 写该组件，与其它写 `T` 的系统互斥 |
+| `Commands` | 延迟写，不参与冲突判定（所以能并行） |
+| `&mut World` | 独占整个 World，**其它系统全部停摆** |
+
+`ecs_guide.rs` 里那个 `exclusive_player_system(world: &mut World)` 旁边有一句警告：
+
+> WARNING: These will block all parallel execution of other systems until they finish.
+
+**判据**：一个函数只要参数是 `&mut World`，它就退出了 ECS 的并行体系。
+本项目目前没有独占系统，这是好事，要保持。
+
+### 1.3 顺序必须显式声明，否则是概率
+
+`ecs_nondeterministic_system_order.rs` 的标题就是结论：
+
+> By default, Bevy systems run in parallel with each other.
+> Unless the order is explicitly specified, their relative order is nondeterministic.
+
+三种显式手段，按粒度从细到粗：
+
+```rust
+// 1. 两个系统之间
+(game_over_system.after(score_check_system))
+
+// 2. 一串系统
+(new_round_system, new_player_system).chain()
+
+// 3. 系统集（推荐：跨插件、可复用）
+#[derive(SystemSet, Debug, Hash, PartialEq, Eq, Clone)]
+enum MySystems { BeforeRound, Round, AfterRound }
+app.configure_sets(Update, (BeforeRound, Round, AfterRound).chain());
+```
+
+本项目已经有 `SimSet::{Derive, Input, Equip}` 并在 `FlowPlugin` 里 `configure_sets(...).chain()`，
+这是官方推荐的形态：**顺序只在装配处声明一次，各插件只负责入集**。
+`docs/33 §4` 记的那次"点第 4 格偶尔没反应"，根因就是顺序没声明。
+
+### 1.4 四种"稍后"：别用错
+
+这是最容易混的一层，官方用四个不同示例分别讲：
+
+| 机制 | 何时生效 | 典型用途 | 官方示例 |
+|---|---|---|---|
+| `Commands` | 本系统之后、下一个同步点 | 增删实体、插组件 | 几乎所有 |
+| `commands.delayed().secs(t)` | 指定秒数之后 | 波次、动画节奏 | `delayed_commands` |
+| `commands.trigger(E)` → `On<E>` | **同一帧，立即**（观察者可嵌套触发） | 反应式回调、连锁 | `observers` |
+| `MessageWriter<T>` → `MessageReader<T>` | 写入后，读者下次读取时 | 广播给多个消费者 | `message` |
+
+`delayed_commands.rs` 的用法很干脆：
+
+```rust
+let mut delayed = commands.delayed();
+delayed.secs(delay).entity(entity).insert(Sprite::from_color(WHITE, SIZE));
+```
+
+**本项目对照**：`Toast` 的 72 处 `show/warn/awake` 属于第一类被滥用成方法调用——
+它既不是"稍后"，也不是"广播"，只是"改一个 Resource 里的字符串"。
+正确的形态是 `ToastMsg` 消息 + 一个消费系统，或带 `Lifetime` 的实体（`docs/33 §7` 已列）。
+
+## 2. 七种数据流模式
+
+下面每一条都是「官方怎么写 → 为什么 → 本项目怎么用」。**这是本篇的主体。**
+
+### 2.1 组件即状态：状态迁移 = 增删组件
+
+`usage/cooldown.rs` 是全场最漂亮的一个例子。冷却不是 `if timer > 0 { return }`，而是：
+
+```rust
+#[derive(Component)]
+#[component(storage = "SparseSet")]
+struct ActiveCooldown;          // 存在 = 冷却中，不存在 = 可用
+
+// 开始冷却
+commands.entity(entity).insert(ActiveCooldown);
+// 结束冷却
+commands.entity(entity).remove::<ActiveCooldown>();
+
+// 只处理冷却中的
+fn animate_cooldowns(... buttons: Query<..., With<ActiveCooldown>>) { ... }
+```
+
+再配一个运行条件，整个系统在没人冷却时**根本不跑**：
+
+```rust
+.add_systems(Update, animate_cooldowns.run_if(any_with_component::<ActiveCooldown>))
+```
+
+三个收益，缺一不可：
+1. 查询自带过滤，不用在循环里 `if`；
+2. `run_if` 让空转成本归零；
+3. `SparseSet` 存储让增删是 O(1)，且不扰动其它组件的表。
+
+**这是"状态用组件表达"的范本**。本项目可用的地方：
+- 卡牌位置：`InShop` / `InHand` 已经是这个形态（`docs/33 §3` 的目标图），继续保持；
+- `GearDrag`：拖拽中应该是实体上的 `Dragging` 组件，而不是 `Resource` 里的 `Option<Entity>`；
+- 阵亡：`Dead` 组件 + `run_if`，比 `if god.hp <= 0` 更省。
+
+### 2.2 关系即索引：别再手写 `Vec<Entity>`
+
+`ecs/relationships.rs` 定义了一对组件：
+
+```rust
+#[derive(Component, Debug)]
+#[relationship(relationship_target = TargetedBy)]
+struct Targeting(Entity);              // 真源：我打谁
+
+#[derive(Component, Debug)]
+#[relationship_target(relationship = Targeting)]
+struct TargetedBy(Vec<Entity>);        // 反向索引：谁打我，由钩子自动维护
+```
+
+关键约束，注释里写得很清楚：
+
+> Relationship components are immutable! We can't query for the `Targeting` component mutably and modify it directly,
+> but we can insert a new `Targeting` component to replace the old one.
+
+**改关系 = 重新 `insert`**，因为只有插入才会触发维护反向索引的钩子。直接 `&mut Targeting` 改字段会让两边不一致。
+
+还有一组遍历 API，`check_for_cycles` 里用了 `query.iter_ancestors(entity)`。
+
+**本项目对照**：`GodRoot { id }` + `Roster.gods: Vec<GodEntry>` 是**手写的反向索引**——
+`id` 是指向 Resource 数组的下标，191 处代码靠它互查。这正是 `TargetedBy` 手写版：
+一个字段存"我是谁"，另一个 Vec 存"有谁"。官方已经把这件事做成组件，不需要自己维护。
+这是 `docs/32 §9` 第 1 项欠账的技术依据。
+
+短期不必动（191 处），但**新增的实体间引用一律用关系组件**，不要再加 `id: usize` 字段。
+
+### 2.3 观察者即回调：`On<E>` 是"事件驱动"的正解
+
+`observers.rs` 展示了三层：
+
+```rust
+// ① 普通事件：谁监听谁跑
+#[derive(Event)]
+struct ExplodeMines { pos: Vec2, radius: f32 }
+
+// ② 实体事件：带上目标实体，能定向
+#[derive(EntityEvent)]
+struct Explode { entity: Entity }
+
+// ③ 生命周期事件：组件被加/删时自动触发
+fn on_add_mine(add: On<Add<Mine>>, ...) { ... }
+fn on_remove_mine(remove: On<Remove<Mine>>, ...) { ... }
+```
+
+三个容易踩的点，官方都示范了：
+
+```rust
+// 观察者也能带运行条件
+.add_observer((|e: On<ExplodeMines>, ...| { ... }).run_if(|en: Res<Enabled>| en.0))
+
+// 观察者可以复用（不必每个实体建一个）
+let mut observer = Observer::new(explode_mine);
+for _ in 0..1000 { observer.watch_entity(commands.spawn(...).id()); }
+commands.spawn(observer);
+
+// 触发是立即的，且能链式
+commands.trigger(Explode { entity });
+```
+
+`ui_widgets/standard_widgets_observers.rs` 把这套用在 UI 上，最值得抄的是这个泛型观察者：
+
+```rust
+fn button_on_interaction<E: EventPattern<Event: EntityEvent>>(
+    event: On<E>,
+    mut buttons: Query<(&Hovered, Has<InteractionDisabled>, Has<Pressed>, &mut BackgroundColor), With<DemoButton>>,
+) {
+    if let Ok((hovered, disabled, pressed, mut color)) = buttons.get_mut(event.event_target()) { ... }
+}
+// 注册：同一个函数挂到 Add<Pressed> / Remove<Pressed> / Insert<Hovered> / ...
+.add_observer(button_on_interaction::<Add<Pressed>>)
+.add_observer(button_on_interaction::<Remove<Pressed>>)
+.add_observer(button_on_interaction::<Insert<Hovered>>)
+```
+
+**一个函数，按"发生了什么"分派，而不是"每帧算一遍状态"。** 这是 UI 不重建的关键。
+
+**本项目对照**：`ui/cards.rs` 已经有 `on_hero/gear/effect/trick_face_added` 四个 `On<Add<T>>`（第三批改的），
+方向对了。还差的是**交互态**：`CardBorder` 的选中/悬停/可购买三态目前靠 `refresh_card_ui` 每帧刷，
+应该改成 `On<Add<Selected>>` / `On<Remove<Selected>>` 这类事件驱动。
+
+### 2.4 钩子即不变量：只在"必须维护索引"时用
+
+`component_hooks.rs` 开头就给了警告，这句要背下来：
+
+> Whenever possible, prefer using Bevy's change detection or Events for reacting to component changes.
+> Events generally offer better performance and more flexible integration into Bevy's systems.
+> Hooks are useful to enforce correctness but have limitations (only one hook per component, less ergonomic than events).
+
+四个钩子的分工：
+
+| 钩子 | 时机 | 用途 |
+|---|---|---|
+| `on_add` | 组件**新加**到实体（原来没有） | 建索引 |
+| `on_insert` | 每次插入（含覆盖），在 `on_add` 之后 | 刷新派生值 |
+| `on_discard` | 覆盖旧值**之前**、删除之前 | 清索引 |
+| `on_remove` | 删除时（此时数据还在） | 清索引、级联清理 |
+
+官方给的适用场景只有两条：**维护外部索引**、**强制结构规则**。其余一律用观察者或变更检测。
+
+**本项目对照**：`CardViewPlugin` 的投影系统做的是"每帧从实体重算 `Hand.slots`"，
+这是"轮询"。若改成在 `Add<InHand>` / `Remove<InHand>` 上维护，就是钩子的合法用途——
+但更简单的做法是**删掉投影**（`docs/32 §9` 第 2 项），让消费者直接查实体。
+
+### 2.5 变更检测即 diff：`Changed<T>` 是免费的
+
+`change_detection.rs` 讲透了三件事：
+
+```rust
+// ① 可变解引用就算"改过"，哪怕值没变
+component.set_if_neq(new_component);   // 想避免误报，用这个（要求 PartialEq）
+
+// ② 过滤：只拿变过的
+Query<Ref<MyComponent>, Changed<MyComponent>>
+
+// ③ 想知道"谁改的"（调试用，需 track_location feature）
+component.changed_by()   // 返回文件与行号
+```
+
+`Changed<T>` 的语义是"**自该系统上次运行以来**变过"，不是"这一帧变过"。所以它天然适合
+"变化驱动"的系统，且不需要存指纹。
+
+**本项目对照**：`docs/33 §1 判据 5` 已经写过这一点，代码里却只有 **1 处** `Changed<`。
+最该用的地方：
+- `sync_hand_layout`：`Query<(&SlotIndex, &mut Node), (With<InHand>, Changed<SlotIndex>)>`（`docs/33` 的示例已经这么写，但没落地）；
+- `HudPlugin` 的血条/金币：`Res<X>` 配 `.run_if(resource_changed::<X>)`；
+- `unit_plate`：血量没变就不该每帧重写 `Text`。
+
+### 2.6 消息即广播：`Message` 与 `Event` 是两套东西
+
+0.17 起 Bevy 把原来的 `Event` 拆成了两个（`message.rs` 全文都在讲这个）：
+
+| | `Message` | `Event` |
+|---|---|---|
+| 派生 | `#[derive(Message)]` | `#[derive(Event)]` / `#[derive(EntityEvent)]` |
+| 注册 | `app.add_message::<T>()` | 不用注册 |
+| 读 | `MessageReader<T>`（按读者记游标） | `On<T>` 观察者 |
+| 写 | `MessageWriter<T>` / `MessageMutator<T>` | `commands.trigger(T)` |
+| 语义 | **缓冲**，多读者各读各的，可晚一帧 | **立即**，触发即回调，可嵌套 |
+
+`message.rs` 里两个细节值得记：
+
+```rust
+// 同一系统里既读又写同一类型 → 用 Mutator，Reader+Writer 会冲突
+fn apply_extra_damage(mut dmg: MessageMutator<DealDamage>) { ... }
+
+// 写者与读者的顺序必须显式 chain，否则读者可能晚一帧
+(deal_damage, apply_armor, apply_damage_to_health).chain()
+```
+
+**本项目对照**：`PlayRequest` / `SpecialPlay` / `EquipRequest` / `MoveRequest` / `SellRequest`
+都是 `Message`，选型正确——它们是"UI 发请求，系统消费"，多消费者、可延迟。
+但要注意：**写者与消费者之间是否 `chain` 或同集？**
+`SimSet::Input` 把输入类系统放在一起，如果写者和消费者都在 `Input` 里且无顺序声明，
+就会重现 `message.rs` 注释里说的"晚一帧"。
+
+### 2.7 状态即作用域：`DespawnOnExit` 比手写 cleanup 可靠
+
+`state_scoped.rs` 的核心是三个组件：
+
+```rust
+commands.spawn((
+    DespawnOnExit(GameState::A),    // 离开 A 时自动 despawn
+    DespawnOnEnter(GameState::B),   // 进入 B 时自动 despawn
+    DespawnWhen::new(|t| matches!(t.exited, Some(GameState::C(_)))),
+    ...
+));
+```
+
+注释里一句很重要：
+
+> If the entity was already despawned then no error will be logged.
+> This means that you don't have to worry about duplicate `DespawnOnExit` and `DespawnOnEnter` components deep in your hierarchy.
+
+**本项目对照**：`cleanup_battle` 是手写 `OnExit` 清理，能用；但新代码应该优先挂 `DespawnOnExit`，
+理由不是"少写代码"，是**层级里的每个实体都能自己声明生命周期**，不依赖某个 cleanup 系统记得遍历到它。
+
+状态本身还有三种进阶形态（`sub_states` / `computed_states` / `custom_transitions`）：
+
+```rust
+// 子状态：只在外层状态存在时才存在
+app.add_sub_state::<TurnPhase>();       // 本项目已用
+
+// 计算状态：由别的状态/资源推导，不手动 set
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct IsPaused(bool);
+impl ComputedStates for IsPaused { ... }
+
+// 自定义转换：加 OnReenter / OnReexit 这类钩子
+app.add_system(OnTransition { exited: S, entered: S2 }, ...);
+```
+
+## 3. 参数形态：`Single` / `Populated` / `Has` / `ParamSet`
+
+`fallible_params.rs` 把"查询失败怎么办"讲清楚了：
+
+| 参数 | 语义 | 不满足时 |
+|---|---|---|
+| `Single<D, F>` | 必须**恰好一个** | 系统静默跳过 |
+| `Option<Single<D, F>>` | 零或一个 | 多于一个时跳过 |
+| `Populated<D, F>` | 至少一个 | 跳过 |
+| `Query<D, F>` + `.single()` | 恰好一个 | 返回 `Err`，自己处理 |
+| `Has<T>` | 有没有 | 返回 `bool`，不阻断 |
+
+```rust
+fn move_paddle(
+    mut paddle: Single<&mut Transform, With<Paddle>>,   // 没有球拍就不跑，不用 unwrap
+    ...
+)
+```
+
+`ParamSet` 解决"同一系统里要两次冲突查询"：
+
+```rust
+mut transforms: ParamSet<(Query<&mut Transform, With<Camera3d>>, Query<&Transform>)>,
+// 用的时候：transforms.p0() / transforms.p1()，同一时刻只能借一个
+```
+
+**本项目对照**：全仓只有 **1 处** `Single<`，其余全是 `Query<...>` + `.single().unwrap()` 或 `if let Ok`。
+`unwrap` 在"实体一定存在"时不危险，但它把"一定存在"变成了运行期假设；
+`Single` 把这条假设写进签名，调度器替你把关。摄像头、棋盘根、HUD 根这类**唯一实体**都该用 `Single`。
+
+## 4. 资源边界：什么时候它真的该是 Resource
+
+`alien_cake_addict.rs` 是最有说服力的反面教材兼正面教材：
+
+```rust
+#[derive(Resource, Default)]
+struct Game {
+    board: Vec<Vec<Cell>>,      // 地形高度表：纯查询表，没有身份 → 留 Resource
+    player: Player,             // 玩家位置：单例 → 留 Resource
+    bonus: Bonus,               // 蛋糕位置：单例 → 留 Resource
+    score: i32,
+}
+
+// 但棋盘格子本身是实体：
+commands.spawn((Transform::from_xyz(i as f32, height - 0.2, j as f32), WorldAssetRoot(cell_scene)));
+```
+
+同一个 `Game` 里，`board` 留、格子走实体。**区别不在"是不是集合"，在"元素有没有身份"**：
+
+- 格子会被相机聚焦、被销毁、被单独操作 → 实体；
+- 高度表只被 `board[j][i].height` 读 → Resource 里一个 `f32` 就够。
+
+而且它连 `player.entity: Option<Entity>` 都保留了——**Resource 里存 `Entity` 句柄是合法的**，
+因为句柄不是数据副本，是身份引用。真正反模式的是 `Vec<Option<Card>>`：那是把**数据副本**塞进数组，
+于是身份丢了，只能靠下标反查。
+
+**判据（可以直接背）**：
+
+> Resource 里可以放 `Entity`（句柄），不可以放"实体的副本"（值）。
+> 放了副本，就得维护两份真源。
+
+## 5. 0.20 API 速查（踩过的坑）
+
+| 想做的事 | 0.20 的写法 | 别再写 |
+|---|---|---|
+| 发广播 | `#[derive(Message)]` + `add_message::<T>()` + `MessageWriter` | `EventWriter` / `add_event` |
+| 触发回调 | `#[derive(Event)]` + `commands.trigger(T)` + `On<T>` | `EventReader` 轮询 |
+| 带目标实体 | `#[derive(EntityEvent)]` + `event.event_target()` | 自己在事件里塞 `Entity` |
+| 组件被加/删 | `On<Add<T>>` / `On<Remove<T>>` / `On<Insert<T>>` / `On<Discard<T>>` | 手写 `Added<T>` 轮询（能用但慢） |
+| 必需组件 | `#[require(Sprite, Transform)]` | 每个 spawn 点手写全套 |
+| 自定义关系 | `#[relationship]` / `#[relationship_target]` | 手写 `Vec<Entity>` 反向索引 |
+| 延迟命令 | `commands.delayed().secs(t)` | 自己起 Timer Resource |
+| 禁用实体 | `insert(Disabled)`（默认查询会跳过） | `Visibility::Hidden`（那只是不画） |
+| 单实体 | `Single<D, F>` | `Query` + `unwrap` |
+| 文本字号 | `FontSize::Px(33.0)` | `33.0`（旧 API） |
+| 节点尺寸 | `px(12)` / `percent(100)` | `Val::Px(12.0)` |
+| 子实体 | `children![...]` 宏 / `ChildOf(parent)` | `push_children`（已移除） |
+| 阴影 | `shadow_maps_enabled` | `shadows_enabled` |
+
+**BSN（`bsn!` 宏）**：0.20 已有，`usage/cooldown.rs` 与 `scene/bsn.rs` 在用。
+它把 UI 写成声明式文本，确实清爽，但：
+1. 0.20 刚做完语法大改（`@` 前缀、`--` 分隔），**下一个版本还会动**；
+2. 本项目 UI 是**数据驱动**的（卡面文字随配置变），BSN 擅长的是静态结构；
+3. 引入它意味着全仓 UI 两种写法并存。
+
+**结论：暂不引入。** 等 0.22 之后语法稳定、且我们有大量静态面板要写时再评估。
+这一条要写进决策记录，避免下次有人看到示例就想换。
+
+## 6. 本项目的对照表
+
+### 6.1 已经地道的（不用再改）
+
+| 位置 | 为什么对 |
+|---|---|
+| `main.rs` 的 20 个 `Plugin` | 官方 `plugin.rs` 的形态：一个插件 = 一组组件+资源+系统，边界清楚 |
+| `AppState` + `TurnPhase`（`SubStates`） | `state_states.rs` + `sub_states.rs` 的标准用法 |
+| `SimSet::{Derive, Input, Equip}` + `configure_sets` | `ecs_guide.rs` 的 `MySystems` 同款，且注释解释了"为什么必须成集" |
+| `PlayRequest` 等 5 个 `Message` | 0.20 的 `Message`/`Event` 二分，选对了 |
+| `On<PointerClick>` 处理棋盘点击 | `delayed_commands.rs` / `entity_disabling.rs` 同款，picking 事件走观察者 |
+| `ChildOf` 建神像部件 | 官方 `hierarchy.rs` 的标准关系组件 |
+| `PostUpdate` 做投影 | `Main` 调度顺序的正确利用 |
+| 没有 `&mut World` 独占系统 | 并行度没被自己掐死 |
+
+### 6.2 还差一口气的（按收益排序）
+
+| # | 现状 | 官方对应 | 收益 | 成本 |
+|---|---|---|---|---|
+| 1 | `Shop.offers: Vec<Option<Card>>` 是真源，`fill_shop` 整排重建 | `cooldown.rs` 的组件即状态 | 消掉"买一张牌重铺一排"与 picking 连击丢失 | 35 处，最小 |
+| 2 | `Hand.slots` 投影 + `card_view.rs` | 同上 | 可整个删掉一个模块 | 113 处 |
+| 3 | `Toast::show/warn/awake`（72 处） | `message.rs` 的 Message+消费系统 | `&mut` 权限收敛，可测 | 72 处 |
+| 4 | `Roster.gods: Vec<GodEntry>` + `GodRoot{id}` | `relationships.rs` 的 `#[relationship]` | 消掉手写反向索引 | 191 处，最大 |
+| 5 | `Changed<` 全仓 1 处 | `change_detection.rs` | HUD/血条/布局不再每帧重写 | 逐处 |
+| 6 | `Single<` 全仓 1 处 | `fallible_params.rs` | 唯一实体不再 `unwrap` | 逐处 |
+| 7 | 无 `#[require]` | `breakout.rs` 的 `#[require(Sprite, Transform, Collider)]` | spawn 点不必写全套组件 | 新增代码开始用 |
+| 8 | 无自定义关系 | `relationships.rs` | 新增引用不再加 `id: usize` | 新增代码开始用 |
+
+第 1–4 项是 `docs/32 §9` 已列的欠账，本篇只是补上「官方依据」。
+第 5–8 项是**新发现**的、成本低但收益明确的。
+
+### 6.3 明确不该照抄的
+
+| 官方做法 | 为什么不抄 |
+|---|---|
+| `bsn!` 宏 | 语法仍在变；本项目 UI 是数据驱动的 |
+| `Observer::new` + `watch_entity` 复用 | 官方自己说"重复观察者开销很低"，1000 个实体才值得；本项目同屏几十个 |
+| `Feathers` 组件库 | 面向编辑器，视觉风格与项目不符 |
+| `alien_cake_addict` 的单体 `Game` 资源 | 它是 400 行的教学示例；本项目已有分层，别把东西往一个大 Resource 里塞 |
+| `ecs_guide` 的 `exclusive_player_system` | 独占系统只为演示；生产代码用 `Commands` |
+
+## 7. 写代码前的 12 问
+
+按顺序问，任何一条答不上来就先别写：
+
+1. 这个数据会被**单独操作**吗？会 → 实体。
+2. 它需要**身份**（被引用、被点击、被销毁）吗？需要 → 实体。
+3. 它住在 Resource 的 `Vec` 里吗？是 → 元素有身份吗？有 → 搬进 World。
+4. 这个 `impl` 里有 `&mut self` 吗？有 → 它应该是系统。
+5. 这个函数参数里有 `&mut` 吗？有 → 能不能换成 `Entity` + `Commands`？
+6. 状态迁移是"改字段"还是"增删组件"？改字段 → 想想 `insert/remove`。
+7. 这个 UI 是**重建**还是**同步**？重建 → 能不能 `Changed<T>` 或 `On<Add<T>>`？
+8. 这个系统需要**每帧跑**吗？不需要 → `run_if`。
+9. 它和别的系统有**顺序依赖**吗？有 → `chain` 或 `SystemSet`，别靠运气。
+10. 它是"广播给多人"还是"触发一个回调"？广播 → `Message`；回调 → `Event` + `On`。
+11. 这个实体是**唯一**的吗？是 → `Single`，别 `unwrap`。
+12. 它需要**必然伴随**哪些组件？需要 → `#[require]`，别在每个 spawn 点重复。
+
+## 8. 一句话结论
+
+官方示例里没有一行代码是"为了用 ECS 而用 ECS"。
+它们只是在回答三个问题：**状态放哪、谁有权改、改完谁知道。**
+
+- 状态放哪 → 有身份就进 World，没身份才留 Resource；
+- 谁有权改 → 写进系统签名，让调度器管；
+- 改完谁知道 → `Changed<T>`（轮询）或 `On<E>`（推送），不用手写指纹。
+
+本项目离这三条还差四处（`Shop` / `Hand` / `Toast` / `Roster`），
+但骨架已经对了——`SimSet`、`States`、`Message`、`On<PointerClick>` 都是官方同款。
+剩下的不是"会不会 ECS"，是**肯不肯把真源交出去**。
+
+---
+
+## 附：源码副本
+
+`.bevy-examples/` 下 54 个文件，按 `目录_文件名.rs` 命名（`showcase_breakout.rs` 等）。
+它们是**只读参考**，不参与构建；`.gitignore` 已排除。要复查某条结论，直接读对应文件。
