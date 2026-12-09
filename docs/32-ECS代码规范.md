@@ -165,6 +165,65 @@ phase_of(session, roster, id) -> Prepare | War | Died
 - 纯标记不加 `Component` 后缀（Bevy 生态惯例）；
 - 组件里不放 `Handle` 以外的资源句柄；需要配置就存键，不存快照。
 
+### 4.5 `#[require]`：把"必然伴随"写进类型
+
+`spawn_god` 现在是手写四件套：
+
+```rust
+commands.spawn((
+    GodRoot { id: god.id },
+    WornGearVisual::default(),
+    Transform::from_translation(base).with_scale(Vec3::splat(GOD_BASE_SCALE)),
+    Visibility::default(),
+))
+```
+
+规范写法是把"离不开"的三件挂到类型上：
+
+```rust
+#[derive(Component)]
+#[require(WornGearVisual, Transform, Visibility)]
+pub struct GodRoot {
+    pub id: usize,
+}
+```
+
+**判据**：这个组件**离开**那几个组件还有意义吗？没有 → `#[require]`。
+（`GodRoot` 没有 `Transform` 就是一团画在原点、不可见的空气。）
+
+三条边界：
+
+1. `#[require]` 只提供 `Default` 值。**有初值的仍要显式传**——`Transform` 依然要写
+   `from_translation(base)`，否则神会站在原点。显式传入覆盖 require 的默认值，不冲突。
+2. `#[require]` 是**递归**的：A require B、B require C，spawn A 会带 C。
+   别拿它做"业务依赖"（`HeroFace` require `CardBorder`），那会让"挂什么组件"失去表达力。
+3. 漏写的后果是**静默的**：`spawn_god` 忘了 `WornGearVisual`，新上阵的神就是裸的，
+   日志里一个字都没有。这正是 `#[require]` 存在的理由——把这条从"记得写"变成"写不出来"。
+
+### 4.6 `#[component(immutable)]`：只增删、不原地改
+
+```rust
+#[derive(Component)]
+#[component(immutable)]
+pub struct GodId(u32);
+```
+
+一旦插入就只能读、只能删、只能整体替换（`take::<T>()` 改完再 `insert`）。
+`Query<&mut GodId>` **编译不过**——这不是限制，是编译器替你把"谁改了身份"这条约束执行了。
+
+官方 `examples/ecs/immutable_components.rs` 的用法值得抄：不可变 + `on_insert`/`on_discard`
+钩子，可以**完整捕获**所有变更，于是能安全维护一张 `Name → Entity` 的外部索引：
+
+```rust
+#[component(immutable, on_insert = on_insert_name, on_discard = on_discard_name)]
+pub struct Name(pub &'static str);
+```
+
+**判据**：这个字段一旦定下就不该被原地改吗？（稳定 id、模板引用、所属阵营）
+**代价**：改一次要 `take` + `insert`，且钩子里拿不到 `&mut`（只能 `DeferredWorld`）。
+**现状**：本项目 0 处。`GodRoot{id}`、`CardRoot` 的模板引用是候选，但只有在
+"确实有人原地改 id"成为问题时才值得动——现在没有，先记规矩，不急着改。
+
 ---
 
 ## 5. 装配规范
@@ -262,6 +321,92 @@ app.add_systems(Update, (sync_god_lifecycle, march, animate_deaths).chain())
 
 只在状态真的变化时打。每帧打会把日志淹掉——上一轮刚修过这个毛病。
 
+### 6.4 顺序集中声明，不在各处织网
+
+`chain()` 只适合**两三个系统**的局部约束。一旦有"派生 → 消费"这种跨文件语义，
+就该立 `SystemSet`，并且**顺序只在一个地方声明**。
+
+本项目已经做了一半，`systems/state.rs` 就是范本：
+
+```rust
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SimSet {
+    Derive,   // 从配置 / 棋手 / 等级派生：人口、刷新价、每波香火
+    Input,    // 读玩家输入，消费 Derive 的结果
+    ...
+}
+// 顺序只在这一处声明，各系统只负责 in_set
+.configure_sets(Update, (SimSet::Derive, SimSet::Input).chain())
+```
+
+要补的是棋盘域：`sync_god_lifecycle → march → animate_deaths` 现在靠
+`systems/lifecycle.rs:416` 的一处 `chain()` 兜着，一旦有第三个文件要插进来就说不清了。
+照 `SimSet` 的样式立一个 `BoardSet::{Derive, Animate, Present}` 即可。
+
+**判据**：跨文件的两个系统有先后要求吗？有 → `SystemSet`，顺序写在插件装配处。
+**反模式**：A 文件 `.after(B)`、B 文件 `.after(C)`、C 文件 `.before(A)`——三处各写一半，
+最后谁也说不清真实顺序。**同一对系统只允许在一处声明顺序。**
+
+`chain()` 与 `in_set()` 的分工：局部（同一函数注册的相邻系统）用 `chain`；
+跨模块用 `SystemSet`。两者可以叠加，但不要用 `chain` 去连不同插件的系统。
+
+### 6.5 唯一实体用 `Single`，不要 `unwrap`
+
+```rust
+// 反模式：函数体里自己断言唯一
+fn update_hud(hud: Query<&mut Text, With<HudRoot>>) {
+    let Ok(mut text) = hud.single() else { return };
+    ...
+}
+
+// 正解：把"恰好一个"写进签名
+fn update_hud(mut hud: Single<&mut Text, With<HudRoot>>) { ... }
+```
+
+区别不只是好看：`Single` 在**系统参数解析阶段**就过滤，不满足时系统整体跳过（不执行、
+不占调度）；`Query + single()` 是进了函数才失败。前者是类型约束，后者是运行时检查。
+
+| 语义 | 写法 |
+|---|---|
+| 恰好一个 | `Single<D, F>` |
+| 零或一个 | `Option<Single<D, F>>` |
+| 至少一个 | `Populated<D, F>` |
+| 确实要遍历 | `Query<D, F>` |
+
+**已核实的坑（本项目踩过）**：同一个系统里写两个 `Single<&mut Text>` 会触发 **B0001**——
+Bevy 无法证明两个查询不指向同一实体。修法不是加 `ParamSet`，而是**用一个判别组件合成一条查询**
+（`ui/intro.rs` 的 `IntroText::{Body, Hint}`、`hud::PanelText` 都是这个办法）。
+运行期 panic 的报表里只有 `query state 216`，看不出是哪两个参数，所以这条要在写的时候就避开。
+
+### 6.6 失败分级：`-> Result`，不 `unwrap` 也不 `panic!`
+
+```rust
+fn setup(mut commands: Commands, assets: Res<AssetServer>) -> Result {
+    let font = assets.load("fonts/x.ttf");   // 同步加载，失败要能上报
+    commands.spawn((Text::new("…"), TextFont { font, ..default() }));
+    Ok(())
+}
+```
+
+可失败系统与普通系统注册方式完全相同，区别只在返回 `Result`（`BevyError`）：
+
+```rust
+app.set_error_handler(warn);                          // 全局：降级成日志
+// 单点：改严重度
+world.get_resource::<R>().ok_or("未初始化").with_severity(Severity::Warning)?;
+// 按错误类型分档
+.map_severity(|e| match e { E::Benign => Severity::Debug, E::Fatal => Severity::Error })?;
+// 命令里的失败
+commands.queue_handled(|world: &mut World| -> Result { … }, |err, ctx| error!("{err}, {ctx}"));
+```
+
+**判据**：这个失败该中断整个应用，还是该记一笔继续跑？
+表现层（缺字体、缺贴图、找不到实体）一律不该中断——玩家看到的是"点了没反应"，
+而不是崩溃报表，后者至少还告诉你出了什么事。
+
+**注意**：默认严重度是 `Severity::Panic`。不改 `set_error_handler` 的话，
+`-> Result` 与 `unwrap` 在行为上没有区别，只是写法更干净。
+
 ---
 
 ## 7. UI 与 Delegates
@@ -284,6 +429,52 @@ app.add_systems(Update, (sync_god_lifecycle, march, animate_deaths).chain())
 
 `TOG_AUTOPLAY` 与真人操作必须走同一条路径。按键处理塞回业务模块，
 就会出现只在一条路径上复现的 bug。
+
+### 7.4 `Interaction` 已废弃：0.20 的 UI 交互是 `bevy_ui_widgets`
+
+这一条是版本事实，不是偏好。`bevy_ui` 里的旧 `Interaction` 枚举在 0.20 已经改名为
+`DeprecatedInteraction`（`bevy_ui/src/focus.rs`，源码注释写着 "Should be removed after 0.20
+is released"），只是留了个 `pub type Interaction = DeprecatedInteraction` 的别名兜住老代码。
+**新代码不要再写 `Interaction`。**
+
+0.20 的替代品是 `bevy_ui_widgets`（`DefaultPlugins` 已包含），它提供的是**只有行为、没有样式**
+的部件：
+
+| 类型 | 作用 |
+|---|---|
+| `Button` | 无样式按钮，自己跟踪按下态、自己判定点击 |
+| `Activate` | 点击完成时触发的事件，用 `On<Activate>` 接 |
+| `Pressed` | 按住期间存在的标记组件 |
+| `Hovered`（`bevy::picking::hover`） | 悬停态，由 picking 后端维护 |
+| `InteractionDisabled` | 禁用：插入后不再触发 `Activate` |
+| `ActivateOnPress` | 按下即触发（菜单类按钮） |
+| `TabIndex` / `TabGroup` | 键盘可达性，配 `TabNavigationPlugin` |
+| `AutoDirectionalNavigation` | 方向键导航，按屏幕位置自动算 |
+
+```rust
+use bevy::ui_widgets::{observe, Activate, Button};
+
+commands.spawn((
+    Button,
+    Hovered::default(),
+    Node { width: px(150), height: px(65), ..default() },
+    BackgroundColor(NORMAL),
+    children![(Text::new("确定"), TextFont { font_size: FontSize::Px(24.0), ..default() })],
+    observe(|_activate: On<Activate>| { /* 发请求，不写规则数据 */ }),
+));
+```
+
+**本项目的取舍**：`tog-game` 的卡牌、格子、商店格子全部走 picking + 自绘，
+不用 `Button`——因为它们的视觉与命中区都不是标准矩形按钮，用 `Button` 反而要拆掉它的默认行为。
+**但设置页、菜单页这类标准按钮应当用 `Button` + `Activate`**，理由有三：
+
+1. 键盘可达性与无障碍（`TabIndex`、`AccessibilityNode`）是框架送的，自己写要写几百行；
+2. 禁用态有统一语义（`InteractionDisabled`），不必每个面板自己存一个 `enabled: bool`；
+3. 按下/悬停/禁用三态由组件表达，`On<Insert<Hovered>>` 之类观察者直接可用，
+   不用每帧重算三态。
+
+判断标准：**这个控件的行为能一句话说完（"点了触发一次"）吗？** 能 → `Button`；
+不能（卡牌要拖、要连击、要按下去时算落点）→ picking + 自绘。
 
 ---
 
@@ -351,15 +542,72 @@ pub(crate) use ui::{cards, hud, inspect, …};
 6. **`Table` / `CardWorld` / `CardNodes` 这些 SystemParam 包**：
    `params.rs` 只放跨域共享的；单域用的应该留在域文件里。
 
+以下四项是第二轮精读（`docs/35 §7`）后新量出来的，与上面的"真源迁移"不同——
+它们不改数据归属，只改**表达方式**，成本低、风险小，但收益是"调度器能看见意图"。
+
+7. **`Changed<` 全仓只有个位数**（上万行代码）。后果：HUD、血条、单位面板、
+   棋盘等级发光都在每帧全量重写，值多半没变。这是 `docs/33 判据 9` 的直接反面。
+   先做三处最热的：`hud` / `unit_plate` / `board_view::apply_level_visuals`。
+
+8. **`#[require]` 全仓 0 处**。`spawn_god` 手写四件套；`CardRoot` 在 `ui/cards.rs`
+   四个 spawn 点（1522 / 1789 / 2099 / 2191）各写一遍 `Pickable::default()`。
+   挂到类型上之后，新 spawn 点想漏也漏不掉（§4.5）。
+
+9. **`Single<` 全仓 0 处，`.single()` 7 处**（已全部是 `let Ok(..) else`，没有 `unwrap`，
+   这点是干净的）。逐步把"确实唯一"的换成 `Single`，收益是把运行时判断提到参数解析（§6.5）。
+   **不要顺手全改**：`Single` 不满足时系统静默跳过，而 `let Ok else` 的 `return` 至少还能打日志。
+
+10. **`#[component(immutable)]` 与自定义关系全仓 0 处**。不是缺陷，是"还没到那一步"。
+    记在这里是为了让新代码知道有这两样工具，而不是每次都手写 `id: usize` + `Vec`。
+
+### 整改路线：从"合规"到"最佳实践"
+
+按"改完能验证、坏了能回滚"排序，每批单独提交：
+
+| 批 | 内容 | 验收 |
+|---|---|---|
+| 一 | `#[require]` 落到 `GodRoot` / `CardRoot`（§4.5） | 514 测试全绿；实机 25s 无裸模 |
+| 二 | `Changed<T>` 驱动 HUD / 单位面板（§9-7） | 同局截图对比 + 日志条数下降 |
+| 三 | `SystemSet` 替掉散落的 `chain`（§6.4） | 顺序声明只剩装配处一处 |
+| 四 | `Shop.offers` 实体化（§9-2，最大一处） | 与手牌同构，`fill_shop` 删除 |
+| 五 | `Roster.gods` 实体化（§9-1，191 处） | `GodRoot{id}` 退化为关系组件 |
+
+前四批都不动真源，**第五批才是真正的所有权迁移**。别把第五批和前面混在一次提交里。
+
 ---
 
 ## 10. 新代码检查清单
 
+**类型与归属**
+
 - [ ] 这个类型是"身份 / 状态 / 过程"里的哪一类？放对文件了吗？
 - [ ] 组件里有行为吗？有就搬到系统。
+- [ ] 这个组件离开某几个组件还有意义吗？没有 → `#[require]`。
+- [ ] 这个字段一旦定下就不该原地改吗？是 → `#[component(immutable)]`。
+
+**写者与顺序**
+
 - [ ] 这个字段有几个写者？超过一个就停下，先定唯一写者。
-- [ ] 状态是不是从规则层派生的？自己记的那份会不会和规则层不一致？
 - [ ] 系统顺序是约束还是巧合？`chain()` / `in_set()` 写出来了吗？
-- [ ] 新入口是否复用了既有请求路径，还是又写了一套规则？
+- [ ] 跨文件的顺序是不是只在装配处声明了一次？（三处各写一半 = 谁也说不清）
+- [ ] 状态是不是从规则层派生的？自己记的那份会不会和规则层不一致？
+
+**查询形态**
+
+- [ ] 这个实体确实唯一吗？唯一 → `Single`，别在函数体里 `single()` + `return`。
+- [ ] 同一系统里有两个 `Single<&mut T>` 吗？→ B0001，用判别组件合成一条查询。
+- [ ] 这段逻辑每帧都跑吗？不需要 → `run_if(any_with_component::<T>)` 掐掉空转。
+- [ ] 数据变了才需要动吗？需要 → `Changed<T>`，别每帧全量写。
+
+**失败与可观测**
+
+- [ ] 失败该中断还是该记一笔？表现层一律 `-> Result` + `set_error_handler`，不 `unwrap`。
 - [ ] 这个行为有可 grep 的验收面吗？半秒内结束的动画尤其需要。
+- [ ] 只在状态真的变化时打日志吗？（每帧打会淹掉日志）
+
+**入口与过渡**
+
+- [ ] 新入口是否复用了既有请求路径，还是又写了一套规则？
+- [ ] 控件能一句话说完行为（"点了触发一次"）吗？能 → `bevy_ui_widgets::Button`，
+      不能 → picking + 自绘（§7.4）。
 - [ ] 旧路径别名还需要吗？新代码有没有又写了旧路径？

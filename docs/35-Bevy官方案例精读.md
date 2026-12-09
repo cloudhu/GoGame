@@ -509,7 +509,151 @@ commands.spawn((Transform::from_xyz(i as f32, height - 0.2, j as f32), WorldAsse
 
 ---
 
+## 9. 第二轮：性能与调试组（补读 10 个）
+
+第一轮读的是"怎么组织数据"，第二轮补的是"怎么让调度器和工具看见你的代码"。
+十个示例全在 `examples/ecs/`，官网页面**一个都没列**（见 §0 的说明）。
+
+### 9.1 `contiguous_iter`：把查询变成切片（`ecs/contiguous_query.rs`）
+
+```rust
+for (mut health, decay) in query.contiguous_iter_mut().unwrap() {
+    // 同一 table 的组件在内存里连续，这里拿到的是切片
+    assert!(health.len() == decay.len());
+    for (h, d) in health.iter_mut().zip(decay) { h.0 *= d.0; }
+}
+```
+
+返回 `Option`，两种情况为 `None`：查询不是 dense（跨 archetype 迭代），
+或过滤器不是 archetypal。切片可交给 SIMD 或第三方数值库。
+还可以 `bypass_change_detection()` 跳过变更标记——**只在确实没人监听 `Changed` 时用**。
+
+### 9.2 `par_iter_mut`：并行遍历，但官方自己劝你别急（`ecs/parallel_query.rs`）
+
+```rust
+sprites.par_iter_mut()
+    .batching_strategy(BatchingStrategy::fixed(32))   // 批太小则调度开销吃掉收益
+    .for_each(|(transform, velocity)| { ... });
+```
+
+官方注释原话：**128 个元素的加法用并行不会更快**。这条写进文档是为了记住
+"它在哪、什么时候才轮到它"，不是为了用。
+
+### 9.3 `Query::single()` 返回 `Result`，不是 `Option`（`ecs/parallel_query.rs`、`ecs/extraction.rs`）
+
+```rust
+let Ok(window) = windows.single() else { return };   // 0.20 是 Result
+let a = opt_single.map(Single::into_inner);          // Option<Single<D,F>> 解包
+```
+
+`Single<D,F>` 与 `Query + single()` 的区别见 `docs/33 判据 7`。
+
+### 9.4 `#[derive(SystemParam)]`：把一组长参数收成一个（`ecs/system_param.rs`）
+
+```rust
+#[derive(SystemParam)]
+struct PlayerCounter<'w, 's> {
+    players: Query<'w, 's, &'static Player>,
+    count: ResMut<'w, PlayerCount>,
+}
+fn count_players(mut counter: PlayerCounter) { counter.count.0 = counter.players.iter().len(); }
+```
+
+**注意**：这解决的是"签名太长"，不是"权限太宽"。`SystemParam` 里的 `ResMut` 照样是全局可写，
+拿它当"减少参数个数"的工具可以，拿它当"封装"就会把权限声明重新藏起来。
+本项目的 `params.rs`（`Table` / `CardWorld` / `CardNodes`）用的就是这一招。
+
+### 9.5 可失败系统：`-> Result` 与严重度分档（`ecs/error_handling.rs`）
+
+```rust
+app.set_error_handler(warn);                    // 全局兜底：panic → warn
+
+fn setup(..) -> Result {                       // 与普通系统注册方式相同
+    let mesh = Sphere::new(1.0).mesh().ico(7)?;   // 用 ? 传播
+    Ok(())
+}
+
+fn failing_system(world: &mut World) -> Result {
+    world.get_resource::<R>()
+        .ok_or("未初始化")
+        .with_severity(Severity::Warning)?;       // 单点降级
+    Ok(())
+}
+```
+
+- 严重度：`Severity::{Panic, Error, Warning, Info, Debug, Trace}`，默认 `Panic`；
+- `map_severity(|e| ...)` 按错误类型分档；
+- `commands.queue_handled(closure, handler)` 给单条命令配处理器；
+- `.pipe(|result: In<Result>| ...)` 单独接管某个系统的结果；
+- **观察者也可以返回 `Result`**，失败同样走全局处理器。
+
+**关键事实**：不调 `set_error_handler` 时，`-> Result` 与 `unwrap` 行为相同。
+本项目 6 处 `-> Result` + 0 处 `set_error_handler`，等于白写（`docs/33 判据 8`）。
+
+### 9.6 不可变组件：用钩子完整捕获变更（`ecs/immutable_components.rs`）
+
+```rust
+#[derive(Component)]
+#[component(immutable, on_insert = on_insert_name, on_discard = on_discard_name)]
+pub struct Name(pub &'static str);
+```
+
+因为不可变，**所有**改动都必须经过 insert/remove，于是两个钩子就能维护一张
+`Name → Entity` 索引而不漏。这是钩子唯一被官方鼓励的用法：
+**维护外部索引**（见 `docs/35 §2.4`）。
+
+### 9.7 逐系统单步：`Stepping`（`ecs/system_stepping.rs`）
+
+```rust
+app.insert_resource(Stepping::new());
+// 运行期
+stepping.enable();          // 开启步进
+stepping.step_frame();      // 下一帧只跑一个系统
+stepping.continue_frame();  // 下一帧全跑
+```
+
+专治"到底是哪个系统把它改坏的"。比加一堆 `info!` 快得多。
+
+### 9.8 自定义执行器（`ecs/custom_executor.rs`）
+
+实现 `SystemExecutor`（`init` / `run` / `set_apply_final_deferred`），
+然后 `schedule.set_executor(CustomExecutor)`。`run` 里要 `unsafe { schedule.systems_mut() }`。
+**知道存在即可**，本项目不需要。
+
+### 9.9 渲染抽取（`ecs/extraction.rs`）
+
+```rust
+#[derive(Component, Clone, ExtractComponent)]
+#[extract_app(RenderApp)]                 // 0.20：指定抽取到哪个子 App
+struct A(f32);
+
+#[derive(Component, Clone)]
+#[require(SyncToRenderWorld)]             // 主世界实体 ↔ 渲染世界实体
+struct B(f32);
+
+fn extract(b: Extract<Query<(RenderEntity, &B)>>, mut cmds: Commands) { ... }
+```
+
+三段式：主世界数据 → `ExtractSchedule` 里 `Extract<Query<..>>` 读出 → 写进渲染世界。
+只做 2D 表现的项目读一遍知道结构就够，真写自定义材质时再回来。
+
+### 9.10 这一组的总结论
+
+前七组模式回答"数据该放哪"，这一组回答**"你的代码能不能被看见"**：
+
+- 能被调度器看见 → 有 `run_if`、有 `SystemSet`、有 `Changed<T>`；
+- 能被工具看见 → 有 `Stepping`、有 `Severity` 分档、有可 grep 的日志；
+- 能被编译器看见 → 有 `Single`、有 `#[require]`、有 `immutable`。
+
+三条都做到，才叫"地道"。只做到第一条，是"能跑"。
+
+---
+
 ## 附：源码副本
 
-`.bevy-examples/` 下 54 个文件，按 `目录_文件名.rs` 命名（`showcase_breakout.rs` 等）。
-它们是**只读参考**，不参与构建；`.gitignore` 已排除。要复查某条结论，直接读对应文件。
+`.bevy-examples/` 下 106 个文件（第一轮 54、第二轮 52），按 `目录_文件名.rs` 命名
+（`showcase_breakout.rs`、`ecs_contiguous_query.rs` 等）。它们是**只读参考**，
+不参与构建；`.gitignore` 已排除。要复查某条结论，直接读对应文件。
+
+对照口径：官网 `bevy.org/examples/` 列 **289** 个案例，`v0.20.1` 的 `Cargo.toml` 注册
+**438** 个，其中 149 个官网没列（含 30 个 `ecs/`）。**要读全，必须去 GitHub 拉源码。**

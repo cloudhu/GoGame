@@ -15,7 +15,12 @@
 
 前者是对象容器，后者是实体集合。这一条决定了后面所有写法。
 
-## 1. 从官方三案例提炼的五条判据
+## 1. 九条判据（两轮精读）
+
+第一轮读了 `ecs/` 与 `showcase/` 的核心示例，立下前五条——它们管的是**数据归谁**。
+第二轮补读了 `ecs/` 的性能与调试组（`contiguous_query` / `parallel_query` / `system_param` /
+`system_stepping` / `error_handling` / `immutable_components`），立下后四条——它们管的是
+**代码能不能被调度器和工具看见**。
 
 | # | 判据 | 反例（OOP） | 正例（ECS） |
 |---|---|---|---|
@@ -24,6 +29,10 @@
 | 3 | **跨系统传身份，不传引用** | `fn buy(shop: &mut Shop, hand: &mut Hand, ...)` | `fn buy_offer(offer: Entity, commands: Commands, ...)` |
 | 4 | **状态迁移 = 增删组件** | `hand.take(slot); shop.offers[i] = None;` | `entity.remove::<InShop>().insert(InHand)` |
 | 5 | **变化用 `Changed<T>` 检测** | 字符串指纹 `hand.signature() != sig` | `Query<&SlotIndex, Changed<SlotIndex>>` |
+| 6 | **生命周期即回调** | 每帧扫一遍"谁还没建 UI" | `On<Add<HeroFace>>` 一挂上就建 |
+| 7 | **唯一即类型** | `q.single().unwrap()` | `Single<&mut Text, With<HudRoot>>` |
+| 8 | **失败要分级** | `unwrap()` / `panic!` | `-> Result` + `set_error_handler(warn)` |
+| 9 | **查询形态即性能** | 每帧全量遍历 + 全量写 | `run_if` + `Changed<T>` + `par_iter_mut` |
 
 下面逐条用**本项目的真实代码**对照。
 
@@ -194,6 +203,133 @@ fn sync_hand_layout(
 
 `Changed<SlotIndex>` 由 Bevy 在写入时自动打标，不需要序列化、不需要存指纹、不会误判。
 
+### 判据 6：生命周期即回调
+
+「这张牌刚变成英雄牌」和「这张牌是英雄牌」是两件事。前者是**事件**，后者是**状态**。
+把前者写成"每帧扫一遍 `Query<&HeroFace, Added<HeroFace>>`"，就多了一次全表扫描；
+写成观察者，则是挂上那一刻就回调，且**系统跑不跑都不影响**（比如暂停时不跑 Update）。
+
+```rust
+// ui/cards.rs（第三批已落地）
+app.add_observer(on_hero_face_added)   // On<Add<HeroFace>>
+   .add_observer(on_gear_face_added)
+   .add_observer(on_effect_face_added)
+   .add_observer(on_trick_face_added);
+```
+
+于是 `spawn` 点不再知道版式：它只挂 `HeroFace`，卡面由观察者建。
+
+**`Added<T>` 与 `On<Add<T>>` 怎么选**：
+
+| | `Added<T>`（查询过滤器） | `On<Add<T>>`（观察者） |
+|---|---|---|
+| 时机 | 系统运行时扫描 | 插入那一刻立即 |
+| 能带其他条件吗 | 能（`With` / `Without` / `Changed` 叠加） | 只能 `run_if` 粗过滤 |
+| 系统不跑时 | 错过（`Added` 只保留一帧） | 照样触发 |
+| 适合 | "本帧新出现的，和其他条件一起筛" | "一挂上就该发生，与调度无关" |
+
+**判据**：这件事是"某件事发生了"还是"现在处于什么状态"？前者 → 观察者；后者 → 查询。
+**反模式**：`Query<Entity, (With<CardRoot>, Without<CardUi>)>` 每帧找"还没建卡面的"。
+它就是 `On<Add<CardRoot>>` 的手写版，慢、且会漏（建到一半崩溃的实体永远留在集合里）。
+**还缺的对偶**：`On<Remove<T>>`。现在 UI 靠 `despawn` 级联清理，一旦有"不 despawn 但要收尾"
+的场景（比如把牌从手牌移回牌库、实体复用），就必须补 Remove 那一端。
+
+### 判据 7：唯一即类型
+
+```rust
+// 运行时断言：进了函数才知道不满足
+fn update_hud(hud: Query<&mut Text, With<HudRoot>>) {
+    let Ok(mut text) = hud.single() else { return };
+}
+
+// 类型约束：参数解析阶段就过滤
+fn update_hud(mut hud: Single<&mut Text, With<HudRoot>>) { ... }
+```
+
+`Single` 的价值不在省几行，而在**它出现在签名里**：读函数头就知道"这个系统要求唯一"，
+而 `Query` 的签名说"可能有很多个，我在函数体里自己处理"。
+
+**已踩过的坑**：同一系统写两个 `Single<&mut Text>` 会触发 **B0001**——
+Bevy 无法证明两个查询不指向同一实体（`ui/intro.rs:157` 的注释记着这件事）。
+修法不是 `ParamSet`，而是**用一个判别组件把两段文字合成一条查询**
+（`IntroText::{Body, Hint}`、`hud::PanelText` 都是这个办法）。
+运行期 panic 只报 `query state 216`，看不出是哪两个参数，所以这条要在写的时候就避开。
+
+**现状**：`.single()` 7 处，全部是 `let Ok(..) else`（`unwrap` 0 处，这点是干净的）；
+`Single<` 真实用量 **0**——全仓唯一一次出现是 `ui/intro.rs` 的注释，在讲 B0001 的坑。
+不要一次全改：`Single` 不满足时**系统静默跳过**，而 `let Ok else { return }` 至少还能打一行日志。
+先改那些"不满足本来就是异常"的（HUD 根、相机、棋盘根）。
+
+### 判据 8：失败要分级
+
+```rust
+fn setup(mut commands: Commands, assets: Res<AssetServer>) -> Result {
+    let font = assets.load("fonts/x.ttf");
+    commands.spawn((Text::new("…"), TextFont { font, ..default() }));
+    Ok(())                       // 失败交给 Bevy 的错误处理
+}
+```
+
+**本项目现在有一个半成品**：已经有 6 处 `-> Result`，但 `set_error_handler` **一处都没有**。
+默认严重度是 `Severity::Panic`，所以这 6 处和 `unwrap()` 行为完全一样——
+只是写法更体面。**这是全套里最便宜的一改**：
+
+```rust
+App::new()
+    .set_error_handler(warn)     // 一行。表现层缺字体、缺贴图不该中断整个游戏
+    .add_plugins(DefaultPlugins)
+```
+
+分档工具：
+
+```rust
+.ok_or("资源未初始化").with_severity(Severity::Warning)?;          // 单点降级
+.map_severity(|e| match e { Benign => Severity::Debug, Fatal => Severity::Error })?;  // 按类型分档
+commands.queue_handled(|w: &mut World| -> Result { … }, |err, ctx| error!("{err}, {ctx}"));  // 命令内
+```
+
+**判据**：这个失败该中断整个应用，还是该记一笔继续跑？
+玩家看到"点了没反应"时，日志里至少得有一行；否则你连"出过事"都不知道。
+
+### 判据 9：查询形态即性能
+
+性能有三个档，**顺序不能颠倒**：
+
+| 档 | 手段 | 什么时候用 | 本项目用量 |
+|---|---|---|---|
+| 1. 不跑 | `run_if(any_with_component::<T>)` / `resource_changed::<R>` | 没有匹配实体 / 资源没变 | 13 处 |
+| 2. 少跑 | `Changed<T>` / `Added<T>` | 只有变了的才需要重算 | `Changed` **1** 处、`Added` 3 处 |
+| 3. 跑得快 | `par_iter_mut()` / `contiguous_iter()` | 上万实体 + 计算量足够大 | **0** 处 |
+
+**先量再改**。第 3 档是最后手段，官方示例自己都写着警告：
+
+> This example is only for demonstrative purposes. Using a `ParallelIterator` for an inexpensive
+> operation like addition on only 128 elements will not typically be faster than just using a normal `Iterator`.
+> —— `examples/ecs/parallel_query.rs`
+
+本项目的实体量级是"棋盘几十 + 手牌几张"，**第 3 档永远用不上**。
+真正缺的是第 2 档：`Changed<` 全仓 1 处，意味着 HUD、单位面板、血条、等级发光
+大概率在每帧全量重写——写进去的值九成没变，但 `Changed` 标记全被打上了，
+下游的同步系统于是每帧都跑。这是一条会自己繁殖的债。
+
+```rust
+// 第 2 档的写法：值没变就不算改
+transform.set_if_neq(new_transform);        // 要求 PartialEq
+node.left = px(x);                          // 或者外面套 Changed<SlotIndex>
+```
+
+**调试第 3 档之前，先学会第 0 档**：`Stepping`。插一个资源就能逐系统单步，
+专治"到底是哪个系统把它改坏的"：
+
+```rust
+app.insert_resource(Stepping::new());
+// 运行期：stepping.enable() / step_frame() / continue_frame()
+// 见 examples/ecs/system_stepping.rs
+```
+
+**判据**：这段逻辑的瓶颈是**算法**还是**遍历方式**？先回答这个，再决定加不加并行。
+答不上来就去量（`Stepping` + 计时），不要凭直觉上 `par_iter`。
+
 ## 2. 本项目最严重的三处 OOP 残留
 
 按危害排序，不是按行数。
@@ -277,6 +413,10 @@ pub struct Shop {
 - [ ] 这段逻辑需要知道"谁有权改"吗？需要 → 写成系统，让签名声明权限。
 - [ ] 这个 UI 是"重建"还是"同步"？重建 → 想想能不能 `Changed<T>`。
 - [ ] 这个集合住在 Resource 里吗？住 → 元素有身份吗？有 → 搬进 World。
+- [ ] 这是"发生了"还是"是什么"？发生了 → `On<Add<T>>`；是什么 → `Query`。
+- [ ] 这个实体唯一吗？唯一 → `Single`；两个 `Single<&mut T>` → B0001。
+- [ ] 这个失败该中断还是该记一笔？表现层 → `-> Result`，且 `set_error_handler` 配了吗？
+- [ ] 这个系统每帧都必要吗？`run_if` / `Changed<T>` 用上了吗？
 
 ## 6. 与 `32` 的关系
 
@@ -341,3 +481,39 @@ pub struct Shop {
 - `cargo fmt --all -- --check`：干净；
 - 实机（`TOG_AUTO_DEPLOY` 自动局 30s）：起手牌 → 装备穿戴（手牌消耗）→
   合成（`ops` 施加）→ 状态/阵亡/复活，日志成对，无 panic。
+
+---
+
+## 8. 第二轮（2026-12-09）：判据 6–9 从哪来，本项目的账
+
+判据 1–5 出自 `ecs/` 的机制组与 `showcase/` 的成品；判据 6–9 出自**性能与调试组**
+（`contiguous_query` / `parallel_query` / `system_param` / `system_stepping` /
+`error_handling` / `immutable_components`），原始笔记在 `docs/35 §7`。
+
+这一轮**没有改一行代码**，只做了三件事：把判据补齐、把差距量出来、把整改排成批。
+理由很简单——前五条管"数据归谁"，改起来要动真源；后四条管"表达方式"，
+改起来便宜，但必须先有统一口径，否则每个人各改一版。
+
+量出来的账（`grep` 计数，2026-12-09）：
+
+| 项 | 用量 | 该有的样子 |
+|---|---|---|
+| `Changed<` | **1** | 每个"数据变了才动"的 UI 同步系统一处 |
+| `Added<` | 3 | — |
+| `run_if` | 13 | 够用，但还缺 `resource_changed::<R>` 那类 |
+| `add_observer` / `On<` | 50 / 39 | **最健康的一项**，第三批的四个 Face 观察者带的头 |
+| `-> Result` | 6 | 有，但 `set_error_handler` **0 处** → 默认 Panic，等于白写 |
+| `Single<` | **0** | 7 处 `.single()` 里的"确实唯一"那几处 |
+| `par_iter` / `Stepping` | 0 / 0 | 本项目实体量级用不上并行；`Stepping` 值得会用 |
+| `#[require]` / `immutable` | 0 / 0 | 新代码该开始用 |
+
+两条判断，写在这里避免以后反复讨论：
+
+1. **并行那一档（`par_iter_mut` / `contiguous_iter`）本项目永远用不上。**
+   棋盘几十个实体、手牌几张，开并行的调度开销远大于计算本身。
+   记进文档是为了"知道它在哪、什么时候才轮到它"，不是为了用。
+2. **`Changed<` 的 1 处才是真债。** 它不报错、不掉帧，只是让下游每帧都跑；
+   等到某天帧率掉了，你会发现所有系统都在"正确地做无用功"。
+   修它不需要动数据归属，是性价比最高的一批。
+
+整改批次见 `docs/32 §9` 的路线表。**判据立在这里，落地记在那里**，两处不要各写一份。
