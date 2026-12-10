@@ -92,7 +92,7 @@ pub struct DiplopodSegments(pub Vec<Entity>);   // 有序的实体索引，不�
 ```rust
 pub struct Roster { pub gods: Vec<GodEntry>, .. }     // 191 处调用
 pub struct Shop   { pub offers: Vec<Option<Card>> }  // 35 处调用
-pub struct Hand   { pub slots: Vec<Option<HandCard>> } // 113 处（已降级为投影）
+pub struct Hand   { pub slots: Vec<Option<HandCard>> } // 113 处（本轮已删反向投影，见 docs/37）
 ```
 
 `GodRoot { id }` 更典型——**实体只是一个指向 Resource 行的句柄**：
@@ -250,7 +250,7 @@ fn fill_shop(commands, row, shop: &Shop)
 | 项 | 调用点 | 卡在哪 |
 |---|---|---|
 | `Roster.gods: Vec<GodEntry>` → 实体 | 191 | `GodRoot { id }` 是"指向 Resource 行的句柄"，去掉它要同时改 `tog-core` 的单位 id 映射 |
-| `Hand.slots` → 删投影 | 113 | `systems/card_view.rs` 整个文件可删；但 `deploy.rs` 的纯函数要改成吃查询快照 |
+| ~~`Hand.slots` → 删投影~~ | ~~113~~ | **本轮完成**：`systems/card_view.rs` 149 行整文件删除，同步改成比内容；`Hand.slots` 保留为规则真源（单写者），理由见 `docs/37 §6.2` |
 | `Shop.offers: Vec<Option<Card>>` → 实体 | 35 | 只被 `ui/` 三个文件读，最小的一处。`init_cards` 在 UI 之前上货，需要把"上货"从构造器挪成系统 |
 
 `Shop` 那一处的最小，且能顺带删掉 `pending_refill: Vec<usize>`——

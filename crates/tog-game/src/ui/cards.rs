@@ -380,24 +380,27 @@ impl Plugin for CardPlugin {
                         .before(auto_refresh),
                     sync_talent_effects.in_set(crate::state::SimSet::Derive),
                     sync_roster_capacity.in_set(crate::state::SimSet::Derive),
-                    // 手牌：先对齐实体（多退少补），再排布局，最后才轮到
-                    // 其他 UI 刷新。三者必须**串行**：布局要读到本帧补建的实体，
-                    // 而 `Commands` 是延迟的——`chain()` 会在中间插一次
-                    // `apply_deferred`，这就是它必须在这里而不是并列的原因。
                     // 手牌与货架：先对齐实体（多退少补），再排布局，最后才轮到
                     // 其他 UI 刷新。三者必须**串行**：布局要读到本帧补建的实体，
                     // 而 `Commands` 是延迟的——`chain()` 会在中间插一次
                     // `apply_deferred`，这就是它必须在这里而不是并列的原因。
+                    //
+                    // `SimSet::Project` 是这四条的另一条前提：它们读的是
+                    // `Hand` / `Shop` 的**本帧终值**，所以必须排在所有写规则的
+                    // 系统之后。此前这四条不在任何集里，顺序由注册顺序碰巧决定
+                    // ——"买一张、下一帧才上屏"就是那条隐含顺序失守时的症状。
                     (
                         sync_hand_entities,
                         sync_hand_layout,
                         sync_shop_entities,
                         refresh_card_ui,
                     )
-                        .chain(),
-                    refresh_pilot_book,
+                        .chain()
+                        .in_set(crate::state::SimSet::Project),
+                    refresh_pilot_book.in_set(crate::state::SimSet::Project),
                     debug_open_talent_book,
-                    sync_card_edges,
+                    // 描边读 `Roster` / `Deploy`，写在卡面实体上——同一条"读终值"。
+                    sync_card_edges.in_set(crate::state::SimSet::Project),
                     tick_toast,
                 ),
             )

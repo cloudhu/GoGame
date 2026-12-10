@@ -1553,3 +1553,85 @@ fn 手牌按槽位插入而不是追加() {
         .unwrap_or_default();
     assert_eq!(slots, vec![0, 2], "子实体顺序必须是槽位顺序");
 }
+
+/// 内容变了必须**换实体**，不能只留旧牌面。
+///
+/// # 它盯的是"重开一局"
+///
+/// `reset_run_start` 把 `Hand.slots` 换成新的起手牌，而上一局的实体还在、
+/// 槽位也还有牌。只比"这一格有没有牌"的话，两者被当成一致，
+/// 屏幕上就留着一整排上一局的牌。旧实现靠反方向投影把视图改回去，
+/// 症状是"重开之后手牌没变"——而没有任何日志会指向那里。
+#[test]
+fn 手牌内容变了要换实体() {
+    use bevy::ecs::system::RunSystemOnce;
+
+    let mut world = World::new();
+    let mut new = card(2);
+    new.name = "换".to_string();
+    let mut h = hand(2, 0);
+    h.slots[0] = Some(HandCard::Hero(new.clone()));
+    world.insert_resource(h);
+    let root = world.spawn(HandRoot).id();
+    world.spawn((
+        CardRoot,
+        SlotIndex(0),
+        InHand,
+        HeroFace(card(9)),
+        ChildOf(root),
+    ));
+
+    world.run_system_once(sync_hand_entities).expect("同步手牌");
+
+    let faces: Vec<_> = world
+        .query_filtered::<&HeroFace, With<InHand>>()
+        .iter(&world)
+        .map(|f| f.0.clone())
+        .collect();
+    assert_eq!(faces.len(), 1, "换牌不能留下两张");
+    assert_eq!(
+        faces[0], new,
+        "槽位上的牌面必须是视图里那一张，否则重开后手牌还是上一局的"
+    );
+}
+
+/// 内容没变就**一个实体都不换**。
+///
+/// 换实体不是免费的：picking 的连击计数按实体记（`PointerState.clicking`），
+/// 拖拽中的实体被换掉则 `PointerDragEnd` 不会触发。所以"内容一致"这条
+/// 早退分支不是优化，是双击与拖拽能不能用的前提。
+#[test]
+fn 手牌内容一致时不换实体() {
+    use bevy::ecs::system::RunSystemOnce;
+
+    let mut world = World::new();
+    let h = hand(2, 1);
+    world.insert_resource(h);
+    let root = world.spawn(HandRoot).id();
+    world.spawn((
+        CardRoot,
+        SlotIndex(0),
+        InHand,
+        HeroFace(card(9)),
+        ChildOf(root),
+    ));
+
+    world.run_system_once(sync_hand_entities).expect("同步手牌");
+    let first: Vec<Entity> = world
+        .query_filtered::<Entity, With<InHand>>()
+        .iter(&world)
+        .collect();
+
+    world
+        .run_system_once(sync_hand_entities)
+        .expect("再同步一次");
+    let second: Vec<Entity> = world
+        .query_filtered::<Entity, With<InHand>>()
+        .iter(&world)
+        .collect();
+
+    assert_eq!(
+        first, second,
+        "内容一致时实体必须原地不动（双击与拖拽靠它）"
+    );
+}

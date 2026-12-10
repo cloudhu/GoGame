@@ -116,6 +116,14 @@ pub enum SimSet {
     /// 排在前面时它会等到下一帧——而 `auto_advance` 只等 1 秒就开战，
     /// 那种"晚一帧"在 4 倍速下会变成"最后上场的那尊裸装进 BOSS 战"。
     Equip,
+    /// 规则状态 → 界面投影：**所有写规则的系统都跑完之后**才执行的收尾。
+    ///
+    /// 手牌与货架的实体同步、卡面板文本、描边高光都在这里。它们读的是
+    /// `Hand` / `Shop` / `Roster` 的**本帧终值**，因此必须排在 `Input` 之后；
+    /// 排在前面也不崩，只是永远慢一帧——而"买了一张牌，牌下一帧才出现"
+    /// 正是这条顺序没被声明时的症状。曾经这四个系统不在任何集里，
+    /// 顺序由注册顺序碰巧决定（见 `docs/37`）。
+    Project,
 }
 
 /// 已完成的战斗与战报缓冲。
@@ -253,7 +261,13 @@ impl Plugin for FlowPlugin {
             // 各插件只负责把自己的系统放进正确的集合里。
             .configure_sets(
                 Update,
-                (SimSet::Derive, SimSet::Input, SimSet::Equip).chain(),
+                (
+                    SimSet::Derive,
+                    SimSet::Input,
+                    SimSet::Equip,
+                    SimSet::Project,
+                )
+                    .chain(),
             )
             // `fill_gear` 必须在 `begin_battle` 之前：后者读装备只读一次，
             // 补在它后面等于这一场白补。两处都不用 `SimSet`——这里是 `OnEnter`，

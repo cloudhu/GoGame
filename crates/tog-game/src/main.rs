@@ -62,7 +62,6 @@ use gear::GearPlugin;
 use hud::HudPlugin;
 use state::FlowPlugin;
 use systems::board::BoardPlugin;
-use systems::card_view::CardViewPlugin;
 use systems::lifecycle::LifecyclePlugin;
 
 fn main() -> AppExit {
@@ -204,7 +203,6 @@ fn main() -> AppExit {
         // 卡牌视图投影：把实体重算成 `Hand.slots` / `Shop.offers`。
         // 它自己注册在 `PostUpdate`，所以插件顺序只影响"资源插入先后"；
         // 放在这里是因为第一批已经满 16 个了。
-        CardViewPlugin,
         ForgePlugin,
         // 单位牌与特效都只画"场上有什么"，不参与任何推进判定，
         // 所以挪到这批不影响别的插件。两者的先后仍然固定：

@@ -11,7 +11,6 @@
 //! 生成时给初值，之后只允许 `apply_level_visuals` 写。
 
 pub(crate) mod board;
-pub(crate) mod card_view;
 pub(crate) mod deploy;
 pub(crate) mod enemy_ai;
 pub(crate) mod enemy_pilot;

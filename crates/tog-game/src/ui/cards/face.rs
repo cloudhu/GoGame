@@ -361,7 +361,19 @@ const GEAR_TINT: Color = Color::srgb(0.56, 0.78, 0.94);
 const TRICK_TINT: Color = Color::srgb(0.95, 0.80, 0.46);
 const EFFECT_TINT: Color = Color::srgb(0.78, 0.64, 0.96);
 
-/// 画一张非英雄牌（装备 / 锦囊 / 效果），返回根实体。
+/// 非英雄牌那三类的共同版式：类型标签 / 名字 / 副行。
+///
+/// 它**不认识** `HandCard`：三类牌各传各的字段进来。少一层 `match`，
+/// 就少一处"新加一种牌要回来补分支"的地方——加一种牌只要写一个新的
+/// `build_*_face` 再挂一个 observer（与 diplopod 的 `add_mesh` 同一条路）。
+struct PlainLook<'a> {
+    label: &'static str,
+    accent: Color,
+    title: &'a str,
+    sub: &'a str,
+}
+
+/// 画一张非英雄牌的骨架（装备 / 锦囊 / 效果共用）。
 ///
 /// # 为什么版式比英雄牌少三段
 ///
@@ -372,31 +384,18 @@ const EFFECT_TINT: Color = Color::srgb(0.78, 0.64, 0.96);
 fn build_plain_face(
     commands: &mut Commands,
     root: Entity,
-    card: &HandCard,
     w: f32,
     margin_left: f32,
     selected: bool,
+    look: PlainLook<'_>,
 ) {
     let m = CardMetrics::of(w);
-    let (label, accent, title, sub) = match card {
-        HandCard::Gear(g) => ("装备", GEAR_TINT, g.name.clone(), gear_subtitle(g)),
-        HandCard::Trick => (
-            "锦囊",
-            TRICK_TINT,
-            "锦囊".to_string(),
-            "打开：得 1 张效果牌".to_string(),
-        ),
-        HandCard::Effect(e) => ("效果", EFFECT_TINT, e.name.clone(), e.desc.clone()),
-        // 英雄牌不走这里。返回一个空的根，调用方拿到的仍是一个合法实体——
-        // 比 panic 好：手牌栏是每帧都可能重建的表现层，不该因为一张牌
-        // 走错分支就把整个窗口带走。
-        HandCard::Hero(_) => (
-            "英雄",
-            accent_of_hero(card),
-            card.name().to_string(),
-            String::new(),
-        ),
-    };
+    let PlainLook {
+        label,
+        accent,
+        title,
+        sub,
+    } = look;
 
     commands.entity(root).insert((
         Node {
@@ -457,9 +456,75 @@ fn build_plain_face(
     ));
 }
 
-/// 英雄牌用它的阵营色（非英雄分支不该用到，兜底成中性色）。
-fn accent_of_hero(card: &HandCard) -> Color {
-    card.as_hero().map_or(LINE, |c| shade(c.color, 0.95))
+/// 装备牌：类型 / 名字 / "给谁穿"。
+pub(crate) fn build_gear_face(
+    commands: &mut Commands,
+    root: Entity,
+    g: &GearCard,
+    w: f32,
+    margin_left: f32,
+    selected: bool,
+) {
+    build_plain_face(
+        commands,
+        root,
+        w,
+        margin_left,
+        selected,
+        PlainLook {
+            label: "装备",
+            accent: GEAR_TINT,
+            title: &g.name,
+            sub: &gear_subtitle(g),
+        },
+    );
+}
+
+/// 效果牌：类型 / 名字 / 一句话说明。
+pub(crate) fn build_effect_face(
+    commands: &mut Commands,
+    root: Entity,
+    e: &EffectCard,
+    w: f32,
+    margin_left: f32,
+    selected: bool,
+) {
+    build_plain_face(
+        commands,
+        root,
+        w,
+        margin_left,
+        selected,
+        PlainLook {
+            label: "效果",
+            accent: EFFECT_TINT,
+            title: &e.name,
+            sub: &e.desc,
+        },
+    );
+}
+
+/// 锦囊牌：三类里唯一没有载荷的一种——"开出什么"由开牌那一刻的等级决定。
+pub(crate) fn build_trick_face(
+    commands: &mut Commands,
+    root: Entity,
+    w: f32,
+    margin_left: f32,
+    selected: bool,
+) {
+    build_plain_face(
+        commands,
+        root,
+        w,
+        margin_left,
+        selected,
+        PlainLook {
+            label: "锦囊",
+            accent: TRICK_TINT,
+            title: "锦囊",
+            sub: "打开：得 1 张效果牌",
+        },
+    );
 }
 
 /// 把「这张牌是什么」挂成组件。
@@ -599,14 +664,7 @@ pub(crate) fn on_gear_face_added(
     ) else {
         return;
     };
-    build_plain_face(
-        &mut commands,
-        face.entity,
-        &HandCard::Gear(g.0.clone()),
-        ctx.w,
-        0.0,
-        ctx.selected,
-    );
+    build_gear_face(&mut commands, face.entity, &g.0, ctx.w, 0.0, ctx.selected);
 }
 
 pub(crate) fn on_effect_face_added(
@@ -631,14 +689,7 @@ pub(crate) fn on_effect_face_added(
     ) else {
         return;
     };
-    build_plain_face(
-        &mut commands,
-        face.entity,
-        &HandCard::Effect(e.0.clone()),
-        ctx.w,
-        0.0,
-        ctx.selected,
-    );
+    build_effect_face(&mut commands, face.entity, &e.0, ctx.w, 0.0, ctx.selected);
 }
 
 pub(crate) fn on_trick_face_added(
@@ -659,12 +710,5 @@ pub(crate) fn on_trick_face_added(
     ) else {
         return;
     };
-    build_plain_face(
-        &mut commands,
-        face.entity,
-        &HandCard::Trick,
-        ctx.w,
-        0.0,
-        ctx.selected,
-    );
+    build_trick_face(&mut commands, face.entity, ctx.w, 0.0, ctx.selected);
 }

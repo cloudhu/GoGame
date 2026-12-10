@@ -15,10 +15,27 @@
 //! ```
 //!
 //! **牌的种类用组件组合表达，不用 enum 分叉。**
-//! `HandCard` 那个四态枚举仍然存在，但它的角色变了：
-//! 它是**投影结果的容器**，给不碰 World 的纯规则函数用（`deploy::play_card`）。
-//! 真源是这一组 Face 组件——同一张牌，从货架到手牌，是**同一个实体换位置组件**，
-//! 不是"从 A 数组删、往 B 数组插"。
+//! `HandCard` 那个四态枚举仍然存在，但它的角色是**投影的容器**：
+//! 给不碰 World 的纯规则函数用（`deploy::play_card`、`Shop` 的保底判定），
+//! 以及给"这一格有没有牌"的规则状态（`Hand.slots` / `Shop.offers`）当值类型。
+//!
+//! # 真相只有一个方向
+//!
+//! ```text
+//! Hand.slots / Shop.offers  ──sync_*_entities──▶  实体（Face + SlotIndex）
+//!        （规则真源，可被规则写）                    （投影，只被上面这条写）
+//! ```
+//!
+//! 曾经这里是**双向**的：`systems::card_view` 每帧从实体重算 `Hand.slots`，
+//! 于是"买下 → 先记账等界面补建"这条路径需要一条「只增不删」的守卫，
+//! 而守卫本身又要靠"投影跑在最后"来保证不打架。反向投影删掉之后
+//! （见 `docs/37`），那张守卫、那份 `compose`、以及"谁的帧序说了算"
+//! 一起消失——**同一个事实只有一个写者**，这是 ECS 里最贵也最值的一条。
+//!
+//! 实体侧仍然是查询的唯一入口：`Query<&HeroFace, With<InHand>>` 筛选的是
+//! archetype，不是 `match`。这一点与 diplopod 的 `Food` + `Query<&Position, With<Food>>`
+//! 完全同形——**组件回答"这是什么"，资源回答"规则上它属于谁"**，
+//! 两者靠一条单向同步连起来。
 //!
 //! 迁移路线见 `docs/33-ECS编程模式.md`。
 
@@ -171,9 +188,9 @@ pub(crate) struct PilotBookBody;
 /// 那些在 `tog-core` 与 `config/*.ron`。卡是"招募入口"，不是单位快照。
 ///
 /// `PartialEq` 不是给规则用的，是"这一格的内容变没变"的判据：
-/// 投影（`systems::card_view`）与货架同步（`ui::cards::sync_shop_entities`）
-/// 都靠它决定要不要写。拿名字当判据会漏掉"同名不同阶"——那正好是
-/// 货架最需要区分的一种变化。
+/// 手牌同步（`ui::cards::sync_hand_entities`）与货架同步
+/// （`ui::cards::sync_shop_entities`）都靠它决定要不要换实体。
+/// 拿名字当判据会漏掉"同名不同阶"——那正好是货架最需要区分的一种变化。
 #[derive(Clone, Debug, PartialEq)]
 pub struct Card {
     /// 神名。
@@ -346,4 +363,36 @@ impl HandCard {
             Self::Effect(_) => "效果",
         }
     }
+}
+
+/// 从四个互斥的 Face 组件还原一张牌。四个都缺席 → `None`。
+///
+/// # 为什么它住在组件侧，而不是某个投影系统里
+///
+/// 这是**唯一**一处「组件组合 → 值对象」的反向映射，而它的四个分支必须与
+/// [`HandCard`] 的四个变体逐条对应。放在某个系统里的话，下一个需要它的系统
+/// 只能再抄一份 `match`——两处一旦漂移，症状是"某类牌在某个界面上变成空白"，
+/// 而没有任何日志。放在变体旁边，加一个变体时编译器会指着这里要求补齐。
+///
+/// `trick` 用 `bool` 而不是 `Option<&TrickFace>`：那个组件没有载荷，
+/// `Has<TrickFace>` 是查询侧唯一能拿到的形状。
+pub(crate) fn compose_card(
+    hero: Option<&HeroFace>,
+    gear: Option<&GearFace>,
+    effect: Option<&EffectFace>,
+    trick: bool,
+) -> Option<HandCard> {
+    if let Some(h) = hero {
+        return Some(HandCard::Hero(h.0.clone()));
+    }
+    if let Some(g) = gear {
+        return Some(HandCard::Gear(g.0.clone()));
+    }
+    if let Some(e) = effect {
+        return Some(HandCard::Effect(e.0.clone()));
+    }
+    if trick {
+        return Some(HandCard::Trick);
+    }
+    None
 }

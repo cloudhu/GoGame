@@ -184,3 +184,52 @@ clippy（含 `inspector`）零错误；自动局实机无 `B0001` / panic。
 仍未做的：`tools/sim2` 是 `rustc` 直编的单文件工具，不在 workspace 里，
 因此不过 fmt/clippy/test 闸门。它不是坏代码（今天仍能编译运行），
 是**治理缺口**——要么纳入 workspace，要么在读它之前先补 `Cargo.toml`。
+
+---
+
+## 7. 同形对照（2026-12-10 第二轮）：把"像 ECS"换成"只有一个写者"
+
+用户把 diplopod 的 `food.rs` 与本仓 `components/card.rs` 摆在一起，判断后者残留面向对象。
+复核结论：**方向对、落点偏**。逐条对照见 `docs/37`，这里只留能力项。
+
+### 7.1 新增的能力判据
+
+> **同一个事实只能有一个写者。写者在哪一侧不重要，重要的是另一侧不写回去。**
+
+这条比"集合归 World"更基本。`docs/34` 判据 3 说"集合归 World"，本轮补充它的**边界**：
+diplopod 能把集合放在实体上，是因为它没有需要脱离 `World` 做断言的规则层；
+本项目的 `play_card` / `auto_buy_pick` / `Shop::affordable` 都是纯函数，
+真源留在 Resource 才是对的——但同样只允许一个写者。
+
+### 7.2 怎么判断"是不是两个写者"
+
+不是看有没有 `Vec`，是**看同一条数据有没有两条赋值路径**，且它们的方向相反：
+
+```bash
+# 一个字段的所有赋值点（超过一处就要问：这些写入是同向还是互相覆盖）
+grep -rn "hand\.slots\[.*\] = \|hand\.slots\.get_mut" --include=*.rs . | grep -v tests
+# 反向投影的特征：一个系统从查询重算资源字段
+grep -rn "for (.*) in &.*Query" --include=*.rs . | grep -i "project"
+```
+
+### 7.3 本轮落地
+
+| 项 | 结果 |
+|---|---|
+| `systems/card_view.rs`（双向投影） | **整文件删除**（149 行）+ 注销插件 |
+| 「只增不删」守卫 | 随文件一起消失（它存在的唯一理由是那条反向投影） |
+| `sync_hand_entities` | 只比"有没有" → **比内容**；修掉"重开一局手牌没变" |
+| 四条 UI 系统的顺序 | 从"注册顺序碰巧" → 声明 `SimSet::Project`（`(Derive, Input, Equip, Project).chain()`） |
+| `build_plain_face` 的 enum 分派 | 拆成三个具体构造器，删掉不可达的 `HandCard::Hero` 分支 |
+
+### 7.4 两处故意不改（有判据，不是没做）
+
+- `Card` 不拆成组件：8 个消费者横跨上阵组装 / 敌方预览 / 属性面板 / 卡面，
+  挪出去要给四处加"回查配置 + 兜底"，兜底就是第二套文案（`docs/33` 判据 1 反对的形状）。
+- `Hand.slots` 不搬实体：读者是纯函数，改成 `Vec<Option<Entity>>` 后
+  `play_card` 要吃查询快照——而快照就是 `Hand`，绕一圈多 91 处改动。
+
+### 7.5 证据
+
+`cargo test --workspace` **544 项全绿**（+2，两条都验证过拆掉会红）、
+`cargo fmt --check` 干净、两次 clippy 零错误；`TOG_DEMO_HAND=8` 实机手牌 8 张折叠正常。

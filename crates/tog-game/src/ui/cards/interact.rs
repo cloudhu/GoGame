@@ -390,7 +390,7 @@ pub(crate) fn click_offer(
 #[allow(clippy::type_complexity)]
 // 六元组不是"懒得抽类型"：槽位 + 底色 + 是否在货架 + 卡面 + 两个要写的组件。
 // 抽成别名只是把同样的六项挪到别处，反而让"这里在按组件组合筛选"变得不明显
-// （与 `card_view::project_hand_view` 同一条理由）。
+// （与 `cards::sync_hand_entities` 同一条理由）。
 pub(crate) fn sync_card_edges(
     deploy: Res<Deploy>,
     roster: Res<Roster>,
