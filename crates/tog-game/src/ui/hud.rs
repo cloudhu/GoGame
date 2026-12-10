@@ -88,12 +88,21 @@ impl Plugin for HudPlugin {
                     pick_talent_keys
                         .after(refresh_talent_panel)
                         .in_set(crate::state::SimSet::Input),
-                    // Roadmap 读的是 `Route`（每走一站才变一次），
-                    // 但 `resource_changed` 在 `Route` 被 `ResMut` 借过之后
-                    // 一律判为"变过"（Bevy 的变更检测按可变借用记账），
-                    // 于是挂条件省不下什么——每帧十个节点的颜色比较是纯比较，
-                    // 不触发重排（`!=` 判过才写），比多一个条件更便宜。
-                    refresh_roadmap,
+                    // Roadmap 读的是 `Route`，而它每走一站才变一次。
+                    //
+                    // # 2026-12-10 修正：这里原先挂着一句错的判据
+                    //
+                    // 旧注释说"`resource_changed` 在 `Route` 被 `ResMut` 借过之后
+                    // 一律判为变过（Bevy 按可变借用记账），挂条件省不下什么"。
+                    // 源码不是这样：`change_detection/traits.rs` 的
+                    // `change_detection_mut_impl!` 只在 **`DerefMut`** 里调
+                    // `set_changed()`，`Deref`（只读）一个字都不写。
+                    //
+                    // 也就是说 `let r = table.route.clone()` / `table.route.taken()`
+                    // 这类只读访问**不置脏**，只有 `*table.route = ...` 才置脏。
+                    // 于是这个条件真的能省下每帧 15 个节点的 `stop_state` 重算
+                    // 与四次 `to_srgba()` 颜色分支——旧注释凭印象把优化否掉了。
+                    refresh_roadmap.run_if(resource_changed::<crate::route::Route>),
                     probe_ui,
                 ),
             );

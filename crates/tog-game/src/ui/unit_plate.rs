@@ -454,21 +454,34 @@ fn sync_plates(
             continue;
         };
         let Ok(screen) = camera.world_to_viewport(cam_transform, *head) else {
-            *visibility = Visibility::Hidden;
+            set_visible(&mut visibility, false);
             continue;
         };
         // 视口外隐藏。不隐藏的话，单位走到屏幕边缘时牌会贴边挂着，
         // 看起来像"界面漏了一块"。
         if screen.x < 0.0 || screen.y < 0.0 || screen.x > viewport.x || screen.y > viewport.y {
-            *visibility = Visibility::Hidden;
+            set_visible(&mut visibility, false);
             continue;
         }
-        *visibility = Visibility::Visible;
-        node.left = Val::Px(screen.x - PLATE_W * 0.5);
+        set_visible(&mut visibility, true);
+        // 位置同样先比后写。写 `Node.left/top` 会让 `bevy_ui` 把整棵布局树
+        // 标脏重排，而整备期单位是静止的——那时候每帧重排 6 块牌纯属白干。
+        //
+        // 另一半理由与下面 `nearly` 的注释同源：这个函数已经对
+        // `Node.width`（血条）做了变化判定，却让位置每帧无条件落地，
+        // 是同一个判据用了一半。截图看出来的症状是"整备界面风扇变响"，
+        // 而它归因不到任何一处画错。
+        let want_left = screen.x - PLATE_W * 0.5;
         // 牌的底边留在头顶**上方** 8px：贴着投影点放的话，
         // 血条会正好插进模型的天灵盖里（放大截图里看得很清楚），
         // 而"牌压在头上"比"牌飘高一点"难看得多。
-        node.top = Val::Px(screen.y - PLATE_H);
+        let want_top = screen.y - PLATE_H;
+        if needs_move(node.left, want_left) {
+            node.left = Val::Px(want_left);
+        }
+        if needs_move(node.top, want_top) {
+            node.top = Val::Px(want_top);
+        }
 
         // 文本变了才写（名字 / 等级 / 觉醒 / 合成进度任一都会变）。
         let face = face_of(plate.key, &roster, &preview);
@@ -582,6 +595,29 @@ fn enemy_face(name: &str, level: u16, awake: bool) -> PlateFace {
     }
 }
 
+/// 只在真的需要时写 `Visibility`。
+///
+/// 写它会触发可见性传播把整棵子树重算；牌卡在视口边缘时每帧都会被判一次
+/// "出去 / 进来"，无条件写等于让传播永不空闲。
+fn set_visible(visibility: &mut Visibility, want: bool) {
+    let want = if want {
+        Visibility::Visible
+    } else {
+        Visibility::Hidden
+    };
+    if *visibility != want {
+        *visibility = want;
+    }
+}
+
+/// 这个坐标需不需要重写。
+///
+/// `Val::Px` 落在半像素阈值内就算"没动"；其余变体（`Auto` / `Percent`…）
+/// 一律视为需要写——它们不可能来自上一帧的这段代码，说明节点刚被建出来。
+fn needs_move(cur: Val, want: f32) -> bool {
+    !matches!(cur, Val::Px(x) if nearly(x, want))
+}
+
 /// 浮点比较：变化小于半个像素就不重写。
 ///
 /// 不这样就每帧都在写 `Node.width`——那会把 UI 布局标记整棵树为脏，
@@ -661,5 +697,24 @@ mod tests {
             "没有名字也要留一块牌——牌凭空消失会被读成\"这尊已经死了\""
         );
         assert_eq!(face.color, ENEMY_INK);
+    }
+
+    /// 牌位只在真动了的时候才重写。
+    ///
+    /// 这条钉的是"整备期每帧重排整棵 UI"：位置写进 `Node.left/top` 会让
+    /// `bevy_ui` 把布局标脏，而整备期单位是静止的。修之前这里是无条件赋值，
+    /// 拆掉 `needs_move` 的阈值判断这条测试就会红。
+    #[test]
+    fn 位置变化不到半像素不重写() {
+        // 亚像素抖动：静止单位因投影误差产生的噪声，不该触发重排。
+        assert!(!needs_move(Val::Px(100.0), 100.0));
+        assert!(!needs_move(Val::Px(100.0), 100.004));
+
+        // 真的动了。
+        assert!(needs_move(Val::Px(100.0), 101.0));
+        assert!(needs_move(Val::Px(100.0), 99.9));
+
+        // 还没写过（建牌时是 `-999` 之外的其他变体）：必须写。
+        assert!(needs_move(Val::Auto, 100.0), "非 Px 一律视为需要写");
     }
 }

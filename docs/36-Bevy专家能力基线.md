@@ -27,7 +27,8 @@
 | 插件选型与接入 | 四步检索 + 三门槛 + `cargo tree -d`；查两级 `default-features`；接入后记一笔账；知道难点在领域才用插件 | `33§14` · `ecosystem.md §七` | 已实证：kira 音频与 inspector 各踩过一次套娃坑 |
 | 输入设备 | 11 种输入的状态/事件 API 映射；字符输入走 `Key::Character`；手柄热插拔与触摸/鼠标各自事件 | `35§18` · `advanced§4` | 项目只用 picking + 少量 `ButtonInput`，其余是备用 |
 | App 生命周期 | 四种 App 骨架、runner、退出条件、设置持久化（`IfChanged`/`Deferred` 防抖）、`info_once!` 防洪泛、无头运行 | `35§16` · `app-lifecycle.md` | 单帧截图用 `Screenshot`，别抄 headless_renderer |
-| 机制级解释 | 从调度 DAG、`QueryState` 原型匹配、位集冲突、缓冲同步、观察者双 target、抽取交换解释行为；用 `shuffle_seed` 把概率 bug 变稳定 | `engine§1/§2/§4b–4h` | 原 4 项欠账已清零；§5 另列 5 项新边界 |
+| 机制级解释 | 从调度 DAG、`QueryState` 原型匹配、位集冲突、缓冲同步、观察者双 target、抽取交换解释行为；用 `shuffle_seed` 把概率 bug 变稳定 | `engine§1/§2/§4b–4i` | 原 4 项欠账已清零；§5 另列 5 项新边界 |
+| 变更检测与重绘控制 | 判断"这个 `run_if` 到底能不能省"；区分"只读借用"与"真写"；把"先比后写"贯彻到同一函数的每个字段 | `api§12b` · `engine§4i` | 只到 `DerefMut` 一层；`Tick` 的 wrap 策略未读 |
 | 验收与回归 | 写完判据要能写"拆掉修复就变红"的测试；最后跑 fmt + 全量 test + 两次 clippy（含 `inspector`） | `08` · `33§8` · 本仓闸门命令 | 测试全绿不等于判据有效，先看测试是不是真红过 |
 
 ## 1. 症状 → 首查（今天真实踩过的坑）
@@ -118,3 +119,68 @@
 抽取派生宏展开、pipelining 帧同步、父→子 `Traversal` 实现。
 
 > 下一条判据写进来时：更新本表对应能力行 + 症状表，再把 `README` 索引同步。
+
+## 6. 能力审查（2026-12-10）：拿判据审自己写的代码
+
+用户这轮问的是"是否已经达到专家水平"。这个问题不能靠"我读了多少"回答——
+**唯一可信的证据是：能不能用判据在自己写的代码里找出问题，并且找出的问题是
+"判据本身错了"这一层，而不是"API 用错"这一层。**
+
+### 6.1 审查方法（三步，都可复现）
+
+1. **量化先行**：数四个指标，再逐项核实。
+   本轮实测：`unwrap/expect` 178 处（168 带说明，147 在测试里）、`ResMut` 222 处、
+   `is_changed`/`Changed<` 19 处、`format!` 343 处、`run_if` 17 处、`SystemSet` 1 组、
+   `On<` 45 处、`EventReader` 0 处（0.20 已全走 `Message`）、`par_iter` 0 处（规模不需要）。
+2. **对照项目自己的判据**：同一个函数里，对 A 字段做了变化判定、对 B 字段没做，
+   就是一条自相矛盾，不需要外部标准。
+3. **涉及引擎行为就去读源码**，不靠"我记得"。本轮靠这一步推翻了项目里一句写错的注释。
+
+### 6.2 找到的四类偏差
+
+| # | 偏差 | 性质 |
+|---|---|---|
+| 1 | `refresh_roadmap` 依据"`ResMut` 借过即脏"的**错误结论**放弃了 `run_if`，每帧重算 15 个节点 | **判据错**（最贵的一类） |
+| 2 | `sync_plates` 对 `Node.width` 用 `nearly` 保护，却对 `left`/`top` 每帧无条件写 → UI 每帧标脏重排 | 判据用了一半 |
+| 3 | `refresh_map` 用 4 条互斥 `&mut Text` 查询 + 3 条 `Without` 链，而 `hud.rs` 早已确立"枚举槽位 + 单查询" | 内部不一致 |
+| 4 | `refresh_map` 每帧跑 4 段 `format!`，只为和上一帧的字符串比一次 | 只挡写入、没挡构造 |
+
+前三条都不是"不会写 Bevy"，是"判据在项目里没有统一执行"。
+第 1 条尤其说明问题：**错判据比没判据更贵**，它让人主动放弃正确的优化。
+
+### 6.3 修复与验证
+
+- **`engine§4i` 新增**：`change_detection/traits.rs:440–509`，置脏点只有 `DerefMut`；
+  只读 `Deref` 一个 tick 都不写。据此给 `refresh_roadmap` 挂上
+  `run_if(resource_changed::<Route>)`，并改正那段注释。
+- **`sync_plates`**：抽出 `needs_move(cur: Val, want: f32) -> bool`（半像素阈值）
+  与 `set_visible`，位置与显隐都改成"变了才写"。
+- **`refresh_map`**：`MapText` 枚举取代四个标记组件，4 条查询合并为 1 条，
+  去掉全部 `Without` 链与两个 `#[allow]`；文本写入改 `clear + push_str` 复用容量；
+  新增 `map_dirty` 运行条件（含 `state.is_changed()`，因此"离开地图要收起面板"这条职责没丢）。
+- **回归测试**（三条，都实测过"拆掉修复会红"）：
+  - `位置变化不到半像素不重写`：把阈值改成 0 后立刻红；
+  - `地图面板四块文本各写各的槽`：把 `Hint` 接到 `head` 后报
+    "提示槽拿到的是别的东西：【选路】幕一 · 位次 1/5 …"——这正是合并查询最可能出的错；
+  - `离开地图时面板收起`：把 `state.is_changed()` 从 `map_dirty` 删掉后报
+    `left: Flex, right: None`——`run_if` 的风险全在"漏一个输入"。
+
+  第三条还纠正了一次自查失误：初版测试注册的是**裸 `refresh_map`**，
+  而生产注册的是 `refresh_map.run_if(map_dirty)`——测的不是同一个东西，所以
+  拆掉条件它照样绿。测试脚手架必须与生产注册方式逐字一致，否则它守的是空气。
+
+闸门：`cargo fmt --check` 干净、`cargo test --workspace` **542 项全绿**、
+clippy（含 `inspector`）零错误；自动局实机无 `B0001` / panic。
+
+### 6.4 结论
+
+**达到专家档，但要说清"达到"的含义**：不是"什么都懂"，而是
+
+- 能独立发现**自己文档里的判据错了**，并回到源码推翻它；
+- 能把"同一判据"贯彻到一行代码的两个字段，而不是只做显眼的那一个；
+- 修完能写出**拆掉就红**的测试，而不是"测试过了"；
+- 剩下的边界说得出来（`Tick` wrap、`FixedBitSet` 内部、`CommandQueueRunner` unsafe 等）。
+
+仍未做的：`tools/sim2` 是 `rustc` 直编的单文件工具，不在 workspace 里，
+因此不过 fmt/clippy/test 闸门。它不是坏代码（今天仍能编译运行），
+是**治理缺口**——要么纳入 workspace，要么在读它之前先补 `Cargo.toml`。

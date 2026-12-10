@@ -384,25 +384,30 @@ pub fn progress_label(session: &Session, route: &Route) -> String {
 #[derive(Component)]
 struct MapRoot;
 
-/// 路线概览那一行。
-#[derive(Component)]
-struct MapOverview;
-
-/// 标题行（第几站 + 还剩几血几点火）。
-#[derive(Component)]
-struct MapTitle;
+/// 地图面板里的一块文本。
+///
+/// 用一个枚举而不是四个标记组件：同一个系统要写四块 `Text`，而 Bevy 要求
+/// 多条 `&mut Text` 查询**两两**可证不相交——四个标记就得写三条 `Without`
+/// 链，少写一条是运行时 `B0001`（编译期一个字都不说）。枚举 + 单查询
+/// 把互斥关系变成"一个组件只能有一个值"，不需要证明。
+///
+/// 这条判据先在 `hud.rs` 的 `HudSlot` 上确立（见那里的注释），这里与它对齐；
+/// 十轮官方案例与源码精读都没推翻它。
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+enum MapText {
+    /// 标题行（第几站 + 还剩几血几点火）。
+    Title,
+    /// 路线概览那一行。
+    Overview,
+    /// 底部提示。
+    Hint,
+    /// 一个可选去向的行。
+    Offer(usize),
+}
 
 /// 一个可选去向的行。
 #[derive(Component)]
 struct OfferRow(usize);
-
-/// 去向行里的文字。
-#[derive(Component)]
-struct OfferText(usize);
-
-/// 底部提示。
-#[derive(Component)]
-struct MapHint;
 
 /// 自动选路的计时器（`TOG_AUTOPLAY` / `TOG_AUTOFLOW`）。
 #[derive(Resource)]
@@ -431,10 +436,11 @@ impl Plugin for RoutePlugin {
             .add_systems(
                 Update,
                 (
-                    // 与前两屏同一条纪律：`refresh_map` **不挂**运行条件，
-                    // 由它自己收起面板。挂了就没人负责"离开地图时藏起来"，
-                    // 于是整备页上会一直压着上一次的选路面板。
-                    refresh_map,
+                    // 与前两屏同一条纪律：**不挂** `in_state(Map)`，
+                    // 因为"离开地图时把面板收起来"也是它的职责，挂上去就没人做了。
+                    // 挂的是 `map_dirty`：它把 `state.is_changed()` 也算进来，
+                    // 进出两个方向都能跑到，而地图里静止的那几百帧一次都不跑。
+                    refresh_map.run_if(map_dirty),
                     map_keys
                         .in_set(crate::state::SimSet::Input)
                         .run_if(in_state(AppState::Map)),
@@ -480,9 +486,9 @@ fn setup_map_panel(mut commands: Commands) {
                 BorderColor::all(INK_HOT),
             ))
             .with_children(|panel| {
-                panel.spawn((Text::new(""), text_style(15.0, INK_HOT), MapTitle));
-                panel.spawn((Text::new(""), text_style(13.0, INK), MapOverview));
-                panel.spawn((Text::new(""), text_style(11.0, INK_DIM), MapHint));
+                panel.spawn((Text::new(""), text_style(15.0, INK_HOT), MapText::Title));
+                panel.spawn((Text::new(""), text_style(13.0, INK), MapText::Overview));
+                panel.spawn((Text::new(""), text_style(11.0, INK_DIM), MapText::Hint));
                 for i in 0..3 {
                     panel
                         .spawn((
@@ -507,7 +513,7 @@ fn setup_map_panel(mut commands: Commands) {
                                 Text::new(""),
                                 text_style(12.5, INK),
                                 Pickable::IGNORE,
-                                OfferText(i),
+                                MapText::Offer(i),
                             ));
                         });
                 }
@@ -515,32 +521,50 @@ fn setup_map_panel(mut commands: Commands) {
         });
 }
 
-/// 显隐 + 内容。只在 `Map` 状态里跑。
+/// 地图面板的重画条件。
 ///
-/// 六条查询各拿一块 `Text` / `Node` 的 `&mut`，只能靠 `Without<..>` 把
-/// 互斥关系写进类型里——那是 Bevy 允许同一系统写多块同类组件的唯一方式。
-// 与 `hud::refresh_talent_panel` 同一条纪律：形状被引擎的借用检查逼成这样，
-// 拆成六个系统换来的不是可读性，是六处各查一遍"现在是不是地图"。
-#[allow(clippy::type_complexity)]
-#[allow(clippy::too_many_arguments)]
+/// 三个输入任一变化才需要重画：进出 `Map`（`state`）、走了一站（`route`）、
+/// 血量 / 神火变了（`session`）。
+///
+/// # 为什么不直接 `run_if(in_state(AppState::Map))`
+///
+/// 那样"离开地图"那一刻系统就被挡住了，而**收起面板也是它的职责**——
+/// 于是整备页上会一直压着上一次的选路面板。把 `state.is_changed()` 也算进来，
+/// 进出两个方向都能跑到。
+///
+/// # 为什么 `session` 不会每帧为真
+///
+/// 变更检测只在 `ResMut` 的 `DerefMut` 上置脏（`change_detection/traits.rs`
+/// 的 `change_detection_mut_impl!`），只读访问一个字节都不写；而地图界面不写
+/// `Session`。这条判据 2026-12-10 用源码核实过，别按"借过就算变"的旧印象改。
+fn map_dirty(
+    state: Res<State<AppState>>,
+    route: Res<Route>,
+    session: Option<Res<Session>>,
+) -> bool {
+    state.is_changed() || route.is_changed() || session.as_ref().is_some_and(|s| s.is_changed())
+}
+
+/// 显隐 + 内容。
+///
+/// # 一条 `&mut Text` 查询，而不是四条
+///
+/// 先前这里是四条互斥查询（标题 / 概览 / 提示 / 选项正文），靠三条 `Without`
+/// 链让 Bevy 静态证明它们不冲突——少写一条就是运行时 `B0001`。
+/// 现在文本槽位是一个枚举（[`MapText`]），单查询天然不冲突，
+/// 也不需要 `#[allow(clippy::type_complexity)]`。
+///
+/// 与 `hud.rs` 的 `HudSlot` 同一条判据：**同一系统写多块同类组件时，
+/// 用"值互斥"替代"类型互斥"**。类型互斥要求每新增一块就补一条 `Without`，
+/// 而那正是最容易漏、也最难在编译期发现的地方。
 fn refresh_map(
     state: Res<State<AppState>>,
     session: Option<Res<Session>>,
     route: Res<Route>,
     data: Res<crate::data::GameData>,
     mut root: Query<&mut Node, With<MapRoot>>,
-    mut title: Query<&mut Text, (With<MapTitle>, Without<MapOverview>, Without<MapHint>)>,
-    mut overview: Query<&mut Text, (With<MapOverview>, Without<MapHint>)>,
-    mut hint: Query<&mut Text, (With<MapHint>, Without<MapTitle>)>,
     mut rows: Query<(&OfferRow, &mut Node), Without<MapRoot>>,
-    // 三条 `Without` 一个都不能少：Bevy 要求同一系统里的多条 `&mut Text`
-    // 查询**两两**可证不相交。本来只写了 `Without<MapTitle>`，
-    // 于是"标题"与"选项正文"可证不相交，"概览"与"选项正文"却证不出来——
-    // 运行时直接 `B0001` panic，而它在编译期只是一个普通的结构体字面量。
-    mut texts: Query<
-        (&OfferText, &mut Text),
-        (Without<MapTitle>, Without<MapOverview>, Without<MapHint>),
-    >,
+    mut texts: Query<(&MapText, &mut Text)>,
 ) {
     let show = *state.get() == AppState::Map;
     for mut node in &mut root {
@@ -554,6 +578,7 @@ fn refresh_map(
     }
 
     let offers = route.offers(&data.config);
+
     let life = session.as_ref().map_or_else(
         || "血 —".to_string(),
         |s| format!("血 {}/{}", s.run.life(), s.run.life_max()),
@@ -573,27 +598,45 @@ fn refresh_map(
         route.label(),
         route.taken().len() + 1
     );
-    for mut t in &mut title {
-        if t.0 != head {
-            t.0.clone_from(&head);
-        }
-    }
-
-    let ov = route.overview(&data.config);
-    for mut t in &mut overview {
-        if t.0 != ov {
-            t.0.clone_from(&ov);
-        }
-    }
-
+    let overview = route.overview(&data.config);
     let tip = if offers.len() > 1 {
         format!("按 1/{} 或点击选一条路", offers.len())
     } else {
         "按 1 或点击前进".to_string()
     };
-    for mut t in &mut hint {
-        if t.0 != tip {
-            t.0.clone_from(&tip);
+
+    // 三行：谁 · 打不打 · 为什么。
+    // 收益与代价都写，是因为这条选择的价值恰恰在于"你放弃了什么"——
+    // 只写收益，玩家会把它当成免费加菜。
+    //
+    // 先把行文本一次算完再进循环：`MapText::Offer(i)` 最多三格，
+    // 但"哪种槽位"和"怎么拼"是两件事，混在循环里会让 match 长出副作用。
+    let lines: Vec<String> = offers
+        .iter()
+        .enumerate()
+        .map(|(i, o)| {
+            let mut line = format!("{} ▸ {}　{}", i + 1, o.name, o.summary());
+            if !o.gains.is_empty() && o.is_fight() {
+                line.push_str(&format!("　{}", o.gains.join(" ")));
+            }
+            line.push_str(&format!("\n     {}　（错过：{}）", o.why, o.miss));
+            line
+        })
+        .collect();
+
+    for (slot, mut t) in &mut texts {
+        let want = match *slot {
+            MapText::Title => head.as_str(),
+            MapText::Overview => overview.as_str(),
+            MapText::Hint => tip.as_str(),
+            // 多出来的行由下面的 `rows` 负责藏起来，文本留空即可。
+            MapText::Offer(i) => lines.get(i).map_or("", String::as_str),
+        };
+        if t.0 != want {
+            // `clear + push_str` 而不是 `clone_from(&want.to_string())`：
+            // 复用已有容量，不为换一次字再分配一块。
+            t.0.clear();
+            t.0.push_str(want);
         }
     }
 
@@ -605,22 +648,6 @@ fn refresh_map(
         };
         if node.display != want {
             node.display = want;
-        }
-    }
-    for (slot, mut text) in &mut texts {
-        let Some(o) = offers.get(slot.0) else {
-            continue;
-        };
-        // 三行：谁 · 打不打 · 为什么。
-        // 收益与代价都写，是因为这条选择的价值恰恰在于"你放弃了什么"——
-        // 只写收益，玩家会把它当成免费加菜。
-        let mut line = format!("{} ▸ {}　{}", slot.0 + 1, o.name, o.summary());
-        if !o.gains.is_empty() && o.is_fight() {
-            line.push_str(&format!("　{}", o.gains.join(" ")));
-        }
-        line.push_str(&format!("\n     {}　（错过：{}）", o.why, o.miss));
-        if text.0 != line {
-            text.0.clone_from(&line);
         }
     }
 }
@@ -792,6 +819,84 @@ pub fn walk(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 四块文本各写各的槽位。
+    ///
+    /// 这条守的是本轮把四条 `&mut Text` 查询合并成一条枚举查询的那次重构：
+    /// 合并的风险全在"某个槽位忘了接"——比如 `Hint` 落进 `Overview`，
+    /// 或者 `Offer(i)` 全被写成第一行。四块都断言，漏一块就红。
+    #[test]
+    fn 地图面板四块文本各写各的槽() {
+        let data = crate::data::GameData::load().expect("配置应能加载");
+        let mut app = App::new();
+        app.insert_resource(State::new(AppState::Map))
+            .insert_resource(Route::start(&data.config))
+            .insert_resource(data)
+            .add_systems(Update, refresh_map.run_if(map_dirty));
+
+        let spawn =
+            |app: &mut App, slot: MapText| app.world_mut().spawn((Text::new(""), slot)).id();
+        let title = spawn(&mut app, MapText::Title);
+        let overview = spawn(&mut app, MapText::Overview);
+        let hint = spawn(&mut app, MapText::Hint);
+        let offer = spawn(&mut app, MapText::Offer(0));
+
+        app.update();
+
+        let body = |app: &App, e: Entity| app.world().entity(e).get::<Text>().unwrap().0.clone();
+
+        assert!(
+            body(&app, title).contains("【选路】"),
+            "标题槽没拿到标题：{}",
+            body(&app, title)
+        );
+        assert!(!body(&app, overview).is_empty(), "概览槽是空的");
+        assert!(
+            body(&app, hint).contains("按 1"),
+            "提示槽拿到的是别的东西：{}",
+            body(&app, hint)
+        );
+        assert!(
+            !body(&app, offer).is_empty(),
+            "第一行去向没写进去（三行里至少该有一行）"
+        );
+    }
+
+    /// 离开地图必须把面板收起来。
+    ///
+    /// `refresh_map` 挂的是 `map_dirty`（含 `state.is_changed()`），而不是
+    /// `in_state(AppState::Map)`——后者会在"离开"那一刻把系统挡住，
+    /// 于是整备页上压着上一次的选路面板，而它看起来像"UI 层级错乱"。
+    ///
+    /// 这条专钉那个组合子：把 `state.is_changed()` 从 `map_dirty` 里删掉，
+    /// 第二次 `update` 就不会跑，`display` 停在 `Flex`，测试立刻红。
+    #[test]
+    fn 离开地图时面板收起() {
+        let data = crate::data::GameData::load().expect("配置应能加载");
+        let mut app = App::new();
+        app.insert_resource(State::new(AppState::Map))
+            .insert_resource(Route::start(&data.config))
+            .insert_resource(data)
+            .add_systems(Update, refresh_map.run_if(map_dirty));
+
+        let root = app.world_mut().spawn((Node::default(), MapRoot)).id();
+
+        app.update();
+        assert_eq!(
+            app.world().entity(root).get::<Node>().unwrap().display,
+            Display::Flex,
+            "在地图里应当显示"
+        );
+
+        // 整体换掉 `State`，等价于一次真实的状态迁移。
+        app.world_mut().insert_resource(State::new(AppState::Ready));
+        app.update();
+        assert_eq!(
+            app.world().entity(root).get::<Node>().unwrap().display,
+            Display::None,
+            "离开地图时必须收起——漏了 `state.is_changed()` 这条会红"
+        );
+    }
 
     /// 真配置。地图的形状全部来自 `rooms.ron` 的 `acts`，夹具再造一份
     /// 就等于测另一张图——而"位次怎么排"正是这些测试要钉住的东西。
