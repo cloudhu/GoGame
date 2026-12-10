@@ -27,7 +27,7 @@
 | 插件选型与接入 | 四步检索 + 三门槛 + `cargo tree -d`；查两级 `default-features`；接入后记一笔账；知道难点在领域才用插件 | `33§14` · `ecosystem.md §七` | 已实证：kira 音频与 inspector 各踩过一次套娃坑 |
 | 输入设备 | 11 种输入的状态/事件 API 映射；字符输入走 `Key::Character`；手柄热插拔与触摸/鼠标各自事件 | `35§18` · `advanced§4` | 项目只用 picking + 少量 `ButtonInput`，其余是备用 |
 | App 生命周期 | 四种 App 骨架、runner、退出条件、设置持久化（`IfChanged`/`Deferred` 防抖）、`info_once!` 防洪泛、无头运行 | `35§16` · `app-lifecycle.md` | 单帧截图用 `Screenshot`，别抄 headless_renderer |
-| 机制级解释 | 从调度 DAG、`QueryState` 原型匹配、观察者双 target、动态 `EventKey` 解释行为；用 `shuffle_seed` 把概率 bug 变稳定 | `engine§1/§2/§4b–4d` | 诚实清单仍有 4 项未读到机制级（见 §3） |
+| 机制级解释 | 从调度 DAG、`QueryState` 原型匹配、位集冲突、缓冲同步、观察者双 target、抽取交换解释行为；用 `shuffle_seed` 把概率 bug 变稳定 | `engine§1/§2/§4b–4h` | 原 4 项欠账已清零；§5 另列 5 项新边界 |
 | 验收与回归 | 写完判据要能写"拆掉修复就变红"的测试；最后跑 fmt + 全量 test + 两次 clippy（含 `inspector`） | `08` · `33§8` · 本仓闸门命令 | 测试全绿不等于判据有效，先看测试是不是真红过 |
 
 ## 1. 症状 → 首查（今天真实踩过的坑）
@@ -75,10 +75,13 @@
 |---|---|---|
 | 工程师 | 按官方用法写出地道 ECS，知道该用哪个 API | `32` `34` `33` 九条判据 + `ecs-patterns.md` |
 | 高级工程师 | 跨界正确（异步/加载/UI 形变），能判断"决定不用" | `advanced§3` `ui§5b` `app-lifecycle.md` + 105 例取舍表 |
-| 专家 | 从引擎机制解释行为，清楚哪层还是印象 | `engine§1/§2/§4b–4d` + `api§14d`，均带源码行号 |
+| 专家 | 从引擎机制解释行为，清楚哪层还是印象 | `engine§1/§2/§4b–4h` + `api§14d`，均带源码行号 |
 
-**没读到机制级（不装懂）**：`Access` 位集、`Deferred<T>`、自定义 `Traversal`、
-渲染抽取细节——遇需求时按 `docs/35 §0.5` 回头精读。
+**原 4 项欠账已于 12-10 清零**：`Access` 位集（§4e）、`Deferred<T>`（§4f）、
+自定义 `Traversal`（§4g）、渲染抽取（§4h），详见 §5。
+
+**仍未到机制级（不装懂）**：`FixedBitSet` 位运算内部、`CommandQueueRunner` 的 unsafe 不变量、
+抽取派生宏展开、pipelining 帧同步、父→子 `Traversal` 实现——遇需求时按 §5 回头精读。
 
 **读过但决定不用（不是漏洞）**：BSN（0.20 语法刚大改）、dioxus 热更系统、
 自定义资源格式 / 写盘 / 加工 / CDN、物理与固定步长组合。理由已写在
@@ -94,5 +97,24 @@
   两次 clippy（含 `inspector`）零错误。
 - **提交**：`2d219c6`（第九轮）、`054ebca`（第八轮）、`fbd4339`、`400cc08`
   四笔学习提交，连同今日其余 11 笔，均已推送 `origin/main`。
+
+## 5. 源码精读第十轮（2026-12-10）：把「权限声明」读到位集层
+
+读完官方案例后，回头补专家包诚实清单里最后四项机制，全部落在本项目能复现的源码版本上。
+
+| 机制 | 源码钉死的事实 | 可执行判据 |
+|---|---|---|
+| `Access` 位集（`engine§4e`） | `reads`/`writes` 是**可逆转位集**，`read_all()` O(1)；`archetypal` 只给 `Has`/`Allow`，永不冲突；冲突 = 读写两组位集相交；`With`/`Without` 是 DNF 下的不相交证明 | B0001 不是"两个 `&mut` 写法不好"，是同一 `ComponentId` 撞位集；`ParamSet` 藏冲突不减权限；`Option<&T>` 仍声明读权限；`Allow<T>` 不产生冲突 |
+| `Deferred` 队列（`engine§4f`） | `Deferred<T>` 只是 `&mut T: SystemBuffer`，`ReadOnlySystemParam`，只 `set_has_deferred()`；`CommandQueue` 是紧密字节队列，apply 一条后 `world.flush()`；`ApplyDeferred` 是空系统，执行器快照并清空 `unapplied_systems` 后独占落地 | `commands.spawn()` 后读不到 = 没权限 + 没同步，不是"排在后面"；命令里再排队的命令同轮消费；自定义缓冲要缩短 apply |
+| 自定义 `Traversal`（`engine§4g`） | 特征 52 行，`traverse(item, event) -> Option<Entity>`；默认 `&ChildOf` 向父；`PropagateEntityTrigger` 每跳 `set_event_target`；`propagate(false)` 只掐下一跳；**循环不检测** | 需要子→子/父→子传播要自己实现且防环；当前实体的其余观察者照跑，别把 `propagate(false)` 当取消 |
+| 渲染抽取（`engine§4h`） | 0.20 在 `bevy_extract` crate；`extract()` 用 `mem::replace` 把主世界整体搬进 `MainWorld` 资源，不是深拷贝；`SubEntity`/`MainEntity` 做 ID 映射；抽取 schedule 关掉自动 `ApplyDeferred` | 主世界抽取后的变化本帧不可见（1 帧延迟的源码依据）；两边 Entity id 不同；抽取阶段只读主世界且不落地命令 |
+
+**为什么这轮算「加深 ECS 理解」**：之前九条判据停在"该怎么写"，
+现在每条都能回答引擎为什么允许/阻止：`docs/33` 的权限声明是位集、
+禁用组件是换原型、`Allow` 是 archetypal 集合、`Commands` 不冲突但要同步、
+`event_target()` 每跳被改写、渲染世界慢一帧是世界所有权的临时交换。
+
+**新诚实边界**（写进专家包 §6）：`FixedBitSet` 内部、`CommandQueueRunner` 的 unsafe 不变量、
+抽取派生宏展开、pipelining 帧同步、父→子 `Traversal` 实现。
 
 > 下一条判据写进来时：更新本表对应能力行 + 症状表，再把 `README` 索引同步。
