@@ -157,8 +157,41 @@ fn main() -> AppExit {
     .add_plugins(bevy_kira_audio::AudioPlugin)
     .insert_resource(ClearColor(Color::srgb(0.04, 0.05, 0.08)))
     .insert_resource(data)
-    .insert_resource(pilot)
-    .add_plugins((
+    .insert_resource(pilot);
+
+    // ── 状态机：**全部在这里注册，插件里一个都不注册** ──
+    //
+    // # 为什么搬到装配层
+    //
+    // 这三个状态原来分别住在 `FlowPlugin`（`AppState` + `TurnPhase`）与
+    // `MenuPlugin`（`MenuState`）里。于是每个读 `State<…>` 的插件都多了一条
+    // **隐含依赖**："我必须排在那个插件之后"。而这条依赖的失败方式是最糟的一种——
+    // Bevy 会**跳过整个系统**，不报错、不警告，症状只是"菜单永远不显示"
+    // 或"ESC 全线失效"。
+    //
+    // 搬到装配层之后，"状态存在"在业务插件注册之前就是事实，任何插件在任何
+    // 位置读它都安全。剩下那几行注释里"必须排在 X 之后"的理由随之消失，
+    // 装配顺序退回成**纯可读性**问题。
+    //
+    // 这正是 52-card 那个 11 行 `main` 的做法（`docs/44 §3`）：状态在链首
+    // `init_state`，后面十来个插件彼此零依赖。它 605 行能跑起来，靠的不是省事，
+    // 是**不制造隐含顺序**。
+    //
+    // # 为什么不能更靠前
+    //
+    // `init_state` 需要 `StatesPlugin` 提供的 `StateTransition` schedule，
+    // 而它在 `DefaultPlugins` 里。放在 `App::new()` 之后立刻调，构建期就 panic：
+    // "The `StateTransition` schedule is missing"。
+    //
+    // 这条依赖**可以接受**——它当场炸，而不是静默跳过。判据因此可以写死：
+    // 构建期能查出来的顺序依赖留着，只在运行期表现成"某系统不跑"的才必须消掉。
+    //
+    // 三条的先后仍有意义：`add_sub_state` 要求父状态已存在。
+    app.init_state::<state::AppState>()
+        .add_sub_state::<state::TurnPhase>()
+        .add_sub_state::<menu::MenuState>();
+
+    app.add_plugins((
         BootstrapPlugin,
         BoardPlugin,
         // 单局推进要早于流程：它建的是 `Session`，而 `begin_battle`
@@ -171,16 +204,16 @@ fn main() -> AppExit {
         route::RoutePlugin,
         run::RunPlugin,
         FlowPlugin,
-        // 结算屏排在流程之后：它两个系统的运行条件都读 `State<AppState>`，
-        // 而那个资源是 `FlowPlugin` 的 `init_state` 插的。
+        // 结算屏：两个系统的运行条件都读 `State<AppState>`，而它在装配层
+        // 已经注册，所以这里的位置只影响可读性（`docs/44 §3`）。
         settle::SettlePlugin,
-        // 菜单排在 `FlowPlugin` 之后：`init_state::<AppState>()` 在那里，
-        // 而菜单的 `Startup` 要读 `State<AppState>` 定初始显隐。
-        // 顺序反了的话，读的是一个还不存在的资源（Bevy 会跳过整个系统，
-        // 于是菜单永远不显示——而它不会报错）。
+        // 菜单：`MenuState` 同样在装配层注册。此前它必须排在 `FlowPlugin`
+        // 之后（`init_state::<AppState>()` 在那里），顺序反了会让
+        // `Startup` 读一个不存在的资源、整个系统被静默跳过——菜单永远不显示，
+        // 而没有任何报错。那条依赖已经消掉了。
         menu::MenuPlugin,
-        // 序章：夹在主菜单与整备之间。排在 menu 之后是因为两者都可能
-        // 在同一帧写 NextState，而 menu 的按钮 observer 要先决定去哪。
+        // 序章：夹在主菜单与整备之间。两者都可能在同一帧写 `NextState`，
+        // 而 menu 的按钮 observer 要先决定去哪——这条顺序**是行为**，不是注册依赖。
         intro::IntroPlugin,
         HudPlugin,
         inspect::InspectPlugin,
@@ -219,10 +252,9 @@ fn main() -> AppExit {
         // 由 `SfxPlugin` 的 `Startup` 建，而这里只登记 `Update`，
         // 顺序其实不影响；写在这儿是为了让"设置和音频有关"看得见。
         settings::SettingsPlugin,
-        // ESC 的层表。必须排在 `MenuPlugin` 之后：它读 `State<MenuState>`，
-        // 而那个子状态是 `MenuPlugin` 的 `add_sub_state` 注册的。
-        // 反了的话读的是一个还不存在的状态类型（Bevy 会跳过整个系统，
-        // 于是 ESC 全线失效——而它不会报错）。
+        // ESC 的层表。它读 `State<MenuState>`，而那个子状态在装配层注册，
+        // 所以这里的位置不再影响它能不能读到（此前必须排在 `MenuPlugin` 之后，
+        // 反了则 ESC 全线失效且不报错）。
         //
         // 注意 `State<MenuState>` 在菜单之外**不存在**（子状态随父状态生灭），
         // 所以 `esc_back` 用的是 `Option<Res<State<MenuState>>>`。

@@ -24,9 +24,10 @@ pub struct FlowPlugin;
 
 impl Plugin for FlowPlugin {
     fn build(&self, app: &mut App) {
-        app.init_state::<AppState>()
-            .add_sub_state::<TurnPhase>()
-            .init_resource::<BattleLog>()
+        // `AppState` / `TurnPhase` 不在这里 `init_state`——它们在 `main` 的
+        // 装配层注册（`docs/44 §3`）。插件只管系统与资源，状态归装配层，
+        // 于是"谁先谁后"不再影响任何插件能不能读到状态。
+        app.init_resource::<BattleLog>()
             .init_resource::<AutoFlow>()
             .init_resource::<crate::enemy_preview::EnemyPreview>()
             .init_resource::<crate::enemy_preview::PreviewLog>()

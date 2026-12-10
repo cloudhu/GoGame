@@ -46,8 +46,9 @@ pub struct MenuPlugin;
 
 impl Plugin for MenuPlugin {
     fn build(&self, app: &mut App) {
+        // `MenuState` 在 `main` 的装配层注册（`docs/44 §3`）：子状态的
+        // `should_exist` 依赖父状态，而父状态 `AppState` 也在那里。
         app.init_resource::<MenuAutoTimer>()
-            .add_sub_state::<MenuState>()
             // `Startup` 里只做"要不要跳过菜单"这一件事：它是**时机**问题
             // （脚本第一帧就开点），不能等状态转换。
             .add_systems(Startup, skip_menu_for_script)

@@ -46,15 +46,19 @@ pub(crate) fn setup_hud(mut commands: Commands, data: Res<crate::data::GameData>
             Pickable::IGNORE,
         ))
         .with_children(|bar| {
-            bar.spawn(Node {
-                flex_direction: FlexDirection::Column,
-                row_gap: Val::Px(2.0),
-                ..default()
-            })
-            .with_children(|c| {
-                c.spawn((Text::new("水浒108"), text_style(14.0, INK), HudSlot::Status));
-                c.spawn((Text::new(""), text_style(11.5, INK_DIM), HudSlot::Hint));
-            });
+            // 左列：标题 + 状态。纯静态骨架，用 `children![]` 声明式写——
+            // 层级是关系组件（`ChildOf`），不是一次命令式操作（`docs/44 §2.6`）。
+            bar.spawn((
+                Node {
+                    flex_direction: FlexDirection::Column,
+                    row_gap: Val::Px(2.0),
+                    ..default()
+                },
+                children![
+                    (Text::new("水浒108"), text_style(14.0, INK), HudSlot::Status),
+                    (Text::new(""), text_style(11.5, INK_DIM), HudSlot::Hint),
+                ],
+            ));
 
             // ── Roadmap：三幕 × 五节点 ──
             //
@@ -147,11 +151,11 @@ pub(crate) fn setup_hud(mut commands: Commands, data: Res<crate::data::GameData>
                 BackgroundColor(PANEL),
                 BorderColor::all(LINE),
                 Pickable::IGNORE,
-            ))
-            .with_children(|card| {
-                card.spawn((Text::new("整备"), text_style(15.0, INK_HOT), HudSlot::Title));
-                card.spawn((Text::new(""), text_style(12.5, INK), HudSlot::Card));
-            });
+                children![
+                    (Text::new("整备"), text_style(15.0, INK_HOT), HudSlot::Title),
+                    (Text::new(""), text_style(12.5, INK), HudSlot::Card),
+                ],
+            ));
 
             // 战报：`min_height` 让"还没有交战记录"时也是一块完整的板，
             // 否则开局它会缩成一条细线，看起来像没画完。
@@ -167,18 +171,15 @@ pub(crate) fn setup_hud(mut commands: Commands, data: Res<crate::data::GameData>
                 BackgroundColor(PANEL),
                 BorderColor::all(LINE),
                 Pickable::IGNORE,
-            ))
-            .with_children(|log| {
-                log.spawn((Text::new("战报"), text_style(11.5, INK_DIM), HudSlot::Log));
-            });
+                children![(Text::new("战报"), text_style(11.5, INK_DIM), HudSlot::Log)],
+            ));
         });
 
     // ── 右侧：全队一览（参考图同侧，靠近棋盘右缘）──
-    commands
-        .spawn(panel_right(66.0, 236.0, 12.0))
-        .with_children(|list| {
-            list.spawn((Text::new("全队"), text_style(12.5, INK), HudSlot::Roster));
-        });
+    commands.spawn((
+        panel_right(66.0, 236.0, 12.0),
+        children![(Text::new("全队"), text_style(12.5, INK), HudSlot::Roster)],
+    ));
 
     // ── 开战按钮：右下、商店按钮上方 ──
     //
@@ -208,9 +209,7 @@ pub(crate) fn setup_hud(mut commands: Commands, data: Res<crate::data::GameData>
             // 真正要显式挂的是**文字**上的 `Pickable::IGNORE`——不挂它，
             // 鼠标停在字上时命中的是文字而不是按钮本体。
             BattleButton,
-        ))
-        .with_children(|b| {
-            b.spawn((
+            children![(
                 Text::new("开战"),
                 text_style(17.0, INK_HOT),
                 // 文字退出去：命中的应当是**按钮本体**。
@@ -218,8 +217,8 @@ pub(crate) fn setup_hud(mut commands: Commands, data: Res<crate::data::GameData>
                 // 但"我停的是不是那个按钮"就无从核对——工具与人都需要一个确定的答案。
                 Pickable::IGNORE,
                 HudSlot::Battle,
-            ));
-        })
+            )],
+        ))
         .observe(click_battle);
 
     // ── 敌情：开战按钮正上方 ──
@@ -231,32 +230,29 @@ pub(crate) fn setup_hud(mut commands: Commands, data: Res<crate::data::GameData>
     //
     // 标签写"敌 / 我"而不是"敌方战力 / 我方战力"：这两个数只用来做比值，
     // 名字越长，越容易被当成两个独立的成绩去比较。
-    commands
-        .spawn((
-            Node {
-                position_type: PositionType::Absolute,
-                // 让开属性面板：它右缘 12、宽 `PANEL_W`，再留 12 的间隔。
-                //
-                // 原来这里是 12（与属性面板同一列）。两块同时出现时——
-                // 钉住一尊英雄就会——"相克 金×15%"直接叠在属性正文上，
-                // 而这两个数恰好是布阵时要放在一起看的。
-                right: Val::Px(crate::inspect::PANEL_W + 24.0),
-                bottom: Val::Px(172.0),
-                width: Val::Px(150.0),
-                flex_direction: FlexDirection::Column,
-                align_items: AlignItems::FlexEnd,
-                ..default()
-            },
+    commands.spawn((
+        Node {
+            position_type: PositionType::Absolute,
+            // 让开属性面板：它右缘 12、宽 `PANEL_W`，再留 12 的间隔。
+            //
+            // 原来这里是 12（与属性面板同一列）。两块同时出现时——
+            // 钉住一尊英雄就会——"相克 金×15%"直接叠在属性正文上，
+            // 而这两个数恰好是布阵时要放在一起看的。
+            right: Val::Px(crate::inspect::PANEL_W + 24.0),
+            bottom: Val::Px(172.0),
+            width: Val::Px(150.0),
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::FlexEnd,
+            ..default()
+        },
+        Pickable::IGNORE,
+        children![(
+            Text::new(""),
+            text_style(11.0, INK_DIM),
             Pickable::IGNORE,
-        ))
-        .with_children(|b| {
-            b.spawn((
-                Text::new(""),
-                text_style(11.0, INK_DIM),
-                Pickable::IGNORE,
-                HudSlot::Enemy,
-            ));
-        });
+            HudSlot::Enemy,
+        )],
+    ));
 
     commands.insert_resource(HudCache::default());
 }
