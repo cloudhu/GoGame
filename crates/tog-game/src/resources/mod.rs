@@ -16,3 +16,4 @@
 pub(crate) mod board;
 pub(crate) mod card;
 pub(crate) mod enemy;
+pub(crate) mod rand;

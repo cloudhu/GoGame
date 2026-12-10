@@ -26,7 +26,7 @@ pub(crate) fn offer_is_deployed(card: &Card, roster: &Roster) -> bool {
 ///    症状是"货架上的卡双击没反应"，而手牌是好的——因为手牌早就改成增量了。
 /// 2. **整排重排一次。** 三张卡是三层嵌套节点（框/立绘/文案/色带），
 ///    买一张牌重建整排等于重排四次。
-/// 3. **指纹本身要拼字符串。** 它每帧跑（`refresh_card_ui` 无 `run_if`），
+/// 3. **指纹本身要拼字符串。** 它每帧都跑（那台系统当时没有 `run_if`），
 ///    于是每帧两次 `Vec<String>` + `join` —— 一个纯为"要不要重建"而生的分配。
 ///
 /// 现在判据变成**逐格比 `Card`**（`Card: PartialEq`）。这比指纹更严：
@@ -42,7 +42,23 @@ pub(crate) fn sync_shop_entities(
     shop: Res<Shop>,
     row: Query<Entity, With<ShopRow>>,
     cards: Query<(Entity, &SlotIndex, &HeroFace), With<InShop>>,
-    slots: Query<(Entity, &SlotIndex), With<OfferBg>>,
+    // 只认 `EmptyOfferSlot`，**不能**写 `With<OfferBg>`。
+    //
+    // `OfferBg` 被两个读者共用：「这一格底色该多亮」（`tint_offer_bg`）
+    // 与「这一格现在摆的是什么」（这里）。前者卡面和空框都要，于是
+    // `build_hero_face` 把 `OfferBg(i)` 插在**卡牌根实体**上，
+    // 而 `spawn_empty_slot` 把它插在**空框**上——同一个组件，两种实体。
+    //
+    // 用 `With<OfferBg>` 时这个查询会命中卡面：下面 `(Some(want), _)` 那条
+    // 分支先 `despawn(card)`、再 `despawn(slot_box)`，而 `slot_box` 就是那张
+    // 卡本身——同一实体 despawn 两次，而真正该删的空框被跳过。
+    // 实测症状是日志里每局几十条 `Encountered an error in command:
+    // Entity despawned`（实机 45 秒 27 条，改用标记后 0 条）。
+    //
+    // 判据（`docs/38 §7.4`）：**一个组件被两个语义不同的消费者共用时，
+    // 至少有一个消费者需要自己的筛选依据**——而且那个依据应该是**正面**的
+    // （"我是空框"），不是补集（"我带 OfferBg 但不是卡"）。
+    slots: Query<(Entity, &SlotIndex), With<EmptyOfferSlot>>,
 ) {
     let Some(row) = row.iter().next() else {
         return;
@@ -128,6 +144,7 @@ fn spawn_empty_slot(commands: &mut Commands, slot: usize) -> Entity {
             BorderColor::all(LINE),
             OfferBg(slot),
             SlotIndex(slot),
+            EmptyOfferSlot,
         ))
         .id();
     commands.spawn((
@@ -144,8 +161,8 @@ fn spawn_empty_slot(commands: &mut Commands, slot: usize) -> Entity {
 /// 建三块固定界面：底部手牌栏、右下体力、居中商店。
 ///
 /// 全部绝对定位：UI 要像参考图那样"浮在战场上"，就不能占掉中间那块给棋盘。
-/// 手牌和货架的**内容**不在这里建——它们随买卖变化，由 [`refresh_card_ui`]
-/// 按内容指纹重建，骨架只建一次。
+/// 手牌和货架的**内容**不在这里建——它们随买卖变化，由 [`sync_hand_entities`]
+/// 与 [`sync_shop_entities`] 逐格增量对齐，骨架只建一次。
 pub(crate) fn setup_card_ui(mut commands: Commands) {
     // ── 手牌栏：底部居中，空容器，卡由 `sync_hand_entities` 补 ──
     let hand_root = commands

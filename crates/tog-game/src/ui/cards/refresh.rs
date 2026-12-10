@@ -1,40 +1,38 @@
 //! refresh —— 由 ui/cards.rs 拆分而来。
+//!
+//! # 一条系统回答一个问题
+//!
+//! 这里曾经是 `refresh_card_ui`：一条系统同时管商店显隐、体力文本、人口提示、
+//! 升级按钮、天赋进度、提示行、货架底色——七件事。它的参数是两个"包"
+//! （`CardWorld` / `CardNodes`），而包的作用正是把七件事挤进一个签名里。
+//!
+//! 拆开之后判据只有一条：**每条系统只读它必须回应的那几个资源**，
+//! 于是"什么时候该跑"变成一个可以写在签名上的事实（`run_if`），
+//! 而不是"反正每帧都跑一遍"。这与 diplopod 的
+//! `movement.run_if(on_timer(..))`、`game_over.run_if(on_message::<GameOver>)`
+//! 是同一个动作：**让触发条件出现在装配处，而不是藏在系统体里**。
+//!
+//! # 卡面不在这里建
+//!
+//! 手牌的增删由 `sync_hand_entities` 负责（比对 `Hand.slots` 与实体，
+//! 只动差异的那几张），布局由 `sync_hand_layout` 负责；货架同理，
+//! 由 `sync_shop_entities` 负责。这里曾经是一段"拼指纹 → 变了就整排
+//! despawn 重铺"的代码，它的三个代价写在 `sync_shop_entities` 的文档里。
+//!
+//! 拖拽期间的"冻结重建"也随之消失：不再重建，就没有"把正在拖的那张炸掉"
+//! 这条路径。这比加一个 `if dragging` 的守卫更根本——守卫只是在绕开
+//! 重建的副作用，而不是消灭重建本身。
 
 use super::*;
 
 // ── 每帧刷新 ──────────────────────────────────────────────────────────
 
-/// 每帧：显隐、文本、买得起与否。
+/// 商店面板显隐。**只读 `Shop.open`**。
 ///
-/// # 卡面不在这里建
-///
-/// 手牌的增删由 `sync_hand_entities` 负责（比对 `Hand.slots` 与实体，
-/// 只动差异的那几张），布局由 `sync_hand_layout` 负责；货架同理，
-/// 由 `sync_shop_entities` 负责。这里曾经是一段"拼指纹 → 变了就整排
-/// despawn 重铺"的代码，它的三个代价写在 `sync_shop_entities` 的文档里。
-///
-/// 拖拽期间的"冻结重建"也随之消失：不再重建，就没有"把正在拖的那张炸掉"
-/// 这条路径。这比加一个 `if dragging` 的守卫更根本——守卫只是在绕开
-/// 重建的副作用，而不是消灭重建本身。
-///
-/// # 参数只剩两个
-///
-/// 读的一包（[`CardWorld`]）、节点查询一包（[`CardNodes`]）。
-/// 指纹（`UiSig`）与命令一起离场：整排重建删掉之后，这里不再增删任何实体。
-pub(crate) fn refresh_card_ui(world: CardWorld, nodes: CardNodes) {
-    let CardWorld {
-        shop,
-        stamina,
-        pilot,
-        data,
-        toast,
-    } = world;
-    let CardNodes {
-        mut root,
-        mut texts,
-        mut offer_bgs,
-    } = nodes;
-    // ① 商店显隐
+/// 从 `refresh_card_ui` 里拆出来的第一件事，理由最直白：它写的是
+/// `ShopRoot` 的 `Node.display`，与其余六件事没有任何共享数据。
+/// 合在一起时，"改一下体力字号"和"商店开没开"住在同一个函数里。
+pub(crate) fn show_shop(shop: Res<Shop>, mut root: Query<&mut Node, With<ShopRoot>>) {
     let want = if shop.open {
         Display::Flex
     } else {
@@ -45,15 +43,26 @@ pub(crate) fn refresh_card_ui(world: CardWorld, nodes: CardNodes) {
             node.display = want;
         }
     }
+}
 
-    // ② 卡面实体：不在这里增删。
-    //
-    // 手牌由 `sync_hand_entities`（比对 `Hand.slots` 与实体，只动差异的那几张）、
-    // 货架由 `sync_shop_entities`（同上，逐格比 `Card`）负责，两者都排在
-    // 这条系统之前并 `chain()` 过——所以下面的底色与文本读到的，
-    // 就是这一帧最终的那批实体。
-
-    // ③ 固定文本
+/// 卡面上的固定文本：体力、人口、升级按钮、天赋进度、提示行。
+///
+/// # 为什么这五格还在一条系统里
+///
+/// 它们共用**一次查询**（`CardUi` 一个枚举 + 一个 `Query`）。拆成五条就要给
+/// 每一格一个标记组件，于是五条查询互相之间必须写 `Without` 链来让 Bevy
+/// 静态证明不冲突——那是本项目已经推翻过一次的形状（见 `components/card.rs`
+/// 对 `CardUi` 的说明）。
+///
+/// 合起来的那一份代价是"要读四个资源"，而它被 `run_if` 收在装配处：
+/// 四个资源都没变时，这条系统整帧不跑。
+pub(crate) fn refresh_card_texts(
+    stamina: Res<Stamina>,
+    pilot: Res<Pilot>,
+    data: Res<GameData>,
+    toast: Res<Toast>,
+    mut texts: Query<(&CardUi, &mut Text, &mut TextColor)>,
+) {
     for (slot, mut text, mut color) in &mut texts {
         let (next, ink) = match *slot {
             CardUi::Stamina => (
@@ -139,8 +148,17 @@ pub(crate) fn refresh_card_ui(world: CardWorld, nodes: CardNodes) {
             color.0 = ink;
         }
     }
+}
 
-    // ⑤ 买得起 / 买不起只改卡底亮度，不重建
+/// 货架底色：买得起 / 买不起 / 已购入。
+///
+/// 只改亮度、不重建（重建会把 picking 的连击计数与拖拽状态一起扔掉，
+/// 见 `CardBorder` 的注释）。
+pub(crate) fn tint_offer_bg(
+    shop: Res<Shop>,
+    stamina: Res<Stamina>,
+    mut offer_bgs: Query<(&OfferBg, &mut BackgroundColor), Without<CardUi>>,
+) {
     for (bg, mut color) in &mut offer_bgs {
         let want = match shop.offers.get(bg.0) {
             Some(Some(card)) if card.cost <= stamina.current => CARD_BG,

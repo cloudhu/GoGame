@@ -180,8 +180,9 @@ pub(crate) fn sync_talent_effects(
     // 已经夹在 `0..=u32::MAX` 内，这个 `as` 是精确的。
     stamina.reroll_cost = reroll as u32;
 
-    // ② 手牌格：只扩不缩。空槽是 `None`，扩格不产生任何实体，
-    //    卡面的重建由 `refresh_card_ui` 的签名变化驱动。
+    // ② 手牌格：只扩不缩。空槽是 `None`，扩格不产生任何实体；
+    //    下一次 `sync_hand_entities` 因为 `Hand` 变过而重跑，多出来的格子
+    //    自然保持空着，不需要在这里碰实体。
     let base_slots = i32::from(data.config.economy.stamina.hand_slots);
     let want = (base_slots + i32::from(bonus.hand_delta)).max(1);
     // `want >= 1` 且来自 i32（上界远小于 usize），转换精确。

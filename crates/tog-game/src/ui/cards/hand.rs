@@ -1,22 +1,18 @@
-//! hand —— 由 ui/cards.rs 拆分而来。
+//! hand —— 手牌实体：多退少补、横向排布。
+//!
+//! # 实体的死活只由这里决定
+//!
+//! 规则层（开锦囊 / 用效果牌 / 穿装备 / 买卡）**只写 `Hand.slots`**，
+//! 从不直接 despawn 卡面。以前每个消费者都配一句 `drop_hand_entity`
+//! 自己去删实体，结果是同一条事实有两个写者——`OfferBg` 那个
+//! "同一实体 despawn 两次"的缺陷（`docs/38 §7.4`）就是这一类的下场。
+//!
+//! 现在删掉那句之后，"这一格空了 → 卡面跟着消失"由
+//! [`sync_hand_entities`] 在一次对齐里完成，同一帧（`SimSet::Project`
+//! 排在所有写规则的系统之后）。
 
 use super::*;
 use crate::components::card::compose_card;
-
-/// 从手牌删掉某一格的实体。
-///
-/// **视图要一起清**：`sync_hand_entities` 单向对齐（视图 → 实体），
-/// 只 despawn 实体而留着视图的话，下一帧同步会认为"这一格还有牌"，
-/// 于是把牌又建回来——玩家看到的是"牌打出去了又弹回来"。
-pub(crate) fn drop_hand_entity(
-    commands: &mut Commands,
-    cards: &Query<(Entity, &SlotIndex), With<InHand>>,
-    slot: usize,
-) {
-    if let Some((entity, _)) = cards.iter().find(|(_, s)| s.0 == slot) {
-        commands.entity(entity).despawn();
-    }
-}
 
 /// 建一张手牌实体：**只声明"这是哪张牌、在第几格"**。
 ///

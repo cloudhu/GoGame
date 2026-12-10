@@ -214,30 +214,29 @@ pub(crate) fn auto_refresh(state: Res<State<AppState>>, mut wallet: CardWallet) 
 /// 加一个 0.6 秒计时器只会让"装备什么时候上身"变成一件要读代码才知道的事。
 pub(crate) fn auto_use_special(
     state: Res<State<AppState>>,
-    hand: Res<Hand>,
-    mut special: MessageWriter<SpecialPlay>,
-    mut equip: MessageWriter<EquipRequest>,
+    cards: Query<(&SlotIndex, &PlayKind), With<InHand>>,
+    mut intents: Intents,
 ) {
     if !crate::flags::get().auto_deploy || *state.get() != AppState::Ready {
         return;
     }
-    let Some((slot, is_gear)) = hand.slots.iter().enumerate().find_map(|(i, s)| {
-        let c = s.as_ref()?;
-        // 英雄牌走布阵，不在这条路上。
-        if c.as_hero().is_some() {
-            return None;
-        }
-        Some((i, matches!(c, HandCard::Gear(_))))
-    }) else {
+    // 按槽位从左到右挑第一张非布阵牌。问的是实体（`PlayKind`），
+    // 不是 `Hand.slots`——与点击、拖拽同一条判据。
+    let Some((slot, kind)) = cards
+        .iter()
+        .filter(|(_, kind)| **kind != PlayKind::Deploy)
+        .min_by_key(|(slot, _)| slot.0)
+        .map(|(slot, kind)| (slot.0, *kind))
+    else {
         return;
     };
-    if is_gear {
+    if kind == PlayKind::Equip {
         // 自动路径没有"拖给谁"这一步，交给结算自选：挑穿得最少的一尊
-        // （`god_id: None`）。**不能**走 `SpecialPlay`——那条路现在只负责
-        // 提示玩家"装备要拖到英雄身上"，牌不会被消耗，于是每帧重发同一条，
+        // （`god_id: None`）。**不能**走"松手就结算"那条——那条路只提示
+        // 玩家"装备要拖到英雄身上"，牌不会被消耗，于是每帧重发同一条，
         // 装备在自动局里永远上不了身。
-        equip.write(EquipRequest { slot, god_id: None });
+        intents.equip.write(EquipRequest { slot, god_id: None });
     } else {
-        special.write(SpecialPlay { slot });
+        intents.poke(kind, slot);
     }
 }

@@ -1635,3 +1635,364 @@ fn 手牌内容一致时不换实体() {
         "内容一致时实体必须原地不动（双击与拖拽靠它）"
     );
 }
+
+// ── 触发条件：`run_if(resource_changed::<T>)` 的两个方向 ────────────────
+//
+// 本轮把四条"每帧无条件对账"的系统挂上了 `run_if`（`docs/38 §4`）。
+// 这类改动最危险的失败方式不是"慢"，而是**首帧不跑**：
+// 界面一片空白，直到玩家买第一张牌，而它不报错。
+//
+// `resource_changed` 在首次运行是否成立，取决于资源插入那一刻的 change tick
+// 与系统 `last_run` 的比较——Bevy 里 `Tick(0)` 是个边界，读文档判断不了。
+// 所以下面的测试**实际把系统挂进 schedule 跑 `app.update()`**，
+// 而不是 `run_system_once`：后者会绕过 `run_if`，测了个寂寞。
+
+/// `show_shop` 挂着 `run_if(resource_changed::<Shop>)`。
+///
+/// 两个方向都要测：
+/// - **首帧必须画**：`Shop` 是插入进来的，这一帧就该按它收起；
+/// - **资源没动必须不画**：把 `display` 手动改成一个脏值，它要原样留着。
+///   "留着"才证明确实跳过了；"改回去了"只证明它还在跑。
+#[test]
+fn 商店显隐只在开关变过时才写() {
+    let mut shop = shop_with(1);
+    shop.open = false;
+
+    let mut app = App::new();
+    app.insert_resource(shop);
+    app.add_systems(Update, show_shop.run_if(resource_changed::<Shop>));
+    let root = app.world_mut().spawn((ShopRoot, Node::default())).id();
+
+    app.update();
+    assert_eq!(
+        app.world().get::<Node>(root).map(|n| n.display),
+        Some(Display::None),
+        "首帧就该按 open=false 收起。这里是 Flex，说明 `resource_changed` \
+         把「刚插入」当成了「没变过」——那会让商店永远打不开"
+    );
+
+    // 不碰 `Shop`，手动写一个既不是 Flex 也不是 None 的值。
+    app.world_mut().get_mut::<Node>(root).unwrap().display = Display::Grid;
+    app.update();
+    assert_eq!(
+        app.world().get::<Node>(root).map(|n| n.display),
+        Some(Display::Grid),
+        "`Shop` 没变，这条系统不该跑"
+    );
+
+    app.world_mut().resource_mut::<Shop>().open = true;
+    app.update();
+    assert_eq!(
+        app.world().get::<Node>(root).map(|n| n.display),
+        Some(Display::Flex),
+        "开关变了必须重画"
+    );
+}
+
+/// 数一下场上有几张手牌实体。
+fn hand_entities(app: &mut App) -> usize {
+    let world = app.world_mut();
+    let mut q = world.query_filtered::<Entity, With<InHand>>();
+    q.iter(world).count()
+}
+
+/// `sync_hand_entities` 挂着 `run_if(resource_changed::<Hand>)`。
+///
+/// 与上面同一个机制，但赌注更大：它写的是**卡牌实体本身**。
+/// 首帧不跑 = 开局手牌区永远空白；数据变了不跑 = 买到的牌不上屏。
+///
+/// # 它同时钉住本轮**接受的那个代价**
+///
+/// 对账不再修复"脱轨的删除"。以前这条系统每帧跑，谁把一张手牌实体删掉，
+/// 下一帧就会补回来；现在只有 `Hand` 变过才补。
+///
+/// 这条代价之所以可以接受，是因为**规则层已经不再直接删实体**（本轮
+/// 删掉了 `drop_hand_entity` 与 `apply_hand_ops` 里那句 despawn）：
+/// 四个消费者（开锦囊 / 用效果 / 穿装备 / 布阵）都只写 `Hand.slots`，
+/// 实体的生死只由这条系统决定。下面那段断言就是那句"只有一个写者"的凭据：
+/// 将来若有人新增一条"只删实体不写视图"的路径，这条测试会在这里拦住。
+#[test]
+fn 手牌实体只在视图变过时才对齐() {
+    let mut app = App::new();
+    app.insert_resource(Hand {
+        slots: vec![None; 3],
+    });
+    app.add_systems(Update, sync_hand_entities.run_if(resource_changed::<Hand>));
+    app.world_mut().spawn((HandRoot, Node::default()));
+    app.world_mut().spawn((HandEmptyHint, Node::default()));
+
+    app.update();
+    assert_eq!(hand_entities(&mut app), 0, "空手牌不该建卡");
+
+    app.world_mut().resource_mut::<Hand>().slots[0] = Some(HandCard::Trick);
+    app.update();
+    assert_eq!(hand_entities(&mut app), 1, "视图里有牌就该补一张实体");
+
+    // 只删实体、不碰 `Hand`：这一帧不该补回来。
+    let victim = {
+        let world = app.world_mut();
+        let mut q = world.query_filtered::<Entity, With<InHand>>();
+        q.iter(world).next().expect("上一段刚建了一张")
+    };
+    app.world_mut().entity_mut(victim).despawn();
+    app.update();
+    assert_eq!(
+        hand_entities(&mut app),
+        0,
+        "`Hand` 没变，这一帧不该跑——`0` 说明 run_if 生效；\
+         若这里是 1，说明对账仍在每帧兜底，而生产代码并不依赖那条兜底"
+    );
+
+    // 视图再变一次：它要一次把两格都对齐（不只看变的那一格）。
+    app.world_mut().resource_mut::<Hand>().slots[1] = Some(HandCard::Trick);
+    app.update();
+    assert_eq!(
+        hand_entities(&mut app),
+        2,
+        "视图一变就该整排对齐：第 0 格被删掉的实体要补回来，第 1 格要新建"
+    );
+}
+
+/// 货架每一格恰好一个实体；**空框与卡面靠正面标记区分**。
+///
+/// # 缺陷的形状
+///
+/// `OfferBg` 被两个读者共用：卡面（`click_offer` 反查下标）、空框（`tint_offer_bg`
+/// 上底色）。于是生产里**两种实体**都有它：`build_hero_face` 把它插在卡牌根实体，
+/// `spawn_empty_slot` 把它插在空框。
+///
+/// `sync_shop_entities` 的 `slots` 查询原本是 `With<OfferBg>`，于是它会命中卡面。
+/// 后果：`(Some(want), _)` 分支先 `despawn(card)`、再 `despawn(slot_box)`，
+/// 而 `slot_box` 就是那张卡本身——同一实体 despawn 两次。真正该删的空框
+/// （如果存在）反被跳过。
+///
+/// # 它为什么钉得住
+///
+/// 这个缺陷**没有状态后果**：第二次 `despawn` 被 Bevy 的错误处理器吞掉，
+/// 场上结果一样。可见症状只有日志——实测修复前自动局 45 秒 **27 条**
+/// `Encountered an error in command: Entity despawned`，改用正面标记后 **0 条**。
+/// 状态断言抓不住，于是这条测试改钉**使修法成立的那条不变量**：
+/// 「空框带 `EmptyOfferSlot`，卡面不带」。少了这个标记，`slots` 查询就只能
+/// 退回去认 `OfferBg`，而那就必然认到牌。
+///
+/// 白盒的地方只有一处：裸 World 里没有 observer，`build_hero_face` 不会跑，
+/// 所以手工把 `OfferBg` 补到卡面上——不补，两种实体在测试里就不长得一样。
+#[test]
+fn 货架每格恰好一个实体且空框带正面标记() {
+    use bevy::ecs::system::RunSystemOnce;
+
+    let mut world = World::new();
+    world.insert_resource(shop_with(3));
+    let row = world.spawn(ShopRow).id();
+    world.run_system_once(sync_shop_entities).expect("首铺");
+
+    // 让卡面的组件形状与生产一致（见上面"白盒的地方"）。
+    for (slot, e) in row_slots(&world, row) {
+        if world.get::<CardRoot>(e).is_some() {
+            world.entity_mut(e).insert(OfferBg(slot));
+        }
+    }
+
+    let slots = row_slots(&world, row);
+    assert_eq!(
+        slots.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+        vec![0, 1, 2],
+        "每一格一个实体，按槽位排"
+    );
+
+    for (slot, e) in slots {
+        if world.get::<CardRoot>(e).is_some() {
+            assert!(
+                world.get::<EmptyOfferSlot>(e).is_none(),
+                "第 {slot} 格是牌，不该带空框标记——带了就会被 `slots` 查询认成空框"
+            );
+        } else {
+            assert!(
+                world.get::<EmptyOfferSlot>(e).is_some(),
+                "第 {slot} 格是空框，必须带 `EmptyOfferSlot`。\
+                 否则 `slots` 查询只能退回认 `OfferBg`，而那只会在卡面上认到牌自己\
+                 （同一实体 despawn 两次，实机每局几十条 WARN）"
+            );
+        }
+    }
+}
+
+// ── 消费者抽象：`PlayKind` + 三种请求 ────────────────────────────────
+//
+// 这一组钉的是 `docs/38 §2.3` 那条改动的两条契约：
+//
+// 1. **分派只有一处**：`Intents::poke` 只处理"没有落点"的牌（锦囊 / 效果），
+//    布阵与装备返回 `false`，落点由调用方按输入形状决定。
+// 2. **三种牌各有一个消费者**：开锦囊只写手牌，用效果牌只落账 + 清槽。
+//    它们互不相识——加一种牌不会回到这两条系统里改 match。
+
+/// 拨一下四种牌，看哪两种被"就地处理"了。
+///
+/// # 它为什么值得一条测试
+///
+/// `poke` 是点击、拖拽结束、自动局三条入口共用的**唯一分派点**。它一旦
+/// 开始对布阵牌返回 `true`，双击与拖拽就会被一条"松手即出牌"的暗规则
+/// 抢走落点——而症状是"拖到空格松手，牌却打到了随机格"。
+#[test]
+fn 拨一下只处理没有落点的两种牌() {
+    #[derive(Resource, Default)]
+    struct Seen {
+        handled: Vec<bool>,
+        opened: Vec<usize>,
+        used: Vec<usize>,
+    }
+
+    fn poke_all(mut intents: Intents, mut seen: ResMut<Seen>) {
+        for kind in [
+            PlayKind::Deploy,
+            PlayKind::Equip,
+            PlayKind::Open,
+            PlayKind::Use,
+        ] {
+            let handled = intents.poke(kind, 7);
+            seen.handled.push(handled);
+        }
+    }
+
+    fn record(
+        mut open: MessageReader<OpenTrick>,
+        mut used: MessageReader<UseEffect>,
+        mut seen: ResMut<Seen>,
+    ) {
+        seen.opened.extend(open.read().map(|m| m.slot));
+        seen.used.extend(used.read().map(|m| m.slot));
+    }
+
+    let mut app = App::new();
+    app.init_resource::<Seen>()
+        .add_message::<PlayRequest>()
+        .add_message::<OpenTrick>()
+        .add_message::<UseEffect>()
+        .add_message::<EquipRequest>()
+        .add_systems(Update, (poke_all, record).chain());
+    app.update();
+
+    let seen = app.world().resource::<Seen>();
+    assert_eq!(
+        seen.handled,
+        vec![false, false, true, true],
+        "只有锦囊与效果牌该被就地处理：布阵要落点、装备要对象。\
+         这里若变成 [true, ..]，拖到空格松手会被一条「松手即出牌」的暗规则抢走落点"
+    );
+    assert_eq!(seen.opened, vec![7], "锦囊请求没发出去");
+    assert_eq!(seen.used, vec![7], "效果牌请求没发出去");
+}
+
+/// 开一张锦囊：**同一格**换出一张效果牌，档位按打开这一刻的等级。
+///
+/// # 为什么断言"同一格"而不是"手牌多了一张"
+///
+/// 同格替换是这个机制的语义。换成"腾出一格再加一张"的话，玩家会看到
+/// 手牌栏抖一下，而他要的东西没有出现在原处——这类改动不会让任何
+/// 状态断言变红，只会让手感变差，所以必须钉住槽位。
+#[test]
+fn 开锦囊换出同格的效果牌() {
+    let data = GameData::load().expect("测试要能读到 config 目录");
+    let pilot = Pilot::from_config(&data.config);
+    let mut app = App::new();
+    app.insert_resource(data)
+        .insert_resource(pilot)
+        .insert_resource(Hand {
+            slots: vec![Some(HandCard::Trick)],
+        })
+        .insert_resource(Rng::default())
+        .insert_resource(Toast::default())
+        .insert_resource(State::new(AppState::Ready))
+        .add_message::<OpenTrick>()
+        .add_systems(Update, resolve_open_trick);
+
+    app.world_mut().write_message(OpenTrick { slot: 0 });
+    app.update();
+
+    let hand = app.world().resource::<Hand>();
+    match hand.slots[0].as_ref() {
+        Some(HandCard::Effect(e)) => {
+            assert!(!e.id.is_empty(), "效果牌要带上配置 id，日志靠它归因");
+        }
+        other => panic!("第 0 格应该是一张效果牌，实际是 {other:?}"),
+    }
+}
+
+/// 用一张效果牌：**先清账再结算**，账上加上了、牌离手了。
+///
+/// # 它同时钉住"只写视图"
+///
+/// 这条系统不再自己 despawn 卡面（`commands` / `cards` 两个参数已经删掉），
+/// 实体的生死归 `sync_hand_entities`。所以这里的世界里根本没有卡面实体，
+/// 它也必须正常工作——这正是"规则层不认识表现层"的意思。
+#[test]
+fn 用掉效果牌就落账并清槽() {
+    let c = tog_config::Config::load_dir(&tog_config::Config::default_dir()).expect("配置应能加载");
+    let rules = c.rules().expect("grades.ron 应能折成规则包");
+    let plan = c.run_plan(1).expect("幕一应能装配");
+    let session = crate::run::Session {
+        run: crate::run::build_run(&plan, &rules),
+        plan,
+        rank_levels: c.shop.pools.rank_levels,
+        merge_levels: c.shop.pools.same_name_levels,
+        merge_max: c.shop.pools.same_name_max_stacks,
+        awake_mult: c.shop.pools.awake_pv_mult,
+        pact_need: 3,
+        rallied: false,
+        round_no: None,
+        xp_round: 0,
+    };
+    let data = crate::data::GameData {
+        config: c.clone(),
+        rules,
+        dir: tog_config::Config::default_dir(),
+    };
+
+    let forge = crate::forge::Forge::new(&data);
+    let mut app = App::new();
+    app.insert_resource(data)
+        .insert_resource(Pilot::from_config(&c))
+        .insert_resource(session)
+        .insert_resource(forge)
+        .insert_resource(crate::gear::GearPool::from_config(&c))
+        .insert_resource(CardPool::for_test(Vec::new()))
+        .insert_resource(Roster::empty(6))
+        .insert_resource(Stamina {
+            current: 3,
+            max: 9,
+            per_turn: 3,
+            reroll_cost: 1,
+        })
+        .insert_resource(Hand {
+            slots: vec![Some(HandCard::Effect(EffectCard {
+                id: "test_stamina".to_string(),
+                name: "试".to_string(),
+                desc: "体力 +4".to_string(),
+                kind: EffectKind::Stamina(4),
+            }))],
+        })
+        .insert_resource(Rng::default())
+        .insert_resource(Toast::default())
+        .insert_resource(State::new(AppState::Ready))
+        .add_message::<UseEffect>()
+        .add_systems(Update, resolve_use_effect);
+
+    app.world_mut().write_message(UseEffect { slot: 0 });
+    app.update();
+
+    assert!(
+        app.world().resource::<Hand>().slots[0].is_none(),
+        "打出即消耗：牌必须离手"
+    );
+    assert_eq!(
+        app.world().resource::<Stamina>().current,
+        7,
+        "体力 +4 要真的落到账上（3 → 7）。这里若还是 3，说明 `poke` 发出了请求\
+         但消费者没认出来——两条系统之间只靠消息类型对齐，没有任何一处共享状态"
+    );
+    assert!(
+        app.world().resource::<Toast>().text.contains("体力"),
+        "提示行要说明落了什么账，实际是 {:?}",
+        app.world().resource::<Toast>().text
+    );
+}

@@ -39,7 +39,6 @@ use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 
 use crate::cards::{CardPool, Hand, Shop, Stamina, Toast};
-use crate::components::card::{InHand, SlotIndex};
 use crate::components::god::GodRoot;
 use crate::data::GameData;
 use crate::deploy::Deploy;
@@ -154,12 +153,11 @@ pub struct Deployer<'w, 's> {
     pub insp: ResMut<'w, Inspector>,
     /// 操作反馈。
     pub toast: ResMut<'w, Toast>,
-    /// 手牌实体。
+    /// 整备阶段的随机源：双击 / `Enter` 要"系统替玩家挑一格"。
     ///
-    /// 施加 [`HandOp`] 时要按槽位找到"那一张牌"，而槽位住在实体上——
-    /// 不是住在 `Hand.slots` 里。这个查询就是"视图之外的另一半真相"：
-    /// 视图回答"第 3 格有没有牌"，查询回答"第 3 格那张牌是哪个实体"。
-    pub hand_cards: Query<'w, 's, (Entity, &'static SlotIndex), With<InHand>>,
+    /// 归在这里而不是让每个入口各带一个 `ResMut<Rng>`：四个入口都要它，
+    /// 而它本来就是"把一张手牌落到格子上"这件事的一部分。
+    pub rng: ResMut<'w, crate::rand::Rng>,
 }
 
 // 为什么 `CardPool` 不在这里（即使撤回手牌要用它）：

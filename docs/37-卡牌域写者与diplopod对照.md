@@ -186,14 +186,18 @@ diplopod 的 `DiplopodSegments(Vec<Entity>)` 存句柄，因为蛇只需要顺�
 
 | 项 | 规模 | 状态 |
 |---|---|---|
-| `Hand.slots` → 删投影 | 113 处 | **本轮完成**（删 149 行；存值保留，见 §6.2） |
-| `Shop.offers: Vec<Option<Card>>` → 实体 | 35 处 | 未动。最小的一处；`offers[i] = None` 应改成 `remove::<HeroFace>()` |
-| `Roster.gods: Vec<GodEntry>` → 实体 | 191 处 | 未动。`GodRoot { id }` 是"指向 Resource 行的句柄"，要连 `tog-core` 的 id 映射一起动 |
-| `Toast::show/warn/awake`（`&mut self` 方法） | 72 处 | 未动。应改实体 + `Lifetime` |
-| `refresh_card_ui` 是 100+ 行上帝系统 | 1 处 | 未动。应按动词拆开，用 `resource_changed::<T>` 驱动 |
+| `Hand.slots` → 删投影 | 113 处 | **完成**（删 149 行；存值保留，见 §6.2） |
+| `refresh_card_ui` 是 100+ 行上帝系统 | 1 处 | **已完成**——拆成 `show_shop` / `refresh_card_texts` / `tint_offer_bg`，按 `resource_changed` 驱动（`docs/38 §7.3`） |
+| `sync_*_entities` 每帧无条件对账 | 3 条 | **已完成**——挂 `run_if`（`docs/38 §7.3`） |
+| `Shop.offers: Vec<Option<Card>>` → 实体 | 见 `docs/38 §8` 的重新计数 | 未动。最小的一处；`offers[i] = None` 应改成 `remove::<HeroFace>()` |
+| `Roster.gods: Vec<GodEntry>` → 实体 | 见 `docs/38 §8` | 未动。`GodRoot { id }` 是"指向 Resource 行的句柄"，要连 `tog-core` 的 id 映射一起动 |
+| `Toast::show/warn/awake`（`&mut self` 方法） | 72 处 | 未动。应改实体 + `Lifetime`；三个时长（2.6/3.4/4.2）也该进 RON |
 
-"没做"与"决定不做"是两件事。上表前两项是**没做**（有明确下一步）；
+"没做"与"决定不做"是两件事。上表后三项是**没做**（有明确下一步）；
 §6 的两项是**决定不做**（有判据与证据）。两者都不该被下一轮当成漏洞重复补。
+
+`docs/38 §8` 另外记下了两条**决定不做**（消费者抽象、`sync_shop_entities` 的
+O(n²)）以及各自的理由——那两条看起来像欠账，实际上是把它们留在原地的成本更低。
 
 ---
 

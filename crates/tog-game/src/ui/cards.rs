@@ -19,14 +19,21 @@
 //! | [`panel`] | 卡牌面板骨架与货架摆放 |
 //! | [`hand`] | 手牌实体多退少补与横向排布 |
 //! | [`interact`] | 热键、点击、拖拽、选中 |
-//! | [`auto`] | 自动演示时的买与刷 |
-//! | [`resolve`] | 装备穿戴与特殊牌结算 |
+//! | [`intent`] | 手势层能发出的三类请求（开锦囊 / 用效果 / 穿装备） |
+//! | [`autoplay`] | 自动演示时的买与刷 |
+//! | [`trick`] | 锦囊牌的消费者：开一张，得一张效果牌 |
+//! | [`effect`] | 效果牌的消费者：把载荷落进账本 |
+//! | [`effects`] | 七种效果载荷各自的落点，一种一个文件 |
+//! | [`equip`] | 装备牌的消费者：穿到某尊身上 |
 //! | [`refresh`] | 把状态刷到屏幕上、提示行计时 |
 //! | [`round`] | 回合开始（体力、货架、天赋） |
 //! | [`talent`] | 天赋册与棋手经验 |
 //!
+//! 三种"非布阵牌"各有自己的消费者，互不相识（`docs/38 §2.3`）：
+//! 加一种牌 = 加一条消息 + 一个文件，已有的消费者一行不动。
+//!
 //! 本文件只留三样：**共享状态**（[`Shop`] / [`Stamina`] / [`Toast`]）、
-//! **系统参数**（`CardWorld` / `CardNodes` / `CardWallet`）、**装配**（[`CardPlugin`]）。
+//! **系统参数**（[`CardWallet`]）、**装配**（[`CardPlugin`]）。
 //! 这三样都是"多个职能都要用"，留在门面里才不会让子模块互相依赖。
 //!
 //! # 数值全在 `economy.ron`
@@ -69,6 +76,7 @@ pub(crate) use crate::forge::Forge;
 pub(crate) use crate::gear::GearPool;
 pub(crate) use crate::hud::{INK, INK_DIM, INK_HOT, LINE, PANEL, text_style};
 pub(crate) use crate::pilot::Pilot;
+pub(crate) use crate::rand::Rng;
 pub(crate) use crate::run::Session;
 pub(crate) use crate::state::AppState;
 pub(crate) use crate::ui::card_text::{card_subtitle, gear_subtitle};
@@ -85,17 +93,22 @@ pub(crate) use crate::resources::card::{CardPool, Hand};
 
 // ── 子模块 ────────────────────────────────────────────────────────────
 
-mod auto;
+mod autoplay;
 mod deck;
+mod edge;
+mod effect;
+mod effects;
+mod equip;
 mod face;
 mod hand;
+mod intent;
 mod interact;
 mod panel;
 mod refresh;
-mod resolve;
 mod round;
 mod shop;
 mod talent;
+mod trick;
 
 #[cfg(test)]
 mod tests;
@@ -103,17 +116,21 @@ mod tests;
 // 每个子模块的项回收到门面：兄弟模块靠 `use super::*;` 拿到它们，
 // 外部照旧写 `crate::cards::X`。被跨模块调用的项在各自文件里标 `pub(crate)`——
 // 这是 bin crate，`pub(crate)` 就是"整个程序可见"，再收窄只会让门面导不出来。
-pub(crate) use auto::*;
+pub(crate) use autoplay::*;
 pub(crate) use deck::*;
+pub(crate) use edge::*;
+pub(crate) use effect::*;
+pub(crate) use equip::*;
 pub(crate) use face::*;
 pub(crate) use hand::*;
+pub(crate) use intent::*;
 pub(crate) use interact::*;
 pub(crate) use panel::*;
 pub(crate) use refresh::*;
-pub(crate) use resolve::*;
 pub(crate) use round::*;
 pub(crate) use shop::*;
 pub(crate) use talent::*;
+pub(crate) use trick::*;
 
 // ── 共享状态 ──────────────────────────────────────────────────────────
 
@@ -243,62 +260,25 @@ impl Toast {
 }
 
 pub(crate) use crate::components::card::{
-    CardBorder, CardRoot, CardUi, EffectFace, GearFace, HandEmptyHint, HandRoot, HeroFace, InHand,
-    InShop, OfferBg, PilotBookBody, PilotBookButton, PilotBookRoot, PilotUpgradeButton, ShopButton,
-    ShopRoot, ShopRow, SlotIndex, TrickFace,
+    CardBorder, CardRoot, CardUi, EffectFace, EmptyOfferSlot, GearFace, HandEmptyHint, HandRoot,
+    HeroFace, InHand, InShop, OfferBg, PilotBookBody, PilotBookButton, PilotBookRoot,
+    PilotUpgradeButton, PlayKind, ShopButton, ShopRoot, ShopRow, SlotIndex, TrickFace,
 };
 
 // ── 系统参数 ──────────────────────────────────────────────────────────
 //
-// 卡牌侧有这么两包东西：**看清一屏要读的** 与 **按键能改的**。
-// 它们的字段几乎一样，差别就在可写性上——而这个差别不能抹掉：
-// 把两者合成一个带 `ResMut` 的结构体，`refresh_card_ui` 就会被迫声明
-// 写权限，于是它和任何读商店/手牌的系统都不能并行，
-// 而"重画一屏"本来只需要读。
+// 卡牌侧只剩一包：**按键能改的**。
 //
-// 同名的字段放在两个包里是刻意的：一侧读、一侧写，读者一眼看得出
-// "这个系统能改什么"。
-
-/// 卡牌 UI 的只读来源。
-#[derive(SystemParam)]
-pub(crate) struct CardWorld<'w> {
-    /// 商店候选与开关。
-    pub(crate) shop: Res<'w, Shop>,
-    /// 体力。
-    pub(crate) stamina: Res<'w, Stamina>,
-    /// 棋手（阶位上限与人口）。
-    pub(crate) pilot: Res<'w, Pilot>,
-    /// 配置与规则。
-    pub(crate) data: Res<'w, GameData>,
-    /// 提示行。
-    pub(crate) toast: Res<'w, Toast>,
-}
-
-/// 卡牌 UI 的节点查询。
-///
-/// 三个查询，一个带 `&mut`。它们只在一个系统里用——收成一份之后，
-/// `refresh_card_ui` 的签名只剩"读什么、改什么"，与业务顺序无关的东西不再占位置。
-///
-/// 曾经还有 `shop_row` 与 `offer_cards` 两项（"货架整排重建时要删的那批实体"），
-/// 随整排重建一起删掉了：现在货架的增删归 `sync_shop_entities`，
-/// 它自己开查询——**一个系统要删的实体，应该由删它的那个系统查**。
-#[derive(SystemParam)]
-pub(crate) struct CardNodes<'w, 's> {
-    /// 商店面板根节点（显隐）。
-    pub(crate) root: Query<'w, 's, &'static mut Node, With<ShopRoot>>,
-    /// 卡面上的文字。
-    pub(crate) texts: Query<'w, 's, (&'static CardUi, &'static mut Text, &'static mut TextColor)>,
-    /// 候选卡的底色（买得起 / 买不起）。
-    ///
-    /// `Without<CardUi>` 是必需的：这两个查询都碰 `&mut Text`/背景色一类的东西，
-    /// 只有互相声明"不含对方的标记"才能让 Bevy 静态证明不冲突。
-    pub(crate) offer_bgs:
-        Query<'w, 's, (&'static OfferBg, &'static mut BackgroundColor), Without<CardUi>>,
-}
+// 曾经还有两包只读的（`CardWorld` / `CardNodes`），它们是
+// `refresh_card_ui` 一条系统管七件事的产物——包的作用就是把七件事
+// 挤进一个签名。那条系统拆成三条之后（`show_shop` / `refresh_card_texts` /
+// `tint_offer_bg`），每条只读它必须回应的那几个资源，包就没有存在理由了。
+//
+// 判据：**参数包不是"整洁"，是把多个职责藏进一个名字。** 拆完还需要的包
+// 才是真需要的。`CardWallet` 留下来，是因为它确实是一组同生共死的写权限：
+// 买一张牌就是同时改商店、手牌、体力、提示，四者缺一不可。
 
 /// 按键能改的卡牌状态。
-///
-/// 与 [`CardWorld`] 的区别只有一处：这里的商店、手牌、体力、提示是 `ResMut`。
 #[derive(SystemParam)]
 pub(crate) struct CardWallet<'w> {
     /// 商店候选与开关。
@@ -335,7 +315,8 @@ impl Plugin for CardPlugin {
             .add_observer(on_gear_face_added)
             .add_observer(on_effect_face_added)
             .add_observer(on_trick_face_added)
-            .add_message::<SpecialPlay>()
+            .add_message::<OpenTrick>()
+            .add_message::<UseEffect>()
             .add_message::<EquipRequest>()
             .add_systems(Startup, setup_card_ui)
             .add_systems(
@@ -347,14 +328,17 @@ impl Plugin for CardPlugin {
                     card_hotkeys.in_set(crate::state::SimSet::Input),
                     buy_pilot_xp.in_set(crate::state::SimSet::Input),
                     pilot_book_hotkey.in_set(crate::state::SimSet::Input),
-                    // 非英雄牌的结算与买卡同一个时序：都在 `Input` 组、
-                    // 都在 `refresh_card_ui` 之前，于是"牌用掉了"与
-                    // "手牌栏重画"在同一帧里成立。
+                    // 非布阵牌的结算与买卡同一个时序：都在 `Input` 组、
+                    // 都在 `SimSet::Project` 的四条界面系统之前，于是"牌用掉了"
+                    // 与"手牌栏重画"在同一帧里成立。
                     // 放到 `Derive` 组会让手牌栏晚一帧更新——玩家看到
                     // 那张牌还在原地闪一下，然后消失。
-                    resolve_special_plays.in_set(crate::state::SimSet::Input),
-                    // 装备牌的结算。与上面同一个组、同一条理由（都在 `Input`、
-                    // 都在 `refresh_card_ui` 之前）。
+                    //
+                    // 三条各管一种牌，互不相识：锦囊只读配置 / 等级 / 随机源，
+                    // 效果牌要动七处账本，装备牌只动装备池——分成三条之后
+                    // 开一张锦囊不必对那七处账本取写权限（`docs/38 §2.3`）。
+                    resolve_open_trick.in_set(crate::state::SimSet::Input),
+                    resolve_use_effect.in_set(crate::state::SimSet::Input),
                     resolve_equip_requests.in_set(crate::state::SimSet::Input),
                     // 自动局里没人点牌，所以非英雄牌要靠这一条自动用掉。
                     // 排在结算之前（同一组内靠插入顺序）——不保证也只是一帧的事。
@@ -380,22 +364,55 @@ impl Plugin for CardPlugin {
                         .before(auto_refresh),
                     sync_talent_effects.in_set(crate::state::SimSet::Derive),
                     sync_roster_capacity.in_set(crate::state::SimSet::Derive),
-                    // 手牌与货架：先对齐实体（多退少补），再排布局，最后才轮到
-                    // 其他 UI 刷新。三者必须**串行**：布局要读到本帧补建的实体，
-                    // 而 `Commands` 是延迟的——`chain()` 会在中间插一次
-                    // `apply_deferred`，这就是它必须在这里而不是并列的原因。
+                    // 手牌与货架：先对齐实体（多退少补），再排布局。
                     //
-                    // `SimSet::Project` 是这四条的另一条前提：它们读的是
-                    // `Hand` / `Shop` 的**本帧终值**，所以必须排在所有写规则的
-                    // 系统之后。此前这四条不在任何集里，顺序由注册顺序碰巧决定
-                    // ——"买一张、下一帧才上屏"就是那条隐含顺序失守时的症状。
+                    // 三者必须**串行**：布局要读到本帧补建的实体，而 `Commands`
+                    // 是延迟的——`chain()` 会在中间插一次 `apply_deferred`，
+                    // 这就是它必须在这里而不是并列的原因。
+                    //
+                    // `SimSet::Project` 是另一条前提：它们读的是 `Hand` / `Shop`
+                    // 的**本帧终值**，所以必须排在所有写规则的系统之后。此前
+                    // 这几条不在任何集里，顺序由注册顺序碰巧决定——"买一张、
+                    // 下一帧才上屏"就是那条隐含顺序失守时的症状。
+                    //
+                    // 两条 `run_if` 是本轮从 diplopod 学到的（`docs/38 §4`）：
+                    // **对账系统不该常驻**。数据没变时它无事可做，而"每帧无条件
+                    // 对账"这件事本身就在说：模型和视图从来没有被信任过一致。
+                    // diplopod 没有对账系统，因为它的实体就是事实；本项目的事实
+                    // 在 `Hand` / `Shop`，于是至少要让对账**只在事实变过时**发生。
                     (
-                        sync_hand_entities,
-                        sync_hand_layout,
-                        sync_shop_entities,
-                        refresh_card_ui,
+                        sync_hand_entities.run_if(resource_changed::<Hand>),
+                        sync_hand_layout.run_if(resource_changed::<Hand>),
+                        sync_shop_entities.run_if(resource_changed::<Shop>),
                     )
                         .chain()
+                        .in_set(crate::state::SimSet::Project),
+                    // 界面刷新：一条系统回答一个问题，触发条件写在装配处。
+                    //
+                    // 它们曾经是同一条 `refresh_card_ui`（七个问题、两个参数包）。
+                    // 拆开之后每条只读它必须回应的资源，于是"什么时候该跑"
+                    // 从"反正每帧都跑"变成签名上的一句话——与 diplopod 的
+                    // `game_over.run_if(on_message::<GameOver>)` 同一个动作。
+                    //
+                    // 要排在同步之后：它们画的是**本帧补建**的那批实体。
+                    show_shop
+                        .run_if(resource_changed::<Shop>)
+                        .in_set(crate::state::SimSet::Project)
+                        .after(sync_shop_entities),
+                    tint_offer_bg
+                        .run_if(resource_changed::<Shop>.or_else(resource_changed::<Stamina>))
+                        .in_set(crate::state::SimSet::Project)
+                        .after(sync_shop_entities),
+                    // 文本要读四个资源，其中 `GameData` 装配后不再变，不进条件。
+                    //
+                    // `Toast` 的 `ttl` 每帧递减，所以一条提示在屏上期间这条系统
+                    // 本来就会每帧跑——这是对的：玩家看到的是倒计时，不是静态文本。
+                    refresh_card_texts
+                        .run_if(
+                            resource_changed::<Stamina>
+                                .or_else(resource_changed::<Pilot>)
+                                .or_else(resource_changed::<Toast>),
+                        )
                         .in_set(crate::state::SimSet::Project),
                     refresh_pilot_book.in_set(crate::state::SimSet::Project),
                     debug_open_talent_book,

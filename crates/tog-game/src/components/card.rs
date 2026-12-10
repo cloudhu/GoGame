@@ -76,6 +76,42 @@ pub(crate) struct EffectFace(pub(crate) EffectCard);
 #[derive(Component)]
 pub(crate) struct TrickFace;
 
+// ── 「拨它一下会怎样」：消费者声明的抽象 ──────────────────────────────
+
+/// 一张牌被拨动（点击 / 拖拽松手）时该走哪条规则。
+///
+/// # 为什么要有这一层，而不是让每个消费者 `match` 四个 Face
+///
+/// 这是 diplopod `Obstacle` 那一角色的对应物（`docs/38 §2.3`）：
+///
+/// ```text
+/// diplopod  enum Obstacle { Food, Poison, Superfood, Antidote, Wall }
+///           check_collision: match obstacle { .. }   ← 不认识具体类型
+/// 本项目     枚举 PlayKind  { Deploy, Equip, Open, Use }
+///           手势层: match kind { .. }                ← 不认识具体 Face
+/// ```
+///
+/// Face 回答"它是什么"（筛选、表现、卡面都靠它），`PlayKind` 回答
+/// "拨它一下走哪条规则"（分派）。两者不是重复，是两种职责：
+/// Bevy 没有"按组件集合 match"的语法，一个标签配一个分派枚举是它给出的答案。
+///
+/// # 谁写它
+///
+/// 只有 [`crate::cards::attach_face`] 的调用点（`cards::spawn_hand_card`）写，
+/// 与 Face 同时插入。**加一种牌 = 在 `attach_face` 里加一条 arm**，
+/// 而三条消费路径（点击 / 拖拽 / 自动局）一行都不用改。
+#[derive(Component, Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PlayKind {
+    /// 英雄牌：选中待放置，或双击 / 拖到格子出牌。
+    Deploy,
+    /// 装备牌：必须拖到英雄身上（没有落点就只给提示，不消耗）。
+    Equip,
+    /// 锦囊牌：拨一下就开，开出的效果牌留在原格。
+    Open,
+    /// 效果牌：拨一下就生效，牌随即离手。
+    Use,
+}
+
 // ── 「在哪」 ────────────────────────────────────────────────────────
 
 /// 位置状态：这张牌在商店货架上。
@@ -108,6 +144,23 @@ pub(crate) enum CardUi {
 /// 商店候选卡的背景，随"买得起 / 买不起"变色。
 #[derive(Component, Clone, Copy)]
 pub(crate) struct OfferBg(pub(crate) usize);
+
+/// 「已购入」占位框。买走一格之后，那一格留一个空框，位置固定不塌缩。
+///
+/// # 为什么需要一个正面的标记，而不是 `Without<CardRoot>`
+///
+/// `OfferBg` 有一半是给底色用的（`tint_offer_bg`），于是**卡面与空框都挂它**。
+/// 要只找出空框，`Without<CardRoot>` 也能做到——但它定义的是**补集**：
+/// "凡是带 `OfferBg` 又不是卡的"。将来任何新实体（比如"锁定格""预售价签"）
+/// 只要带了 `OfferBg`，就会被当成空框，而那个错误不会报错，只会删错东西。
+///
+/// 正面标记说的是**它是谁**："这个实体就是那个空框"。加一种新实体时，
+/// 它不会被卷进来，除非有人显式给它挂上这个标记。
+///
+/// 判据与 diplopod 的 `OnGameScreen` 同源：**要按某件事筛实体，就给它一个
+/// 说的是那件事的组件**，不要用一串 `Without` 去逼近它。
+#[derive(Component)]
+pub(crate) struct EmptyOfferSlot;
 
 /// 商店根节点：只切 `Display`，不重建整棵子树。
 ///

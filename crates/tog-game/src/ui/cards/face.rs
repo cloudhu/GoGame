@@ -527,25 +527,34 @@ pub(crate) fn build_trick_face(
     );
 }
 
-/// 把「这张牌是什么」挂成组件。
+/// 把「这张牌是什么」与「拨它一下走哪条规则」一起挂成组件。
 ///
 /// 四个 Face 互斥，这里按 `HandCard` 的变体分派。看起来只是把 enum
 /// 拆成四个组件，但查询侧的差别是实质的：
 /// "手里有几张英雄牌"从 `hand.cards().filter(|c| c.as_hero().is_some())`
 /// 变成 `Query<&HeroFace, With<InHand>>`——筛选交给 archetype，不写 match。
+///
+/// # 这里是 `PlayKind` 唯一的写者
+///
+/// Face 与 [`PlayKind`] 必须同时插入：前者回答"它是什么"，后者回答
+/// "拨它一下走哪条规则"。分两处写就迟早有一处漏掉，而漏掉的症状是
+/// "这张牌点了没反应"——查起来要跨三个模块。
+///
+/// 一条 arm 就是一次登记：**加一种牌，只改这里**。点击、拖拽、自动局
+/// 三条入口读的都是 `PlayKind`，它们一行都不用动。
 pub(crate) fn attach_face(commands: &mut EntityCommands, card: &HandCard) {
     match card {
         HandCard::Hero(c) => {
-            commands.insert(HeroFace(c.clone()));
+            commands.insert((HeroFace(c.clone()), PlayKind::Deploy));
         }
         HandCard::Gear(g) => {
-            commands.insert(GearFace(g.clone()));
+            commands.insert((GearFace(g.clone()), PlayKind::Equip));
         }
         HandCard::Effect(e) => {
-            commands.insert(EffectFace(e.clone()));
+            commands.insert((EffectFace(e.clone()), PlayKind::Use));
         }
         HandCard::Trick => {
-            commands.insert(TrickFace);
+            commands.insert((TrickFace, PlayKind::Open));
         }
     }
 }

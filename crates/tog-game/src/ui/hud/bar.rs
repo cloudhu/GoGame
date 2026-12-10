@@ -1,59 +1,9 @@
-//! HUD：把规则层的数字搬上屏幕。
+//! bar —— 顶栏 / 侧栏 / 战报：把规则层的数字搬上屏幕。
 //!
-//! # 为什么先做文字 HUD
-//! `docs/13 I5` 记的是"等级、倍率、档位只打到控制台"。控制台的问题不是不好看，
-//! 是**没法在同一个画面里对照**：想比较两尊神的倍率，要在滚动的日志里上下翻。
-//! 文字 HUD 把"当前选中 / 全队 / 战报"三块固定在一屏上，这一步就够验证"数值可读"了。
-//!
-//! 图标、血条、动画都留到美术阶段——它们解决的是"好看"，不是"读得懂"。
-//!
-//! # 布局为什么全是绝对定位
-//! 参考图（`docs/17`）的 UI 是"浮在战场上"的：四角各挂一块，中间整块留给棋盘。
-//! 用 flex 布局会让面板互相挤压，棋盘的可视面积随文字长短变化——
-//! 而棋盘是这个游戏唯一需要盯的东西。绝对定位把"面板占哪儿"写死，
-//! 文字变长只会换行，不会把棋盘顶掉。
-//!
-//! # 字体
-//! Bevy 0.20 的文字走 Parley，`TextFont::font` 可以是**字体族名**而不是资源句柄。
-//! 所以中文不需要往仓库里塞字体文件：直接点名系统字体，由 Parley 的字体数据库解析。
-//! 没装任何一款的机器会回落到 `sans-serif`，此时中文会缺字形——这是可接受的降级。
+//! 一条系统回答一个槽位，靠 [`HudCache`] 一比"变了才写"，
+//! 于是没有一个字符串会在值没变时被重新拼一遍。
 
-use bevy::prelude::*;
-use bevy::text::TextLayoutInfo;
-use tog_core::Rules;
-use tog_core::combat::Side;
-
-use crate::ctx::HudWorld;
-use crate::data::GameData;
-use crate::gear::GearPool;
-use crate::resources::board::{GodEntry, Roster};
-use crate::state::{AppState, BattleLog, BattleSession, TurnPhase};
-
-/// 中文字体族回退链。前两款 Windows 自带，后两款覆盖 macOS / Linux 常见发行版。
-const FONT_FAMILIES: &str = "Microsoft YaHei, SimHei, PingFang SC, Noto Sans CJK SC, sans-serif";
-
-/// 面板底色。半透明深色：既压住 3D 背景的辉光，又不至于把棋盘全挡住。
-pub(crate) const PANEL: Color = Color::srgba(0.03, 0.04, 0.07, 0.78);
-
-/// 面板描边。比底色亮一档，勾出"这是一块面板"，但不抢视线。
-pub(crate) const LINE: Color = Color::srgba(0.55, 0.60, 0.78, 0.35);
-
-/// 正文色。
-pub(crate) const INK: Color = Color::srgb(0.86, 0.88, 0.93);
-
-/// 次要信息色。
-pub(crate) const INK_DIM: Color = Color::srgb(0.55, 0.60, 0.70);
-
-/// 强调色（选中的神名、体力）。
-pub(crate) const INK_HOT: Color = Color::srgb(1.00, 0.82, 0.42);
-
-/// 面板圆角。
-const RADIUS: f32 = 6.0;
-
-/// 模态面板底色。比 `PANEL` 更不透明：它盖在棋盘正中，
-/// 0.78 会让底下的神像透上来，三行字直接读不清。
-const MODAL: Color = Color::srgba(0.03, 0.04, 0.07, 0.96);
-
+use super::*;
 /// 「开战」按钮。只用来给观察者挂事件，没有状态。
 ///
 /// `pub(crate)` 是为了让 `input_sim` 能找到它并合成一次点击——
@@ -64,51 +14,6 @@ pub(crate) struct BattleButton;
 /// HUD 插件。
 pub struct HudPlugin;
 
-impl Plugin for HudPlugin {
-    fn build(&self, app: &mut App) {
-        app.add_systems(Startup, (setup_hud, setup_talent_panel))
-            // 三选一的两个系统必须排在 `refresh_hud` 之后：
-            // 面板显隐与 HUD 文本在同一帧写，谁先谁后决定玩家看到的是
-            // "升级了"还是"升到一半"。显式 `after` 比依赖注册顺序稳。
-            .add_systems(
-                Update,
-                (
-                    // 只在与 HUD 有关的数据变过时才重画。交战中例外（见 `hud_dirty`）：
-                    // 状态行里挂着实时的 elapsed 与血线。
-                    refresh_hud.run_if(hud_dirty),
-                    refresh_talent_panel
-                        .after(refresh_hud)
-                        .run_if(resource_changed::<crate::pilot::Pilot>),
-                    // 三选一挂起时，商店与天赋册都必须收起：三块面板都在
-                    // 屏幕中央，叠在一起谁都读不全（商店货架压天赋标题）。
-                    // 排在上面那条之后：升级那一刻面板先摆出来，再收别人。
-                    close_panels_for_talent
-                        .after(refresh_talent_panel)
-                        .run_if(resource_changed::<crate::pilot::Pilot>),
-                    pick_talent_keys
-                        .after(refresh_talent_panel)
-                        .in_set(crate::state::SimSet::Input),
-                    // Roadmap 读的是 `Route`，而它每走一站才变一次。
-                    //
-                    // # 2026-12-10 修正：这里原先挂着一句错的判据
-                    //
-                    // 旧注释说"`resource_changed` 在 `Route` 被 `ResMut` 借过之后
-                    // 一律判为变过（Bevy 按可变借用记账），挂条件省不下什么"。
-                    // 源码不是这样：`change_detection/traits.rs` 的
-                    // `change_detection_mut_impl!` 只在 **`DerefMut`** 里调
-                    // `set_changed()`，`Deref`（只读）一个字都不写。
-                    //
-                    // 也就是说 `let r = table.route.clone()` / `table.route.taken()`
-                    // 这类只读访问**不置脏**，只有 `*table.route = ...` 才置脏。
-                    // 于是这个条件真的能省下每帧 15 个节点的 `stop_state` 重算
-                    // 与四次 `to_srgba()` 颜色分支——旧注释凭印象把优化否掉了。
-                    refresh_roadmap.run_if(resource_changed::<crate::route::Route>),
-                    probe_ui,
-                ),
-            );
-    }
-}
-
 /// HUD 的六个文本格子。
 ///
 /// 用一个枚举而不是六个 `#[derive(Component)]` 标记：Bevy 要求同帧写入的多个
@@ -116,7 +21,7 @@ impl Plugin for HudPlugin {
 /// `Without<…>` 链。枚举 + 单查询没有这个问题，也和 `board.rs` 的 `GodPart`、
 /// `cards.rs` 的 `CardUi` 同构。
 #[derive(Component, Clone, Copy, PartialEq, Eq, Debug)]
-enum HudSlot {
+pub(crate) enum HudSlot {
     /// 顶部主状态行。
     Status,
     /// 顶部操作提示行。
@@ -141,14 +46,14 @@ impl HudSlot {
     /// 缓存数组与 `probe_ui` 的 `Local` 都按它定长。这两个长度以前是手写的
     /// （一个 8、一个 6），于是 `probe_ui` 在 `Battle` / `Enemy` 上越界崩了一次——
     /// **同一个枚举的长度写了两遍，就一定会有一遍是旧的**。
-    const COUNT: usize = 8;
+    pub(crate) const COUNT: usize = 8;
 
     /// 全部变体，顺序即 [`Self::index`] 的返回值。
     ///
     /// 只给测试用：生产路径不需要遍历槽位，而它存在的意义是让
     /// `槽位表覆盖全部变体且下标连续` 有一份**手写清单**可以去对。
     #[cfg(test)]
-    const ALL: [Self; Self::COUNT] = [
+    pub(crate) const ALL: [Self; Self::COUNT] = [
         Self::Status,
         Self::Hint,
         Self::Title,
@@ -160,7 +65,7 @@ impl HudSlot {
     ];
 
     /// 缓存下标。顺序与 [`HudCache`] 对齐。
-    fn index(self) -> usize {
+    pub(crate) fn index(self) -> usize {
         match self {
             Self::Status => 0,
             Self::Hint => 1,
@@ -176,485 +81,9 @@ impl HudSlot {
 
 /// 上一帧写进 UI 的文本。内容没变就不写——重写会触发整段文本重排。
 #[derive(Resource, Default)]
-struct HudCache([String; HudSlot::COUNT]);
+pub(crate) struct HudCache([String; HudSlot::COUNT]);
 
-/// 文本样式。字号用 `FontSize::Px`，颜色单独给 `TextColor`。
-pub(crate) fn text_style(size: f32, color: Color) -> (TextFont, TextColor) {
-    (
-        // 必须用 `FontSource::families`（CSS 字体族列表）而不是 `with_family`：
-        // 后者把整串当成**一个**族名，逗号分隔的列表会一个都匹配不上，
-        // 结果是文字整块不渲染——不是缺字形，是什么都不画。
-        TextFont {
-            font: FontSource::families(FONT_FAMILIES),
-            font_size: FontSize::Px(size),
-            ..default()
-        },
-        TextColor(color),
-    )
-}
-
-/// 一块**钉在右边**的绝对定位面板：底色 + 描边 + 圆角 + 内边距。
-///
-/// 为什么钉 `right` 而不是 `left`：面板宽度固定，但窗口不是——写死
-/// `left: 1032` 在 1080 宽（DPI 缩放后）会直接出右边界。
-/// 左边那一列已经改成 flex 竖排（见 `setup_hud`），所以这里只管右边。
-fn panel_right(top: f32, width: f32, padding: f32) -> (Node, BackgroundColor, BorderColor) {
-    (
-        Node {
-            position_type: PositionType::Absolute,
-            right: Val::Px(12.0),
-            top: Val::Px(top),
-            width: Val::Px(width),
-            padding: UiRect::all(Val::Px(padding)),
-            flex_direction: FlexDirection::Column,
-            row_gap: Val::Px(4.0),
-            border: UiRect::all(Val::Px(1.0)),
-            border_radius: BorderRadius::all(Val::Px(RADIUS)),
-            ..default()
-        },
-        BackgroundColor(PANEL),
-        BorderColor::all(LINE),
-    )
-}
-
-/// 天赋三选一的面板根节点（全屏居中容器）。
-///
-/// 用"常驻 + 切 `Display`"而不是"每次升级 spawn 一次"：
-/// `Text` 一 spawn 就要重排版整段，而升级是密集发生的（一波可能连升两级）。
-/// 常驻节点只改字符串，省掉实体增删的那一帧抖动——截图里最难看的就是那帧。
-#[derive(Component)]
-struct TalentRoot;
-
-/// 面板里的正文（标题 + 已拿列表）。
-#[derive(Component)]
-struct TalentBody;
-
-/// 三选一里的一行（可悬停查详情）。
-#[derive(Component)]
-struct TalentRow(usize);
-
-/// 天赋行的文字。文字 `Pickable::IGNORE`，命中的是行本体。
-#[derive(Component)]
-struct TalentRowText(usize);
-
-fn setup_talent_panel(mut commands: Commands) {
-    commands
-        .spawn((
-            Node {
-                position_type: PositionType::Absolute,
-                left: Val::Px(0.0),
-                right: Val::Px(0.0),
-                top: Val::Px(0.0),
-                bottom: Val::Px(0.0),
-                justify_content: JustifyContent::Center,
-                align_items: AlignItems::Center,
-                display: Display::None,
-                ..default()
-            },
-            // 根节点不挡点击：面板本身挡（见子节点）。
-            // 根节点铺满全屏，若它可拾取，玩家点棋盘边缘都会被它吃掉，
-            // 而症状是"某些格子点不动"——极难归因。
-            Pickable::IGNORE,
-            TalentRoot,
-        ))
-        .with_children(|root| {
-            root.spawn((
-                Node {
-                    width: Val::Px(540.0),
-                    padding: UiRect::all(Val::Px(18.0)),
-                    flex_direction: FlexDirection::Column,
-                    row_gap: Val::Px(6.0),
-                    border: UiRect::all(Val::Px(1.0)),
-                    border_radius: BorderRadius::all(Val::Px(RADIUS)),
-                    ..default()
-                },
-                BackgroundColor(MODAL),
-                BorderColor::all(INK_HOT),
-            ))
-            .with_children(|panel| {
-                // 标题 + 三张可悬停的天赋行。三行各自是实体：
-                // 检查面板要回答"我悬停的是哪一张天赋"，整块 Text 做不到——
-                // 它只有一个实体，三行共用一个身份。
-                panel.spawn((Text::new(""), text_style(13.0, INK), TalentBody));
-                for i in 0..3 {
-                    panel
-                        .spawn((
-                            Node {
-                                width: Val::Percent(100.0),
-                                padding: UiRect::all(Val::Px(3.0)),
-                                border_radius: BorderRadius::all(Val::Px(4.0)),
-                                ..default()
-                            },
-                            BackgroundColor(Color::srgba(0.10, 0.12, 0.18, 0.75)),
-                            // 天赋面板里的行可拾取：悬停要看详情。
-                            // 面板本身 Full-Screen 遮挡由中间那块 panel 承担，
-                            // 这里只占三行，不会吃掉棋盘。
-                            TalentRow(i),
-                            crate::inspect::Inspectable(crate::inspect::Target::Talent(i)),
-                        ))
-                        .observe(crate::inspect::hover_in)
-                        .observe(crate::inspect::hover_out)
-                        .observe(crate::inspect::pin_click)
-                        .with_children(|r| {
-                            r.spawn((
-                                Text::new(""),
-                                text_style(12.0, INK),
-                                Pickable::IGNORE,
-                                TalentRowText(i),
-                            ));
-                        });
-                }
-            });
-        });
-}
-
-/// 三选一挂起时收起商店与天赋册。
-///
-/// # 为什么必须互斥，而不是把面板挪开
-///
-/// 三选一面板在屏幕正中（540 宽）、商店在屏幕上方（`top: 9%`）、天赋册
-/// 在正中（560 宽）——三块抢的是同一片区域。把其中一块往下挪，它仍然
-/// 会与另一块相交，而"哪块在上面"取决于 spawn 顺序，那是玩家读不出来、
-/// 我们也说不清的一件事。
-///
-/// 规则简单到可以一句话说完：**同一时刻只开一块**。
-fn close_panels_for_talent(
-    pilot: Res<crate::pilot::Pilot>,
-    mut shop: ResMut<crate::cards::Shop>,
-    mut book: Query<&mut Node, With<crate::cards::PilotBookRoot>>,
-) {
-    if !pilot.has_pending_talent() {
-        return;
-    }
-    if shop.open {
-        shop.open = false;
-        println!("▶ 商店：收起（天赋三选一挂起）");
-    }
-    for mut node in &mut book {
-        if node.display != Display::None {
-            node.display = Display::None;
-            println!("▶ 天赋册：收起（天赋三选一挂起）");
-        }
-    }
-}
-
-/// 有待选天赋就显示面板，选完就收起。
-#[allow(clippy::type_complexity)]
-fn refresh_talent_panel(
-    pilot: Res<crate::pilot::Pilot>,
-    data: Res<GameData>,
-    mut root: Query<&mut Node, With<TalentRoot>>,
-    mut body: Query<&mut Text, (With<TalentBody>, Without<TalentRowText>)>,
-    mut rows: Query<(&TalentRow, &mut Node), (Without<TalentRowText>, Without<TalentRoot>)>,
-    mut labels: Query<(&TalentRowText, &mut Text), (Without<TalentBody>, Without<TalentRoot>)>,
-) {
-    let want = if pilot.has_pending_talent() {
-        Display::Flex
-    } else {
-        Display::None
-    };
-    for mut node in &mut root {
-        if node.display != want {
-            node.display = want;
-        }
-    }
-    let Some(offer) = pilot.pending_talent() else {
-        return;
-    };
-
-    let mut text = format!(
-        "【升级 · Lv{} · {}档】按 1 / 2 / 3 选一张 · 悬停看详情",
-        offer.level,
-        offer.tier.name()
-    );
-
-    // 三张卡各自的文字写进独立行节点；检查面板靠 TalentRow(i) 认身份。
-    for (row, mut node) in &mut rows {
-        let Some(id) = offer.ids.get(row.0) else {
-            node.display = Display::None;
-            continue;
-        };
-        node.display = Display::Flex;
-        let Some(t) = data.config.pilot.talents.items.iter().find(|t| &t.id == id) else {
-            continue;
-        };
-        // `Pending` 必须当场标出来。这张牌**留在池子里**是刻意的
-        // （金档只有 2 条已实装、彩档只有「赊账」一条，滤掉会让 Lv4 只剩两行、Lv6 只剩一张），
-        // 但它这一局什么都不会做——不写清楚，玩家会以为自己选了个强的。
-        let mark = if t.status == tog_config::pilot::TalentStatus::Live {
-            ""
-        } else {
-            "（未实装）"
-        };
-        let label = format!("{}　{}{}　— {}", row.0 + 1, t.name, mark, t.desc);
-        for (slot, mut label_text) in &mut labels {
-            if slot.0 == row.0 && label_text.0 != label {
-                label_text.0 = label.clone();
-            }
-        }
-    }
-
-    if !pilot.taken.is_empty() {
-        let names: Vec<&str> = pilot
-            .taken
-            .iter()
-            .filter_map(|id| {
-                data.config
-                    .pilot
-                    .talents
-                    .items
-                    .iter()
-                    .find(|t| &t.id == id)
-                    .map(|t| t.name.as_str())
-            })
-            .collect();
-        text.push_str(&format!("\n已拿：{}", names.join("、")));
-    }
-
-    for mut t in &mut body {
-        // 内容没变就不写：重写会触发整段文本重排，而本系统每帧都在跑。
-        if t.0 != text {
-            t.0 = text.clone();
-        }
-    }
-}
-
-/// 数字键 1/2/3 选取。
-///
-/// 为什么是键盘而不是三个按钮：这一版没有按钮的 hover/press 视觉，
-/// 一个"看起来能点但没有反馈"的方块比一行"按 1/2/3"更让人犹豫。
-/// 等有按钮样式时再把这三个按键映射到点击上即可，规则不用改。
-fn pick_talent_keys(
-    keys: Res<ButtonInput<KeyCode>>,
-    mut pilot: ResMut<crate::pilot::Pilot>,
-    data: Res<GameData>,
-    mut toast: ResMut<crate::cards::Toast>,
-    mut stamina: ResMut<crate::cards::Stamina>,
-    mut session: ResMut<crate::run::Session>,
-) {
-    if !pilot.has_pending_talent() {
-        return;
-    }
-    let pressed = keys.get_just_pressed().find_map(|k| match k {
-        KeyCode::Digit1 | KeyCode::Numpad1 => Some(0),
-        KeyCode::Digit2 | KeyCode::Numpad2 => Some(1),
-        KeyCode::Digit3 | KeyCode::Numpad3 => Some(2),
-        _ => None,
-    });
-    // 无人值守模式自动选第一张。
-    //
-    // 不这样做，`TOG_AUTOPLAY` / `TOG_SIM_INPUT` 会**卡死在这里**：
-    // 它们在整备页自动开战，而开战被三选一锁住，于是窗口停在面板上一动不动，
-    // 看起来像"游戏挂了"。这条只影响自动化开关，正常玩仍然要按键。
-    let idx = match pressed {
-        Some(i) => i,
-        None if auto_talent() => 0,
-        None => return,
-    };
-    let Some((cfg, tier)) = pilot.pick_talent(idx, &data.config) else {
-        return;
-    };
-    // 即时效果（赊账这类）：在**选牌这一帧**结算一次。
-    //
-    // 它不走 `TalentBonus`——那本账记的是"本局持续修正"，消费点是每帧
-    // 或每次结算。把它混进去，任何一个按帧读账的地方都会变成每帧 +20 体力。
-    // 这里也必须是唯一入口：如果只在界面里加、不在规则层留函数，
-    // 测试就只能靠点键盘，而那种测试没人会写。
-    let instant = crate::pilot::apply_instant(cfg.effect, &mut stamina, &mut session.run);
-    // 实装与否是卡面上的一个字段，不是两份真值：`live` 只在这里读一次。
-    if cfg.status == tog_config::pilot::TalentStatus::Live {
-        toast.show(match instant.as_deref() {
-            Some(line) => format!("天赋 · {}：{line}", cfg.name),
-            None => format!("天赋 · {}（{}档）：{}", cfg.name, tier.name(), cfg.desc),
-        });
-    } else {
-        toast.warn(format!(
-            "{}：{}档天赋还没实装，本局不生效",
-            cfg.name,
-            tier.name()
-        ));
-    }
-    println!(
-        "天赋：拿到「{}」（{}档·{}）{}· 已拿 {} 张",
-        cfg.name,
-        tier.name(),
-        cfg.id,
-        instant.map_or(String::new(), |s| format!("· {s}")),
-        pilot.taken.len()
-    );
-}
-
-/// 无人值守模式：自动选天赋。
-///
-/// 判据在 `flags.rs` 里，因为它一次读三个环境变量，而本函数挂在每帧都会跑的
-/// 系统上（有待选时每帧调一次）。
-fn auto_talent() -> bool {
-    crate::flags::get().auto_talent
-}
-
-/// Roadmap 上的一个节点。坐标是 `(幕, 位次)`——不是数组下标：
-/// 下标会在配置改了幕内位数之后集体错位，而 `(幕, 位次)` 不会。
-#[derive(Component)]
-struct RoadmapDot {
-    act: u8,
-    slot: u8,
-}
-
-/// Roadmap 上方那一句进度（`第 3/15 站 · 幕一`）。
-#[derive(Component)]
-struct RoadmapSummary;
-
-/// 一个位次在 Roadmap 上的三种状态。
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum StopState {
-    /// 已经走过，带着实际选的房型。
-    Past(String),
-    /// 现在要选。
-    Current(Vec<String>),
-    /// 还没到。固定位次知道房型，门位次不知道（要看玩家选哪条）。
-    Future(Option<String>),
-}
-
-/// 算出某个位次的状态。
-///
-/// 纯函数、只读 `Route` 与配置：Roadmap 是**进度显示**，不能有任何写路径——
-/// 一个会改 `Route` 的绘制函数，改错一处的症状是"看一眼地图就把路走了"。
-fn stop_state(
-    route: &crate::route::Route,
-    config: &tog_config::Config,
-    act: u8,
-    slot: u8,
-) -> StopState {
-    if let Some(stop) = route
-        .taken()
-        .iter()
-        .find(|s| s.act == act && s.slot == slot)
-    {
-        return StopState::Past(stop.kind.clone());
-    }
-    let candidates: Vec<String> = config
-        .slot_candidates(act, slot)
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-    if route.next() == Some((act, slot)) {
-        return StopState::Current(candidates);
-    }
-    // 固定位次只有一条候选——那就等于"知道下一站是什么房"，
-    // 这对规划有用（"第 5 站必是 BOSS"）。门位次给 `None`：它还取决于玩家。
-    StopState::Future(if candidates.len() == 1 {
-        candidates.first().cloned()
-    } else {
-        None
-    })
-}
-
-/// 房型 → 颜色。
-///
-/// 战斗族用暖色（金/紫/赤），非战斗房用冷色（青/绿/品/蓝）：
-/// **冷热比色相更容易在第一眼分清"这一站要不要打"**，而色相在 7px 的点上
-/// 几乎读不出来。
-fn room_color(kind: &str) -> Color {
-    match kind {
-        "battle" => Color::srgb(0.93, 0.76, 0.36),
-        "elite" => Color::srgb(0.72, 0.52, 0.95),
-        "boss" => Color::srgb(0.92, 0.36, 0.32),
-        "event" => Color::srgb(0.40, 0.78, 0.82),
-        "shop" => Color::srgb(0.48, 0.80, 0.50),
-        "altar" => Color::srgb(0.85, 0.44, 0.78),
-        "oracle" => Color::srgb(0.45, 0.62, 0.95),
-        // 未知房型给中性灰而不是透明：透明会让"没画出来"和"没有配色"
-        // 变成同一个画面。
-        _ => Color::srgb(0.60, 0.62, 0.68),
-    }
-}
-
-/// 画 Roadmap：颜色 + 一句进度。
-///
-/// 只改颜色与文本，不增删实体（理由见 `setup_hud` 里那段注释）。
-fn refresh_roadmap(
-    route: Res<crate::route::Route>,
-    data: Res<crate::data::GameData>,
-    mut dots: Query<(
-        &RoadmapDot,
-        &mut BackgroundColor,
-        &mut BorderColor,
-        &mut Node,
-    )>,
-    mut summary: Query<&mut Text, With<RoadmapSummary>>,
-) {
-    for (dot, mut fill, mut edge, mut node) in &mut dots {
-        let state = stop_state(&route, &data.config, dot.act, dot.slot);
-        let (color, filled, size) = match &state {
-            StopState::Past(kind) => (room_color(kind), true, 7.0),
-            StopState::Current(kinds) => {
-                // 候选只有一个就用它的色；门位次用白色——"还没定"这件事
-                // 本身就是要显示的信息。
-                let c = if kinds.len() == 1 {
-                    room_color(&kinds[0])
-                } else {
-                    Color::srgb(0.95, 0.94, 0.88)
-                };
-                (c, false, 9.0)
-            }
-            StopState::Future(Some(kind)) => (room_color(kind), false, 7.0),
-            StopState::Future(None) => (Color::srgb(0.55, 0.58, 0.66), false, 7.0),
-        };
-        let want = if filled {
-            color
-        } else if matches!(state, StopState::Current(_)) {
-            // 当前站：底色淡一点、描边亮，读起来像"这里在等一个选择"。
-            Color::srgba(
-                color.to_srgba().red,
-                color.to_srgba().green,
-                color.to_srgba().blue,
-                0.18,
-            )
-        } else {
-            Color::NONE
-        };
-        if fill.0 != want {
-            fill.0 = want;
-        }
-        // 未来的节点描边压暗：否则十五个点一样亮，看不出"现在到哪了"。
-        let edge_want = if matches!(state, StopState::Future(_)) {
-            Color::srgba(
-                color.to_srgba().red,
-                color.to_srgba().green,
-                color.to_srgba().blue,
-                0.45,
-            )
-        } else {
-            color
-        };
-        // `BorderColor` 是四个边各一个颜色（不是元组）——四边同色时
-        // 判 `top` 就够，写的时候四边一起写。
-        if edge.top != edge_want {
-            *edge = BorderColor::all(edge_want);
-        }
-        if node.width != Val::Px(size) {
-            node.width = Val::Px(size);
-            node.height = Val::Px(size);
-            node.border_radius = BorderRadius::all(Val::Px(size / 2.0));
-        }
-    }
-
-    let total = route.station_count(&data.config);
-    let done = route.taken().len();
-    // 有下一步时写"第 N 站"，走完时写"已走完"——一个不存在的下一站
-    // 写成 `N+1` 会让玩家以为还有一站没打。
-    let head = match route.next() {
-        Some(_) => format!("第 {}/{} 站 · {}", done + 1, total, route.label()),
-        None => format!("{}/{} 站 · 三幕走完", done, total),
-    };
-    for mut t in &mut summary {
-        if t.0 != head {
-            t.0.clone_from(&head);
-        }
-    }
-}
-
-fn setup_hud(mut commands: Commands, data: Res<crate::data::GameData>) {
+pub(crate) fn setup_hud(mut commands: Commands, data: Res<crate::data::GameData>) {
     // ── 顶栏：左标题+状态，右整局 Roadmap ──
     //
     // # 为什么 Roadmap 放在顶栏**里面**，而不是顶栏下面再挂一条
@@ -907,7 +336,7 @@ fn setup_hud(mut commands: Commands, data: Res<crate::data::GameData>) {
 /// 空阵容在这里就挡掉，而不是让它进 `begin_battle` 再被推回来——
 /// 那条路会先切状态、再切回来，画面上是一帧战斗背景的闪烁，
 /// 玩家读到的却是"我点了开战，然后什么都没发生"。
-fn click_battle(
+pub(crate) fn click_battle(
     _: On<PointerClick>,
     state: Res<State<AppState>>,
     roster: Res<Roster>,
@@ -940,7 +369,7 @@ fn click_battle(
 // 8 个形参：每一个都是"重画依赖的资源"，收进 `SystemParam` 只是把同样 8 行
 // 挪到别处，还多一层要跟着资源列表维护的样板。而这里的形参**就是**判据本身。
 #[allow(clippy::too_many_arguments)]
-fn hud_dirty(
+pub(crate) fn hud_dirty(
     state: Res<State<AppState>>,
     phase: Option<Res<State<TurnPhase>>>,
     roster: Res<Roster>,
@@ -971,7 +400,7 @@ fn hud_dirty(
 /// `ResMut` 被借用时置位，而"选中变化""日志追加""状态切换"的触发源分散在三个模块里，
 /// 与其维护六条脆弱的 run condition，不如比一次字符串——一帧六次比较，
 /// 比一次文本重排便宜得多。
-fn refresh_hud(
+pub(crate) fn refresh_hud(
     world: HudWorld,
     mut cache: ResMut<HudCache>,
     mut texts: Query<(&HudSlot, &mut Text)>,
@@ -1334,7 +763,7 @@ fn refresh_hud(
 /// `format!("{:<7}")` 数的是 `char`，但界面上一个汉字占两列——
 /// 于是"关胜"（2 字 4 列）会被补成 7 列、"呼延灼"（3 字 6 列）补一格，
 /// 名单就成锯齿。这里按 2 列/汉字算，超出宽度则不截断（宁可挤，不要吃掉名字）。
-fn pad_display(s: &str, width: usize) -> String {
+pub(crate) fn pad_display(s: &str, width: usize) -> String {
     let used: usize = s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum();
     if used >= width {
         return s.to_string();
@@ -1355,7 +784,7 @@ fn pad_display(s: &str, width: usize) -> String {
 ///
 /// 顺带把这张卡压矮了约 50px——它和战报在同一列里，卡片一高，
 /// 战报就被顶到棋盘下缘。
-fn god_card(g: &GodEntry, rules: &Rules) -> String {
+pub(crate) fn god_card(g: &GodEntry, rules: &Rules) -> String {
     let next = rules
         .grades
         .tiers()
@@ -1386,7 +815,7 @@ fn god_card(g: &GodEntry, rules: &Rules) -> String {
 /// 字号 11.5px，于是每行约 `216 / (11.5 × 1.05) ≈ 18` 个"全角字宽"。
 /// 中文按 1 个全角、ASCII 按 0.55 个（数字与冒号的实测宽度）。
 /// 估偏一行无害（少显示一条），估少一行才是那个"半行字"。
-fn visual_lines(s: &str) -> usize {
+pub(crate) fn visual_lines(s: &str) -> usize {
     /// 面板里一行能放下的全角字宽数。取整后偏保守。
     const PER_LINE: f32 = 18.0;
     let mut width = 0.0_f32;
@@ -1413,62 +842,4 @@ fn visual_lines(s: &str) -> usize {
 /// 由几何推出来，不是试出来的：面板顶在 `top: 228`，720 高的窗口下
 /// 留 40px 底部余量 → 452px 可用；行高 = 11.5 × 1.15 ≈ 13.2 → 34 行。
 /// 取 22 是留足余量的结果：菜单缩放、系统字体回退都可能把行高抬到 1.4 倍。
-const LOG_VISUAL_LINES: usize = 22;
-
-/// 布局探针：`TOG_UI_DEBUG` 存在时，把每个文字块的"盒子高 vs 文字实际高"打出来。
-///
-/// 存在理由很具体：`Node` 的自动高度与文字的排版高度对不上时，字会**溢出面板**
-/// （上方溢一点、下方也溢一点，看起来像"文字画在面板外面"）。
-/// 这类偏差靠截图只能估，靠数字才能定方案——所以让它能被量。
-fn probe_ui(
-    q: Query<(&HudSlot, &ComputedNode, &TextLayoutInfo)>,
-    mut last: Local<[Option<(f32, f32)>; HudSlot::COUNT]>,
-) {
-    if !crate::flags::get().ui_debug {
-        return;
-    }
-    for (slot, node, layout) in &q {
-        let now = (node.size().y, layout.size.y);
-        let i = slot.index();
-        if last[i] == Some(now) {
-            continue;
-        }
-        last[i] = Some(now);
-        println!(
-            "▶ UI {:?}: 盒子高 {:.1} / 文字高 {:.1}（{} 行）",
-            slot,
-            now.0,
-            now.1,
-            layout.glyphs.len()
-        );
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// `ALL` 必须覆盖全部变体，且顺序与 `index()` 一致。
-    ///
-    /// 这条钉的是一个真实崩过的位置：`probe_ui` 的 `Local` 数组长度写的是 6，
-    /// 而 `HudSlot` 有 8 个变体——`Battle` / `Enemy` 一进来就
-    /// `index out of bounds`。长度现在从 `COUNT` 推出来，这段断言负责保证
-    /// `COUNT` 本身没有跟着变体数脱节。
-    #[test]
-    fn 槽位表覆盖全部变体且下标连续() {
-        assert_eq!(
-            HudSlot::ALL.len(),
-            HudSlot::COUNT,
-            "COUNT 与 ALL 长度不一致"
-        );
-        for (i, slot) in HudSlot::ALL.iter().enumerate() {
-            assert_eq!(slot.index(), i, "{slot:?} 的 index 与 ALL 的顺序不一致");
-        }
-        // 八个槽位都要有独立的缓存格：`HudCache` 与 `probe_ui` 都按 COUNT 定长。
-        let mut seen = [false; HudSlot::COUNT];
-        for slot in HudSlot::ALL {
-            assert!(!seen[slot.index()], "{slot:?} 的下标重复");
-            seen[slot.index()] = true;
-        }
-    }
-}
+pub(crate) const LOG_VISUAL_LINES: usize = 22;

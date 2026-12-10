@@ -43,6 +43,7 @@ mod ui;
 pub(crate) use delegates::{esc, flags, input_sim, inspector};
 pub(crate) use resources::board;
 pub(crate) use resources::enemy as enemy_preview;
+pub(crate) use resources::rand;
 pub(crate) use systems::{
     deploy, enemy_ai, enemy_pilot, forge, gear, params as ctx, pilot, route, run, sale, settle,
     sfx, state, vfx,

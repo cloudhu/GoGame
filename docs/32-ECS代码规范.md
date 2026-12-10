@@ -369,7 +369,8 @@ app.add_systems(Update, (sync_god_lifecycle, march, animate_deaths).chain())
 `chain()` 只适合**两三个系统**的局部约束。一旦有"派生 → 消费"这种跨文件语义，
 就该立 `SystemSet`，并且**顺序只在一个地方声明**。
 
-本项目已经做了一半，`systems/state.rs` 就是范本：
+本项目已经做了一半，`systems/state/app_state.rs` 就是范本（该文件原属
+`systems/state.rs`，2026-12-10 按职能拆开，见 `docs/39 §5`）：
 
 ```rust
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
