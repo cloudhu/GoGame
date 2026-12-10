@@ -11,7 +11,7 @@ use super::*;
 /// 这里只负责"值不值得多看一眼"，合成判定仍归 `deploy`。
 #[must_use]
 pub(crate) fn offer_is_deployed(card: &Card, roster: &Roster) -> bool {
-    roster.gods.iter().any(|g| g.name == card.name)
+    roster.gods().iter().any(|g| g.name == card.name)
 }
 
 /// 货架实体与 `Shop.offers` 对齐：**多退少补，不动已经对的那几格**。
@@ -65,7 +65,7 @@ pub(crate) fn sync_shop_entities(
     };
 
     // 当前每一格占着谁。两个查询都按槽位找，下面每一格各查一次。
-    for (slot, offer) in shop.offers.iter().enumerate() {
+    for (slot, offer) in shop.offers().iter().enumerate() {
         let card = cards.iter().find(|(_, s, _)| s.0 == slot);
         let slot_box = slots.iter().find(|(_, s)| s.0 == slot).map(|(e, _)| e);
         match (offer, card) {
@@ -101,7 +101,7 @@ pub(crate) fn sync_shop_entities(
     // 槽位变少（`offers` 被缩短）：多出来的实体必须清掉。
     // 正常情况下 `offers` 长度是配置常量，这条分支不会走到——但"实体比数据多"
     // 这类不一致只要有一条路径能造成，它就会永远留在屏幕上。
-    let len = shop.offers.len();
+    let len = shop.offers().len();
     for (entity, slot, _) in &cards {
         if slot.0 >= len {
             commands.entity(entity).despawn();

@@ -32,7 +32,7 @@ pub(crate) fn forge_once(
     //
     // 方向必须由"选中神"决定，不能是"配置顺序第一件"：那样
     // `forge_dirs: 4` 就退化成 1，而"定向铸造"正是这套机制的全部内容。
-    let want = roster.gods.get(roster.selected).map(|g| g.proto);
+    let want = roster.gods().get(roster.selected).map(|g| g.proto);
     let pick = targets
         .iter()
         .copied()
@@ -87,7 +87,7 @@ pub(crate) fn add_ember(
     kind: EmberAction,
     roster: &Roster,
 ) -> u8 {
-    let core = roster.gods.iter().any(|g| g.is_core);
+    let core = roster.gods().iter().any(|g| g.is_core);
     let gained = flame.ember_for(kind, core);
     run.add_ember(gained);
     gained
@@ -124,7 +124,7 @@ pub(crate) fn upgrade_once(
 ) -> Result<(String, u8), ForgeError> {
     let god = match only {
         Some(id) => roster
-            .gods
+            .gods()
             .iter()
             .find(|g| g.id == id)
             .ok_or(ForgeError::NotDeployed)?,
@@ -132,7 +132,7 @@ pub(crate) fn upgrade_once(
         // 每一尊各问一次"有没有"，而 `worn_on` 会为每一尊收集一个 `Vec`
         // 再把它丢掉。见 `GearPool::first_worn_on`。
         None => roster
-            .gods
+            .gods()
             .iter()
             .find(|g| pool.first_worn_on(g.id).is_some())
             .ok_or(ForgeError::NoGodEquipped)?,
@@ -238,11 +238,11 @@ pub(crate) fn forge_free(
     let flame = &data.config.rooms.flame;
     // 炉心：场上任意一尊 `role: Core` 上阵。与 `add_ember` 读同一个字段——
     // 两处各查一次配置的话，"薪火加成认核心、助燃不认"这种分叉不会报错。
-    if !roster.gods.iter().any(|g| g.is_core) {
+    if !roster.gods().iter().any(|g| g.is_core) {
         return Err(ForgeError::NoCore);
     }
     let god = roster
-        .gods
+        .gods()
         .get(roster.selected)
         .ok_or(ForgeError::NotDeployed)?;
     let want = god.proto;

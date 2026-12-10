@@ -118,7 +118,7 @@ pub(crate) fn click_shop_button(
         return;
     }
     toggle_shop(&mut shop, &mut toast);
-    if shop.open {
+    if shop.is_open() {
         close_talent_book(&mut book, "与商店互斥");
     }
 }

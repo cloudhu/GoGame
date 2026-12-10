@@ -134,57 +134,6 @@ pub(crate) use trick::*;
 
 // ── 共享状态 ──────────────────────────────────────────────────────────
 
-/// 商店。
-///
-/// # 这里存的每一样东西都有消费者
-///
-/// `turn` / `reroll_count` 进种子；`held` 决定持有上限；`table` 决定阶位与类别；
-/// `pity` 决定保底。少一样，对应的机制就静默失效——
-/// 而"商店偶尔不出好牌"这种症状，没人会怀疑到"种子少了一个分量"头上。
-#[derive(Resource)]
-pub struct Shop {
-    /// 是否展开。
-    pub open: bool,
-    /// 候选卡（已买走的位留 `None`，不塌缩——位置固定，玩家才不会扑空）。
-    pub offers: Vec<Option<Card>>,
-    /// 本局已推进的回合数。进种子，也当保底的"波"计数。
-    pub turn: u32,
-    /// 同一回合内第几次刷新。进种子——少了它，同一回合连刷会得到同一手牌。
-    pub reroll_count: u32,
-    /// 本局已补过几次货（买走一格补一格）。
-    ///
-    /// 进种子的第四个分量。少了它，同一回合连买两张会补出两张一样的牌——
-    /// `turn` / `reroll_count` 在那两次之间一个都没变。
-    pub refills: u32,
-    /// 刚买走、等着补货的格子下标。
-    ///
-    /// [`shop::buy`] 只记账，补货由 [`shop::refill_purchased`] 结算：`buy` 有三个调用点，
-    /// 其中"点卡面"那个 observer 拿不到卡池与棋手，把补货塞进 `buy`
-    /// 就要给它再加四个参数——而 `ctx.rs` 的规矩是不靠 allow 绕过参数上限。
-    pub(crate) pending_refill: Vec<usize>,
-    /// 每尊神本局已持有几张（手牌 + 场上）。
-    pub held: std::collections::HashMap<String, u8>,
-    /// 每尊神的持有上限（`shop.ron` 的 `pools.hero_hold_cap`）。
-    pub(crate) hold_cap: u8,
-    /// 阶位 × 类别概率表。
-    pub(crate) table: ShopTable,
-    /// 保底计数。
-    pub(crate) pity: PityStreak,
-    /// 货架格数（来自 `economy.ron` 的 `shop.candidates`）。
-    pub(crate) offer_count: usize,
-    /// 局种子。固定是为了截图与录像可复现，与战斗的确定性约束同一条理由。
-    pub(crate) run_seed: u64,
-}
-
-impl Shop {
-    /// 第一张买得起且还在货架上的卡。
-    pub(crate) fn affordable(&self, stamina: u32) -> Option<usize> {
-        self.offers
-            .iter()
-            .position(|o| o.as_ref().is_some_and(|c| c.cost <= stamina))
-    }
-}
-
 /// 体力：回合内的行动资源。
 ///
 /// # 为什么它派生了 `Reflect`，而 `Shop` / `Roster` 没有
@@ -209,6 +158,47 @@ pub struct Stamina {
     pub reroll_cost: u32,
 }
 
+/// 一条提示属于哪一类。
+///
+/// # 为什么是三态枚举而不是两个 `bool`
+///
+/// 三态混用同一条时，玩家读到的都是"有字冒出来"："已购入 关胜"和"上阵已满"
+/// 长得一样。拒绝必须一眼可辨——玩家的第一反应是"我这一下有没有生效"，
+/// 颜色回答的就是这个问题。
+///
+/// 上一版是两个 `bool`（`warn` / `awake`），四种组合里有两种非法
+/// （既是拒绝又是庆祝）。渲染层的 `if awake … else if warn` 只是**碰巧**
+/// 没画出错，判定顺序一旦调换，"觉醒提示被画成拒绝"就会出现在画面上。
+/// 换成枚举之后，那个状态**不可表达**，不是"约定不去构造它"。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ToastKind {
+    /// 普通流水账（"已购入 关胜"）。
+    #[default]
+    Info,
+    /// 没做成（"体力不足"）。玩家的疑惑要靠它回答，所以停得比普通提示久。
+    Refused,
+    /// 觉醒。一局里最重的一次正反馈，金色且停留最长。
+    Awake,
+}
+
+impl ToastKind {
+    /// 这一类提示停留多久。**唯一的时长表**。
+    ///
+    /// 三个数本级暂时留在代码里：它们进 `ui.ron` 要连带改配置契约测试
+    /// （`docs/07 §7` 那条欠账），是另一件事。但"在哪儿改"已经收成一处——
+    /// 以前是三个方法体里各写一个 `self.ttl = …`。
+    #[must_use]
+    pub(crate) fn secs(self) -> f32 {
+        match self {
+            Self::Info => 2.6,
+            // 拒绝要多留一会儿：它附带一条"接下来该怎么做"，
+            // 而玩家此刻正在疑惑，读得比平常慢。
+            Self::Refused => 3.4,
+            Self::Awake => 4.2,
+        }
+    }
+}
+
 /// 一行临时提示（"体力不足" / "手牌已满" / "回合开始"）。
 ///
 /// 用 `ttl` 自减而不是队列：这些提示的语义是"刚刚发生了什么"，
@@ -219,43 +209,34 @@ pub struct Toast {
     pub text: String,
     /// 剩余秒数。
     pub ttl: f32,
-    /// 是不是一条"没做成"的提示。
-    ///
-    /// 三类提示混用同一条时，玩家读到的都是"有字冒出来"：
-    /// "已购入 关胜"和"上阵已满"长得一样。拒绝必须一眼可辨——
-    /// 玩家的第一反应是"我这一下有没有生效"，颜色回答的就是这个问题。
-    pub warn: bool,
-    /// 是不是一条庆祝提示（觉醒）。金色，比普通提示多停一会儿。
-    pub awake: bool,
+    /// 这是哪一类提示。**唯一的分类字段**，时长由它决定。
+    pub kind: ToastKind,
 }
 
 impl Toast {
-    /// 显示一条提示。
+    /// 显示一条普通提示。
+    ///
+    /// 三个入口都只是 [`Toast::put`] 的薄壳：分类与时长必须成对写下去，
+    /// 分开写就会出现"分类是拒绝、时长还是普通"这种半旧半新的一帧。
     pub(crate) fn show(&mut self, text: impl Into<String>) {
-        self.text = text.into();
-        self.ttl = 2.6;
-        self.warn = false;
-        self.awake = false;
+        self.put(ToastKind::Info, text);
     }
 
     /// 显示一条"没做成"的提示。
     pub(crate) fn warn(&mut self, text: impl Into<String>) {
-        self.show(text);
-        self.warn = true;
-        // 拒绝要多留一会儿：它附带一条"接下来该怎么做"，
-        // 而玩家此刻正在疑惑，读得比平常慢。
-        self.ttl = 3.4;
+        self.put(ToastKind::Refused, text);
     }
 
     /// 显示一条"觉醒"提示。
-    ///
-    /// 第三态的理由：觉醒是一局里最重的一次正反馈，如果它和"已购入 关胜"
-    /// 同色同字号，玩家会把它当成又一条流水账滑过去。金色 + 更长的停留
-    /// 是这一件事配得上的分量。
     pub(crate) fn awake(&mut self, text: impl Into<String>) {
-        self.show(text);
-        self.awake = true;
-        self.ttl = 4.2;
+        self.put(ToastKind::Awake, text);
+    }
+
+    /// 唯一写入口：分类、文本、时长一起换。
+    fn put(&mut self, kind: ToastKind, text: impl Into<String>) {
+        self.kind = kind;
+        self.ttl = kind.secs();
+        self.text = text.into();
     }
 }
 
@@ -423,7 +404,7 @@ impl Plugin for CardPlugin {
             )
             // 开战就收摊：战斗阶段按 A/F/B 不应该还在买卡
             .add_systems(OnEnter(AppState::Battle), |mut shop: ResMut<Shop>| {
-                shop.open = false;
+                shop.close();
             })
             // 回合推进：离开结算 = 进入下一回合，体力在这里恢复
             .add_systems(OnExit(AppState::Reward), grant_stamina);

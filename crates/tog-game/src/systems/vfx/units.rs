@@ -20,7 +20,7 @@ use crate::resources::enemy::EnemyPreview;
 use crate::state::BattleSession;
 
 /// 战斗单位 id → 模型实体。玩家 id 是 `player_ids` 里的槽位号，
-/// 模型按英雄稳定 id 标记；两者靠 `Roster.gods` 的顺序对齐，
+/// 模型按英雄稳定 id 标记；两者靠 `Roster.gods()` 的顺序对齐，
 /// 不靠「第几个实体」猜。
 #[derive(SystemParam)]
 pub(crate) struct Units<'w, 's> {
@@ -43,7 +43,7 @@ impl Units<'_, '_> {
             .player_ids
             .iter()
             .position(|&id| id == unit_id)?;
-        let god = self.roster.gods.get(slot)?;
+        let god = self.roster.gods().get(slot)?;
         self.gods
             .iter()
             .find(|(_, root)| root.id == god.id)
@@ -93,7 +93,7 @@ impl Units<'_, '_> {
             .player_ids
             .iter()
             .position(|&id| id == unit_id)?;
-        self.roster.gods.get(slot).map(|g| g.proto)
+        self.roster.gods().get(slot).map(|g| g.proto)
     }
 
     /// 战斗单位本体（伤害腿、射程都从它读）。

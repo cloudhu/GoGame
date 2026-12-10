@@ -59,7 +59,7 @@ pub(crate) fn forge_hotkeys(
         }
     }
     if keys.just_pressed(KeyCode::KeyT) {
-        let only = roster.gods.get(roster.selected).map(|g| g.id);
+        let only = roster.gods().get(roster.selected).map(|g| g.id);
         match upgrade_once(
             &mut pool,
             &mut forge,

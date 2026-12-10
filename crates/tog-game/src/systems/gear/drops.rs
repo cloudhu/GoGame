@@ -121,7 +121,7 @@ pub(crate) fn top_up(
         "▶ TOG_AUTO_EQUIP（{why}）：{before} → {} 件（目标 {n}）",
         pool.total_worn()
     );
-    for g in &roster.gods {
+    for g in roster.gods() {
         println!("    {} ← {}", g.name, pool.describe(g.id));
     }
 }

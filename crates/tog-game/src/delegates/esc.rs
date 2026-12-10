@@ -104,13 +104,13 @@ fn esc_back(
         return;
     }
     let menu = menu.map_or(MenuState::Main, |s| *s.get());
-    match back_layer(*state.get(), menu, shop.open) {
+    match back_layer(*state.get(), menu, shop.is_open()) {
         BackLayer::MenuSettings => {
             next_menu.set(MenuState::Main);
             sfx.push(Sfx::Click);
         }
         BackLayer::Shop => {
-            shop.open = false;
+            shop.close();
             // 与按 `B` 关面板同一条提示：否则两处关掉之后玩家看到的反馈不一样。
             println!("▶ 商店已收起（ESC）");
             sfx.push(Sfx::Click);

@@ -113,7 +113,7 @@ pub(crate) fn counter_label(
     let el = &rules.battle.elements;
     let mut seen: Vec<&str> = Vec::new();
     let mut parts: Vec<String> = Vec::new();
-    for god in &roster.gods {
+    for god in roster.gods() {
         let id = god.pantheon.id.as_str();
         // 同一行站三尊只写一次：面板要回答"我这套阵容克不克他"，
         // 不是"我有几个单位在克他"——后者是战力面板的事。

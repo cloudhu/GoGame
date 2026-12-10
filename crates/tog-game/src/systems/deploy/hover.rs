@@ -133,7 +133,7 @@ pub(crate) fn update_hover_tile(
         let merging = slot
             .and_then(|s| hand.slots.get(s).and_then(Option::as_ref))
             .and_then(HandCard::as_hero)
-            .is_some_and(|c| roster.gods.iter().any(|g| g.name == c.name));
+            .is_some_and(|c| roster.gods().iter().any(|g| g.name == c.name));
         let color = if merging {
             Color::srgba(1.00, 0.82, 0.42, 0.34)
         } else if deploy.pending() && roster.occupant(row, col).is_none() {

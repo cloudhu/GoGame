@@ -32,15 +32,15 @@ use crate::board::Roster;
 /// 改成读配置之后，这个数只有一个来源。
 #[must_use]
 pub fn god_pv(roster: &Roster, rules: &Rules, config: &Config) -> Vec<f32> {
-    if roster.gods.is_empty() {
+    if roster.gods().is_empty() {
         return Vec::new();
     }
-    let n = roster.gods.len() as f32;
+    let n = roster.gods().len() as f32;
     let counts = resonance_counts(roster);
     let tiers = resonance_tiers(config);
     let margin = config.enemies.curve.player_headroom as f32;
     roster
-        .gods
+        .gods()
         .iter()
         .map(|god| {
             // 【S2】中立「江湖客」：借势。

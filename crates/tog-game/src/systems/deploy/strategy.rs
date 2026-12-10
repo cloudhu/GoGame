@@ -128,7 +128,7 @@ pub(crate) fn planned_free_cell(
             if roster.occupant(row, col).is_some() {
                 continue;
             }
-            let crowd = roster.gods.iter().filter(|g| g.col == col).count();
+            let crowd = roster.gods().iter().filter(|g| g.col == col).count();
             // 近战要让 row 最小，远程要让 row 最大：翻转一下，同一个比较方向。
             let depth = if front { row } else { last_row - row };
             let key: SeatKey = (crowd, depth, off(col), row, col);
@@ -191,7 +191,7 @@ pub(crate) fn next_deployable(roster: &Roster, hand: &Hand, shape: &BoardShape) 
         let Some(card) = slot.as_ref().and_then(HandCard::as_hero) else {
             return false;
         };
-        roster.gods.iter().any(|g| g.name == card.name) || (roster.has_room() && any_free)
+        roster.gods().iter().any(|g| g.name == card.name) || (roster.has_room() && any_free)
     })
 }
 
@@ -205,7 +205,7 @@ pub(crate) fn auto_deploy_step(roster: &Roster, hand: &Hand, shape: &BoardShape)
     if !flags.auto_deploy
         || flags
             .auto_deploy_max
-            .is_some_and(|n| roster.gods.len() >= n)
+            .is_some_and(|n| roster.gods().len() >= n)
     {
         return None;
     }

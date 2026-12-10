@@ -131,7 +131,7 @@ pub(crate) fn death_pose(age: f32, base: Vec3, base_scale: f32) -> (Vec3, Vec3, 
 /// 布阵表里的 `row/col` 才是玩家亲手摆出来的阵型，跨回合不该被战斗改写。
 #[must_use]
 pub(crate) fn home_seat(roster: &Roster, shape: &BoardShape, id: u32) -> Option<Vec3> {
-    let god = roster.find(id).and_then(|i| roster.gods.get(i))?;
+    let god = roster.find(id).and_then(|i| roster.gods().get(i))?;
     Some(shape.seat(Side::Player, god.row, god.col))
 }
 
@@ -142,6 +142,6 @@ pub(crate) fn home_seat(roster: &Roster, shape: &BoardShape, id: u32) -> Option<
 pub(crate) fn god_name(roster: &Roster, id: u32) -> String {
     roster
         .find(id)
-        .and_then(|i| roster.gods.get(i))
+        .and_then(|i| roster.gods().get(i))
         .map_or_else(|| format!("#{id}"), |g| g.name.clone())
 }

@@ -114,12 +114,12 @@ pub(crate) fn play_card(
     // 非英雄牌（装备 / 锦囊 / 效果）不走这条路：它们**点击那一刻就结算**
     // （`cards::resolve_special_plays`），因为装备是穿在人身上、锦囊和效果
     // 根本没有落点。它们早在 `hero_at` 那一步就被拒了，走不到这里。
-    if let Some(idx) = roster.gods.iter().position(|g| g.name == card.name) {
+    if let Some(idx) = roster.gods().iter().position(|g| g.name == card.name) {
         // 材料判定三要素（万象棋）：名字已对，还要阶位与形态一致。
         // 本作当前每尊神只有一种形态，这两条恒真——它是为"将来加同英雄不同形态"
         // 准备的闸门：不一致时**当场拒绝**，而不是把两种形态的进度合到一起，
         // 让玩家看到"我明明没合这尊，它却自己金了"。
-        let target = &roster.gods[idx];
+        let target = &roster.gods()[idx];
         if target.rank != card.rank || target.proto != card.proto {
             return PlayResult::rejected("同名但不是同一形态，不能合成");
         }
@@ -146,9 +146,9 @@ pub(crate) fn play_card(
         // 手牌满时锦囊可能发不出来，但英雄卡绝不丢——它从未离开手牌。
         if will_awake {
             let state = roster.book.record_copy(key, ctx.merge_max);
-            let id = roster.gods[idx].id;
-            let name = roster.gods[idx].name.clone();
-            let rank = roster.gods[idx].rank;
+            let id = roster.gods()[idx].id;
+            let name = roster.gods()[idx].name.clone();
+            let rank = roster.gods()[idx].rank;
             // 觉醒这一下同样算一次合成：锦囊照常结算。
             roster.book.bump_pact();
             if roster.book.take_pact(ctx.pact_need) {
@@ -207,33 +207,36 @@ pub(crate) fn play_card(
             // 玩家看到的是手牌栏里多了一张金色的「锦囊」。
             println!("▶ 锦囊：累计 {} 次合成 → 得一张锦囊牌", ctx.pact_need);
         }
-        let god = &mut roster.gods[idx];
-        god.merges = state.merges();
-        god.awake = state.awake;
+        // 先读、再算、最后一次写完：`mirror_merge` 收的是算好的结果，
+        // 于是"账本读了一半、英雄已经改了一半"这种中间态不存在。
+        let id = roster.gods()[idx].id;
+        let rank = roster.gods()[idx].rank;
+        let name = roster.gods()[idx].name.clone();
+        let merges = state.merges();
         // 立即重算个人等级，不必等下一次结算——玩家在这一拍就该看到数字变了。
         // 用完整公式而不是在原等级上 +8：原等级里含香火加成，直接加会重复计一份。
-        let own = tog_core::personal_level(god.rank, god.merges, ctx.rank_levels, ctx.merge_levels);
+        let own = tog_core::personal_level(rank, merges, ctx.rank_levels, ctx.merge_levels);
         // saturating_add 在 u16 上已封顶，等价于 min(u16::MAX)；
         // 下一次 apply_levels 会按 rules 的 max（999）再收一次。
-        god.level = own.saturating_add(ctx.faith_bonus);
+        let level = own.saturating_add(ctx.faith_bonus);
+        roster.mirror_merge(id, merges, state.awake, level);
         // 打一行账：合成是玩家唯一能主动刷个人等级的操作，必须能对出来。
         // 只写 toast 的话，自动局跑完看不到"合成到底有没有兑现等级"。
         println!(
             "▶ 合成：{name} 第 {} 张 → 个人 Lv{own}（阶位 {}+{} · 合成 {}+{}）+ 香火 {} = Lv{}",
-            god.merges,
-            god.rank,
-            u16::from(god.rank).saturating_mul(ctx.rank_levels),
-            god.merges,
-            u16::from(god.merges).saturating_mul(ctx.merge_levels),
+            merges,
+            rank,
+            u16::from(rank).saturating_mul(ctx.rank_levels),
+            merges,
+            u16::from(merges).saturating_mul(ctx.merge_levels),
             ctx.faith_bonus,
-            god.level,
-            name = god.name
+            level,
         );
         let out = ClickOutcome::Merged {
-            id: god.id,
-            name: god.name.clone(),
-            level: god.level,
-            stacks: god.merges,
+            id,
+            name: name.clone(),
+            level,
+            stacks: merges,
             max: ctx.merge_max,
         };
         deploy.selected = None;
@@ -307,7 +310,7 @@ pub(crate) fn play_card(
             ops.push(HandOp::Take(slot));
             // 按 id 回查而不是取 `last()`：`deploy` 把新单位追加到末尾是当前实现细节，
             // 一旦以后改成按行排序，`last()` 就会拿到别的单位。
-            let outcome = match roster.find(id).and_then(|i| roster.gods.get(i)) {
+            let outcome = match roster.find(id).and_then(|i| roster.gods().get(i)) {
                 // 这一张既是上阵又是最后一次合成：两件事都要发生，
                 // 所以交给 `Awakened`（它会先补模型再播提示）。
                 Some(placed) if placed.awake => ClickOutcome::Awakened {
@@ -351,7 +354,7 @@ pub(crate) fn merge_if_present(
     slot: usize,
     ctx: DeployCtx,
 ) -> Option<PlayResult> {
-    if !roster.gods.iter().any(|g| g.name == card.name) {
+    if !roster.gods().iter().any(|g| g.name == card.name) {
         return None;
     }
     // 落点对升级无意义，传任何一个格子都不影响结果。

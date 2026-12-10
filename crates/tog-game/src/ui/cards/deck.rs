@@ -192,12 +192,7 @@ pub(crate) fn reset_run_start(
     fill_start_deck(config, &pool.0, &mut hand.slots, next_start_seed());
     stamina.current = pilot.stamina_start(config);
     stamina.per_turn = pilot.stamina_per_turn(config);
-    shop.turn = 0;
-    shop.reroll_count = 0;
-    shop.refills = 0;
-    shop.pending_refill.clear();
-    shop.held.clear();
-    shop.pity = PityStreak::default();
+    shop.begin_run();
     let pity_cfg = PityCfg {
         pantheon_misses: config.shop.pity.pantheon_misses,
         rank_drought_waves: config.shop.pity.rank_drought_waves,
@@ -305,20 +300,13 @@ pub(crate) fn init_cards(
     let table = ShopTable::new(&rank_pct, &cat_pct)
         .unwrap_or_else(|e| panic!("shop.ron 的概率表非法（Config::validate 本应拦住）：{e}"));
 
-    let mut shop = Shop {
-        open: std::env::var("TOG_SHOP").is_ok(),
-        offers: Vec::new(),
-        turn: 0,
-        reroll_count: 0,
-        refills: 0,
-        pending_refill: Vec::new(),
-        held: std::collections::HashMap::new(),
-        hold_cap: data.config.shop.pools.hero_hold_cap,
+    let mut shop = Shop::new(
+        std::env::var("TOG_SHOP").is_ok(),
+        data.config.economy.shop.candidates as usize,
+        data.config.shop.pools.hero_hold_cap,
         table,
-        pity: PityStreak::default(),
-        offer_count: data.config.economy.shop.candidates as usize,
-        run_seed: 0x5EED_0C0F_FEE1_D00D,
-    };
+        0x5EED_0C0F_FEE1_D00D,
+    );
     let pity_cfg = PityCfg {
         pantheon_misses: data.config.shop.pity.pantheon_misses,
         rank_drought_waves: data.config.shop.pity.rank_drought_waves,

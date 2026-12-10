@@ -405,7 +405,7 @@ impl GearPool {
         let Some(entry) = self.entries.get(gear) else {
             return Err(EquipError::NoSuchGear);
         };
-        let Some(god) = roster.gods.iter().find(|g| g.id == god_id) else {
+        let Some(god) = roster.gods().iter().find(|g| g.id == god_id) else {
             return Err(EquipError::NoSuchGod);
         };
         // 没到手排在"神在不在"之后：玩家点的是"给这尊神穿"，
@@ -525,8 +525,8 @@ impl GearPool {
     ///
     /// 可重复调用：已经穿着的不会被重复计入，所以它同时是"补齐"。
     pub fn auto_equip(&mut self, roster: &Roster, slots: &GearSlotsCfg, n: usize) -> usize {
-        let god_protos: Vec<_> = roster.gods.iter().map(|g| g.proto).collect();
-        let god_ids: Vec<u32> = roster.gods.iter().map(|g| g.id).collect();
+        let god_protos: Vec<_> = roster.gods().iter().map(|g| g.proto).collect();
+        let god_ids: Vec<u32> = roster.gods().iter().map(|g| g.id).collect();
         let gear_protos: Vec<_> = self.entries.iter().map(|e| e.cfg.target_proto).collect();
         // 分配给这一件、但 `equip` 拒了（该神同名到上限 / 三槽满），
         // 就把它在本轮标成 0。不加这个掩码的话，`next_auto_equip` 只看

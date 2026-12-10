@@ -150,7 +150,7 @@ pub(crate) fn refresh_hud(
             // 这一房还没烧过。三个条件缺一个，按下去就是一条失败提示，
             // 而玩家会把它读成"这个键坏了"。
             let room = run.run.current().map(|w| w.room);
-            let core = roster.gods.iter().any(|g| g.is_core);
+            let core = roster.gods().iter().any(|g| g.is_core);
             let fresh = room.is_none_or(|r| !forge.burned(r));
             if flame_cfg.ember_per_burn > 0 && ember >= flame_cfg.ember_per_burn && core && fresh {
                 line.push_str(" · J 助燃");
@@ -198,13 +198,13 @@ pub(crate) fn refresh_hud(
         AppState::Intro => String::new(),
         // 空棋盘是第一分钟唯一会卡住人的状态，提示必须回答"下一步点哪里"，
         // 而不是先罗列全部按键。
-        AppState::Ready if roster.gods.is_empty() => format!(
+        AppState::Ready if roster.gods().is_empty() => format!(
             "棋盘是空的 · 点下方手牌 → 再点己方格布阵（{} 个阵位）",
             roster.capacity
         ),
         AppState::Ready => format!(
             "点手牌 → 点己方格布阵 · 双击同名卡合成 · B 商店 · 空格/开战 开打（{}/{}）",
-            roster.gods.len(),
+            roster.gods().len(),
             roster.capacity
         ),
         AppState::Battle => "交战中 · 空格 继续".to_string(),
@@ -225,7 +225,7 @@ pub(crate) fn refresh_hud(
     };
 
     // ② 选中卡片：标题单独上强调色
-    let (title, card) = roster.gods.get(roster.selected).map_or_else(
+    let (title, card) = roster.gods().get(roster.selected).map_or_else(
         || {
             (
                 "（空阵容）".to_string(),
@@ -254,10 +254,10 @@ pub(crate) fn refresh_hud(
         forge.label(&data),
         gear.owned_count(),
         gear.pv_total(&data.config.equipment.pv_by_tier),
-        roster.gods.len(),
+        roster.gods().len(),
         roster.capacity
     );
-    for (i, g) in roster.gods.iter().enumerate() {
+    for (i, g) in roster.gods().iter().enumerate() {
         // 用 ASCII 的 `>` 而不是 `▶`：后者会被系统按彩色 emoji 渲染，在深色面板上很刺眼。
         let mark = if i == roster.selected { ">" } else { " " };
         team.push_str(&format!(
@@ -310,8 +310,8 @@ pub(crate) fn refresh_hud(
     let battle = match state.get() {
         AppState::Menu => "未开局".to_string(),
         AppState::Intro => "序章".to_string(),
-        AppState::Ready if roster.gods.is_empty() => "开战 · 空阵容".to_string(),
-        AppState::Ready => format!("开战 · {}/{}", roster.gods.len(), roster.capacity),
+        AppState::Ready if roster.gods().is_empty() => "开战 · 空阵容".to_string(),
+        AppState::Ready => format!("开战 · {}/{}", roster.gods().len(), roster.capacity),
         AppState::Battle => "交战中…".to_string(),
         AppState::Reward => "战后 · 空格继续".to_string(),
         // 地图上那个按钮不是"开战"，是"选路"——写"开战"会让玩家以为

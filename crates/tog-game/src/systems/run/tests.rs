@@ -311,7 +311,7 @@ fn 上阵等级等于香火折算的全队等级() {
     roster.deploy(god("宋江", 0, 4));
     apply_levels(&mut roster, &session, &rules);
     let expect = session.run.level() + c.shop.pools.rank_levels;
-    for g in &roster.gods {
+    for g in roster.gods() {
         assert_eq!(g.level, expect, "{} 的等级没跟上香火加成加自身底子", g.name);
     }
     // 新上阵的人走的是 `deploy_ctx`：必须是**当前**全队等级，
@@ -356,28 +356,29 @@ fn 同名卡等级叠在香火等级之上() {
     for _ in 0..2 {
         roster
             .book
-            .record_copy(Roster::merge_key(&roster.gods[0]), max);
+            .record_copy(Roster::merge_key(&roster.gods()[0]), max);
     }
     // 4 张 = 1 本体 + 3 次合成 = 觉醒点。
     for _ in 0..4 {
         roster
             .book
-            .record_copy(Roster::merge_key(&roster.gods[1]), max);
+            .record_copy(Roster::merge_key(&roster.gods()[1]), max);
     }
     apply_levels(&mut roster, &session, &rules);
     // 三尊都是 1 阶：个人底子相同，差距只来自合成
     let own = c.shop.pools.rank_levels;
-    assert_eq!(roster.gods[0].level, base + own + step);
-    assert_eq!(roster.gods[1].level, base + own + 3 * step);
-    assert_eq!(roster.gods[2].level, base + own, "没叠卡的不该跟着涨");
-    assert!(!roster.gods[0].awake, "2 次合成还没到觉醒点");
-    assert!(roster.gods[1].awake, "3 次合成应当觉醒");
+    assert_eq!(roster.gods()[0].level, base + own + step);
+    assert_eq!(roster.gods()[1].level, base + own + 3 * step);
+    assert_eq!(roster.gods()[2].level, base + own, "没叠卡的不该跟着涨");
+    assert!(!roster.gods()[0].awake, "2 次合成还没到觉醒点");
+    assert!(roster.gods()[1].awake, "3 次合成应当觉醒");
 
     // 顶到等级上限时钳住，不溢出。
     roster.book.clear();
-    roster.gods[0].level = rules.level.range().max;
+    let top = roster.gods()[0].id;
+    roster.set_level(top, rules.level.range().max);
     apply_levels(&mut roster, &session, &rules);
-    assert!(roster.gods[0].level <= rules.level.range().max);
+    assert!(roster.gods()[0].level <= rules.level.range().max);
 }
 
 /// 三档判定的阈值必须与 `tools/sim` 的实测对齐。

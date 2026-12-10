@@ -37,9 +37,9 @@ pub(crate) fn handle_input(
         KeyCode::Digit6,
     ];
     for (i, key) in digit_keys.iter().enumerate() {
-        if keys.just_pressed(*key) && i < roster.gods.len() {
+        if keys.just_pressed(*key) && i < roster.gods().len() {
             roster.selected = i;
-            if let Some(g) = roster.gods.get(i) {
+            if let Some(g) = roster.gods().get(i) {
                 println!(
                     "选中 {}（{}系）Lv {} {} ×{:.2}",
                     g.name,
@@ -53,20 +53,27 @@ pub(crate) fn handle_input(
     }
 
     let i = roster.selected;
-    if i >= roster.gods.len() {
+    if i >= roster.gods().len() {
         return;
     }
+    // 先把 id 取出来：下面的写入按 id 走，下标只用来读当前值。
+    // 用 id 而不是下标，是因为写错下标不会报错——`roster.gods()[9]` 会 panic，
+    // 而 `roster.gods()[2] = …` 只会安静地改错人。
+    let id = roster.gods()[i].id;
 
     let max_level = data.rules.level.range().max;
     if keys.just_pressed(KeyCode::Equal) || keys.just_pressed(KeyCode::NumpadAdd) {
-        let g = &mut roster.gods[i];
-        g.level = g.level.saturating_add(50).min(max_level);
-        report(g, &data.rules);
+        let next = roster.gods()[i].level.saturating_add(50).min(max_level);
+        roster.set_level(id, next);
+        report(&roster.gods()[i], &data.rules);
     }
     if keys.just_pressed(KeyCode::Minus) || keys.just_pressed(KeyCode::NumpadSubtract) {
-        let g = &mut roster.gods[i];
-        g.level = g.level.saturating_sub(50).max(data.rules.level.range().min);
-        report(g, &data.rules);
+        let next = roster.gods()[i]
+            .level
+            .saturating_sub(50)
+            .max(data.rules.level.range().min);
+        roster.set_level(id, next);
+        report(&roster.gods()[i], &data.rules);
     }
 
     // 跳到下一个质变节点——用来快速验证各档视觉差异。
@@ -78,10 +85,10 @@ pub(crate) fn handle_input(
             .tiers()
             .iter()
             .map(|t| t.level)
-            .find(|&lv| lv > roster.gods[i].level)
+            .find(|&lv| lv > roster.gods()[i].level)
             .unwrap_or(data.rules.level.range().min);
-        roster.gods[i].level = next;
-        report(&roster.gods[i], &data.rules);
+        roster.set_level(id, next);
+        report(&roster.gods()[i], &data.rules);
     }
 }
 

@@ -46,7 +46,7 @@ pub(crate) fn begin_battle(
     // 这里必须把状态推回 `Ready`：`flow_hotkeys` 已经把状态切成 `Battle`，
     // 直接 `return` 会留下一个"在战斗状态里、但没有 BattleSession"的死局，
     // 空格按不出任何东西，玩家只能关窗口。
-    if roster.gods.is_empty() {
+    if roster.gods().is_empty() {
         log.push("! 阵容为空：先点击手牌，再点己方格布阵");
         next.set(AppState::Ready);
         return;
@@ -83,13 +83,13 @@ pub(crate) fn begin_battle(
     // 敌方不再在这里另算：整备期生成的 `EnemyPreview` 是唯一真源，
     // 玩家在面板上读到的和战斗里挨打的是同一组数字。
     let mut units = Vec::with_capacity(6 + 3);
-    let mut player_ids = Vec::with_capacity(roster.gods.len());
+    let mut player_ids = Vec::with_capacity(roster.gods().len());
     let last_local_row = shape.rows_per_side().saturating_sub(1);
     let last_col = shape.cols.saturating_sub(1);
 
     // 玩家：逐人战力由 `god_pv` 给出（等级倍率 × 阵营共鸣 / 人数）。
     // 集中度在这里变成"一个人打全场"。
-    for (i, god) in roster.gods.iter().enumerate() {
+    for (i, god) in roster.gods().iter().enumerate() {
         let pv = pvs[i];
         // 每尊神用自己的原型换算：**同一个 PV，不同的形状**。
         // 战士把 PV 摊成攻+血+防，法师全压在法强上——所以"6 尊神数值不同"
@@ -223,7 +223,7 @@ pub(crate) fn begin_battle(
     // 要的是"让失败可归因"，这条同样适用于成功。
     if gear.total_worn() > 0 {
         let who: Vec<String> = roster
-            .gods
+            .gods()
             .iter()
             .map(|g| format!("{}:{}", g.name, gear.describe(g.id)))
             .filter(|s| !s.ends_with('—'))
@@ -307,12 +307,12 @@ pub(crate) fn export_party(
         .iter()
         .map(|unit| {
             let label = match unit.side {
-                // 己方单位编号是 `1..=n`，与 `roster.gods` 的下标一一对应
+                // 己方单位编号是 `1..=n`，与 `roster.gods()` 的下标一一对应
                 // （`unit_id` 是唯一构造点）。查不到就给编号，不编一个名字。
                 Side::Player => unit
                     .id
                     .checked_sub(PLAYER_ID_BASE)
-                    .and_then(|i| roster.gods.get(i as usize))
+                    .and_then(|i| roster.gods().get(i as usize))
                     .map_or_else(|| format!("#{}", unit.id), |god| god.name.clone()),
                 Side::Enemy => format!("敌兵{}", unit.id.saturating_sub(ENEMY_ID_BASE)),
             };

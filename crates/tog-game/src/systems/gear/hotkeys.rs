@@ -32,7 +32,7 @@ pub(crate) fn gear_hotkeys(
     }
     let Some(mut pool) = pool else { return };
     let slots = &data.config.equipment.slots;
-    let Some(god) = roster.gods.get(roster.selected) else {
+    let Some(god) = roster.gods().get(roster.selected) else {
         return;
     };
     let god_id = god.id;

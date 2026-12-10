@@ -43,7 +43,7 @@ pub(crate) fn auto_buy(
     // 判据全在 [`auto_buy_pick`] 里：它是纯函数，三局返工踩出来的四条规则
     // 都钉在那一处，改动不用重跑一整局才知道有没有走反。
     let want_new = hand.heroes().next().is_none() && roster.has_room();
-    let Some(index) = auto_buy_pick(&shop.offers, &roster.gods, stamina.current, want_new) else {
+    let Some(index) = auto_buy_pick(shop.offers(), roster.gods(), stamina.current, want_new) else {
         return;
     };
     buy(&mut shop, &mut hand, &mut stamina, &mut toast, index);
@@ -163,8 +163,8 @@ pub(crate) fn auto_refresh(state: Res<State<AppState>>, mut wallet: CardWallet) 
     // 这条同时保证两个系统不会抢同一回合的那几点体力：
     // 能买就不刷，刷完再买。
     if auto_buy_pick(
-        &wallet.shop.offers,
-        &wallet.roster.gods,
+        wallet.shop.offers(),
+        wallet.roster.gods(),
         wallet.stamina.current,
         want_new,
     )
@@ -173,8 +173,8 @@ pub(crate) fn auto_refresh(state: Res<State<AppState>>, mut wallet: CardWallet) 
         return;
     }
     if !auto_should_refresh(
-        &wallet.roster.gods,
-        wallet.shop.reroll_count,
+        wallet.roster.gods(),
+        wallet.shop.rerolled(),
         wallet.stamina.current,
         st.card_cost,
         st.reroll_cost,

@@ -162,7 +162,7 @@ pub(crate) fn animate_deaths(
             t.rotation = Quat::IDENTITY;
             let level = roster
                 .find(root.id)
-                .and_then(|i| roster.gods.get(i))
+                .and_then(|i| roster.gods().get(i))
                 .map_or(1.0, |g| f32::from(g.level));
             t.scale = Vec3::splat(
                 crate::components::god::GOD_BASE_SCALE * (1.0 + level / max_level * 0.35),

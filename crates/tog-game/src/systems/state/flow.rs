@@ -135,7 +135,7 @@ pub(crate) fn flow_hotkeys(
             // 交给 `begin_battle` 挡当然也安全（它会把状态推回来），
             // 但那一步的代价是先切进战斗、再切回来：玩家看到的是一帧战斗背景，
             // 读到的却是"我按了空格，什么都没发生"。两个入口要给同一种回答。
-            if roster.gods.is_empty() {
+            if roster.gods().is_empty() {
                 toast.warn("先把手里的人打到场上：点手牌，再点己方格");
                 return;
             }
@@ -256,7 +256,7 @@ pub(crate) fn start_first_room(
     for entity in roots {
         commands.entity(entity).despawn();
     }
-    table.roster.gods.clear();
+    table.roster.clear();
     // 账本是权威：只清镜像会留下"金冠还在、进度已空"的半截状态。
     table.roster.book.clear();
     table.roster.selected = 0;

@@ -81,7 +81,7 @@ fn 每神三槽是真上限() {
     let mut p = pool();
     let r = roster(&[ProtoKeyCfg::Warrior, ProtoKeyCfg::Tank]);
     let s = slots(3);
-    let id = r.gods[0].id;
+    let id = r.gods()[0].id;
     for _ in 0..3 {
         let i = p
             .entries()
@@ -97,7 +97,7 @@ fn 每神三槽是真上限() {
         .unwrap();
     assert_eq!(p.equip(i, id, &r, &s), Err(EquipError::GodFull(3)));
     // 换一尊神就穿得上：每人三槽，别人还有三槽。
-    let other = r.gods[1].id;
+    let other = r.gods()[1].id;
     p.equip(i, other, &r, &s).expect("另一尊还有空槽");
     assert_eq!(p.total_worn(), 4);
 }
@@ -112,14 +112,14 @@ fn 一份装备只有一个主人() {
     let r = roster(&[ProtoKeyCfg::Warrior, ProtoKeyCfg::Tank]);
     let s = slots(3);
     let w = gear_for(&p, ProtoKeyCfg::Warrior);
-    p.equip(w, r.gods[0].id, &r, &s).expect("第一次穿得上");
+    p.equip(w, r.gods()[0].id, &r, &s).expect("第一次穿得上");
     let name = p.entries()[w].cfg.name.clone();
     assert_eq!(
-        p.equip(w, r.gods[1].id, &r, &s),
+        p.equip(w, r.gods()[1].id, &r, &s),
         Err(EquipError::AllWorn(name, 1)),
         "唯一件没有第二份可给"
     );
-    assert_eq!(p.worn_on(r.gods[1].id).len(), 0, "失败时不能留下痕迹");
+    assert_eq!(p.worn_on(r.gods()[1].id).len(), 0, "失败时不能留下痕迹");
 }
 
 #[test]
@@ -128,11 +128,12 @@ fn 卸下来还能再穿给别人() {
     let r = roster(&[ProtoKeyCfg::Warrior, ProtoKeyCfg::Tank]);
     let s = slots(3);
     let w = gear_for(&p, ProtoKeyCfg::Warrior);
-    p.equip(w, r.gods[0].id, &r, &s).unwrap();
-    assert!(p.unequip(w, r.gods[0].id));
+    p.equip(w, r.gods()[0].id, &r, &s).unwrap();
+    assert!(p.unequip(w, r.gods()[0].id));
     assert_eq!(p.total_worn(), 0);
-    p.equip(w, r.gods[1].id, &r, &s).expect("卸下后应当能换人");
-    assert_eq!(p.worn_on(r.gods[1].id), vec![w]);
+    p.equip(w, r.gods()[1].id, &r, &s)
+        .expect("卸下后应当能换人");
+    assert_eq!(p.worn_on(r.gods()[1].id), vec![w]);
 }
 
 /// 拖拽转移的顺序：**必须先卸后穿**。
@@ -149,7 +150,7 @@ fn 转移必须先卸后穿() {
     let r = roster(&[ProtoKeyCfg::Warrior, ProtoKeyCfg::Tank]);
     let s = slots(3);
     let w = gear_for(&p, ProtoKeyCfg::Warrior);
-    let (a, b) = (r.gods[0].id, r.gods[1].id);
+    let (a, b) = (r.gods()[0].id, r.gods()[1].id);
     p.equip(w, a, &r, &s).expect("A 先穿上");
 
     let name = p.entries()[w].cfg.name.clone();
@@ -179,7 +180,7 @@ fn 拆下装备变成手牌() {
     let r = roster(&[ProtoKeyCfg::Warrior]);
     let s = slots(3);
     let w = gear_for(&p, ProtoKeyCfg::Warrior);
-    let a = r.gods[0].id;
+    let a = r.gods()[0].id;
     p.equip(w, a, &r, &s).expect("先穿上");
 
     let mut hand = crate::cards::Hand {
@@ -212,7 +213,7 @@ fn 拆下的牌再穿上不多出一份() {
     let r = roster(&[ProtoKeyCfg::Warrior, ProtoKeyCfg::Tank]);
     let s = slots(3);
     let w = gear_for(&p, ProtoKeyCfg::Warrior);
-    let (a, b) = (r.gods[0].id, r.gods[1].id);
+    let (a, b) = (r.gods()[0].id, r.gods()[1].id);
     p.equip(w, a, &r, &s).expect("先穿上");
     let mut hand = crate::cards::Hand {
         slots: vec![None; 2],
@@ -240,7 +241,7 @@ fn 手牌满时拆不下来且装备还在身上() {
     let r = roster(&[ProtoKeyCfg::Warrior]);
     let s = slots(3);
     let w = gear_for(&p, ProtoKeyCfg::Warrior);
-    let a = r.gods[0].id;
+    let a = r.gods()[0].id;
     p.equip(w, a, &r, &s).expect("先穿上");
 
     let mut hand = crate::cards::Hand {
@@ -271,7 +272,7 @@ fn 撤回不动别人身上的同名份() {
         .iter()
         .position(|e| e.cfg.stack_limit >= 3)
         .expect("配置里必然有可叠三份的装备");
-    let (a, b, c) = (r.gods[0].id, r.gods[1].id, r.gods[2].id);
+    let (a, b, c) = (r.gods()[0].id, r.gods()[1].id, r.gods()[2].id);
     for id in [a, b, c] {
         p.grant(w, 1, tiers);
         p.equip(w, id, &r, &s).expect("三尊各穿一件");
@@ -295,7 +296,7 @@ fn 每神上限独立生效() {
     let mut p = pool();
     let r = roster(&[ProtoKeyCfg::Warrior]);
     let s = slots(1);
-    let id = r.gods[0].id;
+    let id = r.gods()[0].id;
     let a = p
         .entries()
         .iter()
@@ -327,7 +328,7 @@ fn 同名上限为1时穿不上第二件() {
         !p.grant(w, 1, &d.config.equipment.tiers),
         "唯一件不能再铸出第二份"
     );
-    let id = r.gods[0].id;
+    let id = r.gods()[0].id;
     p.equip(w, id, &r, &s).expect("第一件穿得上");
     let name = p.entries()[w].cfg.name.clone();
     assert_eq!(
@@ -363,7 +364,7 @@ fn 同名三件能叠在同一尊身上() {
     );
     let r = roster(&[ProtoKeyCfg::Tank]);
     let s = slots(3);
-    let id = r.gods[0].id;
+    let id = r.gods()[0].id;
     for _ in 0..3 {
         p.equip(w, id, &r, &s).expect("三份都该叠得上");
     }
@@ -393,9 +394,9 @@ fn 物理件给法师不涨法强() {
     let r = roster(&[ProtoKeyCfg::Mage]);
     let s = slots(3);
     let w = gear_for(&p, ProtoKeyCfg::Warrior);
-    p.equip(w, r.gods[0].id, &r, &s)
+    p.equip(w, r.gods()[0].id, &r, &s)
         .expect("规则上允许，只是弱");
-    let st = p.white_for_god(r.gods[0].id);
+    let st = p.white_for_god(r.gods()[0].id);
     assert!(
         st.iter().all(|m| m.stat != tog_core::gear::GearStat::Mag),
         "物理件的任何一条都不该折成法强，实际 {st:?}"
@@ -414,7 +415,7 @@ fn 三件的同属性百分比相加() {
     let mut p = pool();
     let r = roster(&[ProtoKeyCfg::Warrior]);
     let s = slots(3);
-    let id = r.gods[0].id;
+    let id = r.gods()[0].id;
     for _ in 0..3 {
         let i = p
             .entries()
@@ -456,12 +457,15 @@ fn 条件触发器随装备一起进来() {
     let r = roster(&[ProtoKeyCfg::Warrior]);
     let s = slots(3);
     let w = gear_for(&p, ProtoKeyCfg::Warrior);
-    p.equip(w, r.gods[0].id, &r, &s).unwrap();
+    p.equip(w, r.gods()[0].id, &r, &s).unwrap();
     assert!(
-        !p.triggers_for_god(r.gods[0].id).is_empty(),
+        !p.triggers_for_god(r.gods()[0].id).is_empty(),
         "战士件的核心是条件，触发器没跟着进来等于只穿了一半"
     );
-    assert!(p.triggers_for_god(r.gods[0].id).len() <= 2, "单件最多两条");
+    assert!(
+        p.triggers_for_god(r.gods()[0].id).len() <= 2,
+        "单件最多两条"
+    );
 }
 
 /// 适配度只影响文案，不影响数值——但文案要说对。
@@ -471,9 +475,9 @@ fn 适配度按目标原型判定() {
     let r = roster(&[ProtoKeyCfg::Warrior, ProtoKeyCfg::Mage]);
     let s = slots(3);
     let w = gear_for(&p, ProtoKeyCfg::Warrior);
-    assert_eq!(p.equip(w, r.gods[0].id, &r, &s), Ok(Fit::Native));
-    assert!(p.unequip(w, r.gods[0].id));
-    assert_eq!(p.equip(w, r.gods[1].id, &r, &s), Ok(Fit::OffProto));
+    assert_eq!(p.equip(w, r.gods()[0].id, &r, &s), Ok(Fit::Native));
+    assert!(p.unequip(w, r.gods()[0].id));
+    assert_eq!(p.equip(w, r.gods()[1].id, &r, &s), Ok(Fit::OffProto));
 }
 
 #[test]
@@ -482,11 +486,14 @@ fn 不存在的装备与神都有话说() {
     let r = roster(&[ProtoKeyCfg::Warrior]);
     let s = slots(3);
     assert_eq!(
-        p.equip(999, r.gods[0].id, &r, &s),
+        p.equip(999, r.gods()[0].id, &r, &s),
         Err(EquipError::NoSuchGear)
     );
     assert_eq!(p.equip(0, 999, &r, &s), Err(EquipError::NoSuchGod));
-    assert!(!p.unequip(999, r.gods[0].id), "越界卸载不报错，只说没卸成");
+    assert!(
+        !p.unequip(999, r.gods()[0].id),
+        "越界卸载不报错，只说没卸成"
+    );
 }
 
 /// **`n` 是全队件数，不是每神件数**：四尊阵容也只穿三件，且一人一件。
@@ -512,7 +519,7 @@ fn 自动装备按全队件数封顶() {
     let s = slots(3);
     assert_eq!(p.auto_equip(&r, &s, 3), 3, "四尊也只穿三件");
     assert_eq!(p.total_worn(), 3);
-    for g in &r.gods {
+    for g in r.gods() {
         assert!(
             p.worn_on(g.id).len() <= 1,
             "{} 不该拿到第二件：三件要分给三个人",
@@ -556,9 +563,9 @@ fn 白值不含条件折算() {
     let s = slots(3);
     let w = gear_for(&p, ProtoKeyCfg::Warrior);
     let cfg = p.entries()[w].cfg.clone();
-    p.equip(w, r.gods[0].id, &r, &s).expect("穿得上");
+    p.equip(w, r.gods()[0].id, &r, &s).expect("穿得上");
 
-    let white = p.white_for_god(r.gods[0].id);
+    let white = p.white_for_god(r.gods()[0].id);
     let base = cfg.base_pool().expect("白值恒可定价");
     assert_eq!(white.len(), base.len(), "引擎侧不该多出条件那几条");
     let data = crate::data::GameData::load().expect("配置可加载");
@@ -575,7 +582,7 @@ fn 白值不含条件折算() {
         "这件装备带条件，定价池应当比白值池长"
     );
     assert!(
-        !p.triggers_for_god(r.gods[0].id).is_empty(),
+        !p.triggers_for_god(r.gods()[0].id).is_empty(),
         "条件必须留在触发器上，否则它从'吃两遍'变成'一遍都不吃'"
     );
 }
@@ -598,7 +605,7 @@ fn 重开把库存和阶位一起清掉() {
     let w = gear_for(&p, ProtoKeyCfg::Warrior);
     let r = roster(&[ProtoKeyCfg::Warrior]);
     let s = slots(3);
-    p.equip(w, r.gods[0].id, &r, &s).expect("能穿上");
+    p.equip(w, r.gods()[0].id, &r, &s).expect("能穿上");
     let t1_white = p.entries()[w].white.clone();
     p.raise_tier(w, d.config.equipment.max_tier(), tiers)
         .expect("T1 能升");
@@ -642,7 +649,7 @@ fn 未拥有的装备穿不上() {
     let w = gear_for(&p, ProtoKeyCfg::Warrior);
     let name = p.entries()[w].cfg.name.clone();
     assert_eq!(
-        p.equip(w, r.gods[0].id, &r, &s),
+        p.equip(w, r.gods()[0].id, &r, &s),
         Err(EquipError::NotOwned(name)),
         "没铸出来的装备要说清楚是没铸，不是不存在"
     );
@@ -695,10 +702,10 @@ fn 升阶同时放大白值与触发器() {
     let s = slots(3);
     let w = gear_for(&p, ProtoKeyCfg::Warrior);
     p.grant(w, 1, &d.config.equipment.tiers);
-    p.equip(w, r.gods[0].id, &r, &s).expect("穿得上");
+    p.equip(w, r.gods()[0].id, &r, &s).expect("穿得上");
 
     let t1_hp: f32 = p
-        .white_for_god(r.gods[0].id)
+        .white_for_god(r.gods()[0].id)
         .iter()
         .filter(|m| m.stat == tog_core::gear::GearStat::Hp)
         .map(|m| m.pct)
@@ -713,7 +720,7 @@ fn 升阶同时放大白值与触发器() {
     );
 
     let t2_hp: f32 = p
-        .white_for_god(r.gods[0].id)
+        .white_for_god(r.gods()[0].id)
         .iter()
         .filter(|m| m.stat == tog_core::gear::GearStat::Hp)
         .map(|m| m.pct)
@@ -739,7 +746,7 @@ fn 离场英雄脱下全部装备() {
     let mut p = pool();
     let r = roster(&[ProtoKeyCfg::Warrior]);
     let s = slots(3);
-    let id = r.gods[0].id;
+    let id = r.gods()[0].id;
     let free_before: u32 = p.entries().iter().map(|e| u32::from(e.free_copies())).sum();
 
     // 找两件不同装备，各穿一份，验证按 id 全脱。

@@ -33,7 +33,7 @@ use super::*;
 /// `ShopRoot` 的 `Node.display`，与其余六件事没有任何共享数据。
 /// 合在一起时，"改一下体力字号"和"商店开没开"住在同一个函数里。
 pub(crate) fn show_shop(shop: Res<Shop>, mut root: Query<&mut Node, With<ShopRoot>>) {
-    let want = if shop.open {
+    let want = if shop.is_open() {
         Display::Flex
     } else {
         Display::None
@@ -132,12 +132,10 @@ pub(crate) fn refresh_card_texts(
                 } else {
                     String::new()
                 },
-                if toast.awake {
-                    AWAKE_GOLD
-                } else if toast.warn {
-                    WARN
-                } else {
-                    INK_HOT
+                match toast.kind {
+                    ToastKind::Awake => AWAKE_GOLD,
+                    ToastKind::Refused => WARN,
+                    ToastKind::Info => INK_HOT,
                 },
             ),
         };
@@ -160,7 +158,7 @@ pub(crate) fn tint_offer_bg(
     mut offer_bgs: Query<(&OfferBg, &mut BackgroundColor), Without<CardUi>>,
 ) {
     for (bg, mut color) in &mut offer_bgs {
-        let want = match shop.offers.get(bg.0) {
+        let want = match shop.offers().get(bg.0) {
             Some(Some(card)) if card.cost <= stamina.current => CARD_BG,
             Some(Some(_)) => POOR_BG,
             _ => EMPTY_BG,

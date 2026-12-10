@@ -60,7 +60,7 @@ pub struct BattleSession {
     pub enemy_pv: f32,
     /// 玩家总战力。
     pub player_pv: f32,
-    /// 己方单位 id，**按 `Roster.gods` 的顺序**排列。
+    /// 己方单位 id，**按 `Roster.gods()` 的顺序**排列。
     ///
     /// 为什么单存一张表：单位牌要按"第几尊神"去查血量，而
     /// `begin_battle` 给玩家单位编号用的是 `下标 + 1` —— 那是个隐式约定，
@@ -70,7 +70,7 @@ pub struct BattleSession {
 }
 
 impl BattleSession {
-    /// 己方第 `slot` 尊（`Roster.gods` 的下标）的（血量比, 行动条比）。
+    /// 己方第 `slot` 尊（`Roster.gods()` 的下标）的（血量比, 行动条比）。
     ///
     /// 行动条就是玩家眼里的"蓝条"：它是这个游戏里唯一一条"正在积累、
     /// 满了就出手"的资源。技能系统落地后如果引入真正的法力，
@@ -94,7 +94,7 @@ impl BattleSession {
         Some((hp, (unit.atb / 100.0).clamp(0.0, 1.0)))
     }
 
-    /// 己方第 `slot` 尊（`Roster.gods` 的下标）在本波是否已经阵亡。
+    /// 己方第 `slot` 尊（`Roster.gods()` 的下标）在本波是否已经阵亡。
     ///
     /// # 为什么要有这一条
     /// 阵亡之后这块头顶牌不该继续挂在半空：模型已经倒下、化掉、隐藏，

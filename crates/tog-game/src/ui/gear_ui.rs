@@ -391,7 +391,7 @@ fn unequip_to_hand(
 /// " 卸下 破军 · 已回库存"，玩家无法确认是谁。
 fn god_name(roster: &Roster, id: u32) -> String {
     roster
-        .gods
+        .gods()
         .iter()
         .find(|g| g.id == id)
         .map_or_else(|| format!("英雄 #{id}"), |g| g.name.clone())

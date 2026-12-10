@@ -20,9 +20,9 @@ fn 起手是空棋盘且人口等于棋手等级() {
     let c = tog_config::Config::load_dir(&tog_config::Config::default_dir()).expect("配置应能加载");
     let roster = Roster::from_config(&c, &crate::pilot::Pilot::from_config(&c));
     assert!(
-        roster.gods.is_empty(),
+        roster.gods().is_empty(),
         "起手应当空棋盘，实际站着 {} 尊",
-        roster.gods.len()
+        roster.gods().len()
     );
     assert_eq!(
         roster.capacity,
@@ -71,7 +71,7 @@ fn 容量缩小时不踢人但禁止再上阵() {
     assert!(!roster.has_room(), "三尊上满后不该还有空位");
 
     roster.set_capacity(2);
-    assert_eq!(roster.gods.len(), 3, "缩容量不得把单位踢下去");
+    assert_eq!(roster.gods().len(), 3, "缩容量不得把单位踢下去");
     assert!(!roster.has_room(), "超编时应禁止继续上阵，而不是允许再上");
 }
 
@@ -122,7 +122,7 @@ fn 九尊在八列上必有一列两人() {
         roster.deploy(god_at(99, 1, 7)).is_some(),
         "容量 9 时第九尊必须放得下"
     );
-    let stacked = roster.gods.iter().filter(|g| g.col == 7).count();
+    let stacked = roster.gods().iter().filter(|g| g.col == 7).count();
     assert_eq!(
         stacked, 2,
         "9 尊在 8 列上必然有一列两人——同列集火从此不可避免"
@@ -170,4 +170,57 @@ fn 收兵落点是布阵时的阵位而不是战斗位置() {
         Some(s.seat(Side::Player, 1, 5))
     );
     assert_eq!(home_seat(&roster, &s, 999), None, "没有这个 id 就不动");
+}
+
+/// 换座位只动 `row`/`col`：id、等级、账本都跟着人走。
+///
+/// `swap_seats` 是"两个人互换"这条规则的唯一实现。写成两处
+/// `gods[a].row = …` 时，最典型的坏法是两次赋值顺序颠倒，结果两人落到同一格——
+/// 而那种错只在渲染时才看得出来（两个模型叠在一起）。
+#[test]
+fn 换座位不动身份与账本() {
+    let mut roster = Roster::empty(3);
+    let a = roster.deploy(god_at(1, 0, 3)).expect("甲上阵");
+    let b = roster.deploy(god_at(2, 1, 5)).expect("乙上阵");
+    roster.set_level(a, 42);
+    roster.mirror_merge(a, 2, false, 42);
+
+    assert!(roster.swap_seats(a, b));
+    let ga = roster.gods().iter().find(|g| g.id == a).expect("甲还在");
+    let gb = roster.gods().iter().find(|g| g.id == b).expect("乙还在");
+    assert_eq!((ga.row, ga.col), (1, 5), "甲去乙原来的位置");
+    assert_eq!((gb.row, gb.col), (0, 3), "乙去甲原来的位置");
+    assert_eq!(ga.level, 42, "换座位不该动等级");
+    assert_eq!(ga.merges, 2, "换座位不该动合成账本");
+}
+
+/// 写等级按 id 走：给一个不存在的 id 什么也不改。
+///
+/// 上一版是 `roster.gods[i].level = …`。下标算错时它会安静地改到别人身上，
+/// 而这正是"演示档位截图里有一尊等级不对"这类问题的来源——
+/// 画面看起来正常，只有那一个数字是错的。
+#[test]
+fn 写等级找不到人就不改任何人() {
+    let mut roster = Roster::empty(3);
+    let a = roster.deploy(god_at(1, 0, 3)).expect("甲上阵");
+    let before = roster.gods()[0].level;
+
+    assert!(!roster.set_level(9999, 99), "不存在的 id 必须返回 false");
+    assert_eq!(roster.gods()[0].level, before, "谁都不该被改");
+
+    assert!(roster.set_level(a, 99));
+    assert_eq!(roster.gods()[0].level, 99);
+}
+
+/// 清阵容只清人，账本与选中位各自归位。
+#[test]
+fn 清阵容之后画面上没有多余的人() {
+    let mut roster = Roster::empty(3);
+    roster.deploy(god_at(1, 0, 3)).expect("上阵");
+    roster.selected = 1;
+
+    roster.clear();
+    assert!(roster.gods().is_empty(), "人必须清空");
+    assert_eq!(roster.selected, 0, "选中下标要归零，否则下一次点格子会指空");
+    assert!(roster.has_room(), "清空之后一定还有位置");
 }

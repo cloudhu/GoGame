@@ -260,7 +260,7 @@ fn prime_awake(
         println!("[sim] 无法上阵（容量已满），觉醒预置跳过");
         return;
     };
-    let Some(placed) = roster.find(id).and_then(|i| roster.gods.get(i)).cloned() else {
+    let Some(placed) = roster.find(id).and_then(|i| roster.gods().get(i)).cloned() else {
         return;
     };
     let key = Roster::merge_key(&placed);
@@ -405,7 +405,7 @@ fn prime_full(
     }
     println!(
         "[sim] 满员预置：场上 {} 尊 / 容量 {}，手里是场上没有的牌",
-        roster.gods.len(),
+        roster.gods().len(),
         roster.capacity
     );
 }
@@ -736,7 +736,7 @@ fn drive(
         // 结论给一个**可 grep 的判定**，而不只是一行数字：
         // 每次改输入层之后跑一遍，看的就是这一行有没有翻成 PASS。
         let before = sim.baseline.unwrap_or(0);
-        let after = rules.roster.gods.len();
+        let after = rules.roster.gods().len();
         let seated = rules.roster.occupant(FIRST_SEAT.0, FIRST_SEAT.1).is_some();
         let ok = match sim.mode.as_str() {
             // 两段式布阵：必须落在**点的那一格**上。
@@ -746,7 +746,7 @@ fn drive(
             // 合成：脚本固定"先上一尊、再双击同名"，所以终局就是 1 尊 + 进度 1。
             // 这里不能拿 `before` 比：基线记在**第一次点卡**之前，
             // 而那次点卡的目的正是上阵，中间必然 +1。
-            "merge" => after == 1 && rules.roster.gods.first().is_some_and(|g| g.merges == 1),
+            "merge" => after == 1 && rules.roster.gods().first().is_some_and(|g| g.merges == 1),
             // 单击只需证明"选中成立"——它不再重建卡面。
             "select" => rules.deploy.selected.is_some() && after == before,
             // 觉醒回手：账本记下金身，场上少一尊（人回手牌待重上），
@@ -766,11 +766,15 @@ fn drive(
             "battle" => {
                 after == 2
                     && *rules.state.get() == crate::state::AppState::Battle
-                    && rules.roster.gods.iter().any(|g| g.merges == 1)
+                    && rules.roster.gods().iter().any(|g| g.merges == 1)
             }
             // 满员：人数不变，**而且真的生成了警告提示**。
             // 只验人数的话，"被静默吞掉"也会通过——上一版就是这么坏的。
-            "full" => after == before && rules.toast.warn && rules.toast.ttl > 0.0,
+            "full" => {
+                after == before
+                    && rules.toast.kind == crate::cards::ToastKind::Refused
+                    && rules.toast.ttl > 0.0
+            }
             // 面板：点卡只是钉住，不该把牌打出去。真正的"面板没被移开收掉"
             // 由 inspect 模块的 ▶ 日志判定（钉住后移开不应出现"收起"）。
             "inspect" => after == before,
@@ -784,14 +788,16 @@ fn drive(
             // 库存在中途不该多出一份，多出来就说明 `withdraw` 漏了）。
             "gear" => {
                 rules.toast.text.contains("穿上")
-                    && !rules.toast.warn
+                    && rules.toast.kind != crate::cards::ToastKind::Refused
                     && rules.hand.len() == 1
                     && rules.gear.total_worn() == 3
             }
             // 右键拖到商店：人离场，且不留下"卡在手、人还在场"的双份真相。
             // 还要求 toast 真的写了售出——只看人数会漏掉"按了别处顺手清空"的假阳性。
             "sell" => {
-                after == before && rules.toast.text.contains("售出") && rules.roster.gods.is_empty()
+                after == before
+                    && rules.toast.text.contains("售出")
+                    && rules.roster.gods().is_empty()
             }
             _ => false,
         };
@@ -944,7 +950,7 @@ fn drive(
                 | Step::ToGear(..)
         )
     {
-        sim.baseline = Some(rules.roster.gods.len());
+        sim.baseline = Some(rules.roster.gods().len());
     }
     if matches!(
         act,
@@ -970,7 +976,7 @@ fn drive(
         act.label(),
         position.x,
         position.y,
-        rules.roster.gods.len(),
+        rules.roster.gods().len(),
         rules.hand.len(),
         rules.deploy.selected,
         rules.deploy.dragging()

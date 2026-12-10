@@ -113,8 +113,8 @@ pub(crate) fn close_panels_for_talent(
     if !pilot.has_pending_talent() {
         return;
     }
-    if shop.open {
-        shop.open = false;
+    if shop.is_open() {
+        shop.close();
         println!("▶ 商店：收起（天赋三选一挂起）");
     }
     for mut node in &mut book {

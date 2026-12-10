@@ -152,7 +152,7 @@ pub(crate) fn read_situation(roster: &Roster, data: &GameData) -> AiSituation {
     let mut back = 0usize;
     let mut magic = 0usize;
     let mut distinct = std::collections::HashSet::new();
-    for g in &roster.gods {
+    for g in roster.gods() {
         if usize::from(g.row) < half {
             front += 1;
         } else {
@@ -165,7 +165,7 @@ pub(crate) fn read_situation(roster: &Roster, data: &GameData) -> AiSituation {
             magic += 1;
         }
     }
-    let total = roster.gods.len();
+    let total = roster.gods().len();
     let share = if total == 0 {
         0.0
     } else {

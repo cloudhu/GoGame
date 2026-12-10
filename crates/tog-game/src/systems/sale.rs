@@ -74,26 +74,36 @@ pub(crate) fn move_unit(roster: &mut Roster, id: u32, to: (u8, u8)) -> MoveOutco
     let Some(from_idx) = roster.find(id) else {
         return MoveOutcome::NoSuchGod;
     };
-    let (from_row, from_col) = (roster.gods[from_idx].row, roster.gods[from_idx].col);
+    let (from_row, from_col) = (roster.gods()[from_idx].row, roster.gods()[from_idx].col);
     if (from_row, from_col) == to {
         return MoveOutcome::Idle;
     }
-    let swapped = roster
-        .gods
+    // 目标格上是谁（按 id，不按下标——下标在下一次增删之后就指错人了）。
+    let occupant_id = roster
+        .gods()
         .iter()
-        .position(|g| g.id != id && g.row == to.0 && g.col == to.1);
-    if let Some(other) = swapped {
+        .find(|g| g.id != id && g.row == to.0 && g.col == to.1)
+        .map(|g| g.id);
+    match occupant_id {
         // 交换而非覆盖：被占格的英雄去对方原来的位置，谁都不会掉出阵容。
-        roster.gods[other].row = from_row;
-        roster.gods[other].col = from_col;
-    }
-    roster.gods[from_idx].row = to.0;
-    roster.gods[from_idx].col = to.1;
-    MoveOutcome::Moved {
-        id,
-        from: (from_row, from_col),
-        to,
-        swapped: swapped.map(|i| roster.gods[i].id),
+        Some(other) => {
+            roster.swap_seats(id, other);
+            MoveOutcome::Moved {
+                id,
+                from: (from_row, from_col),
+                to,
+                swapped: Some(other),
+            }
+        }
+        None => {
+            roster.place_at(id, to);
+            MoveOutcome::Moved {
+                id,
+                from: (from_row, from_col),
+                to,
+                swapped: None,
+            }
+        }
     }
 }
 
@@ -109,7 +119,7 @@ pub(crate) enum SellOutcome {
 /// 能量按 `min(current + 1, max)` 结算：满体力时卖出仍然可以执行（玩家要的是
 /// 腾位置），只是那 1 点被上限吃掉——和回合恢复的口径一致，不另开一条规则。
 pub(crate) fn sell_unit(roster: &mut Roster, stamina: &mut Stamina, id: u32) -> SellOutcome {
-    let Some(name) = roster.find(id).map(|i| roster.gods[i].name.clone()) else {
+    let Some(name) = roster.find(id).map(|i| roster.gods()[i].name.clone()) else {
         return SellOutcome::NoSuchGod;
     };
     if roster.undeploy(id).is_none() {
@@ -232,7 +242,7 @@ impl DropZones<'_, '_> {
             .buttons
             .iter()
             .any(|(node, t)| in_rect(pos, t.translation, node.size));
-        let over_panel = self.shop.open
+        let over_panel = self.shop.is_open()
             && self
                 .panels
                 .iter()
@@ -323,7 +333,7 @@ fn hotkey_sell(
             Target::God(id) => Some(id),
             _ => None,
         })
-        .or_else(|| roster.gods.get(roster.selected).map(|g| g.id));
+        .or_else(|| roster.gods().get(roster.selected).map(|g| g.id));
     let Some(id) = id else {
         toast.warn("先点一尊上阵英雄选中它，再按 S 出售");
         return;
@@ -355,7 +365,7 @@ fn handle_moves(
                         let base = shape.seat(tog_core::combat::Side::Player, to.0, to.1);
                         transform.translation = base;
                     } else if Some(root.id) == swapped {
-                        let Some(g) = roster.gods.iter().find(|g| g.id == root.id) else {
+                        let Some(g) = roster.gods().iter().find(|g| g.id == root.id) else {
                             continue;
                         };
                         transform.translation =
@@ -363,7 +373,7 @@ fn handle_moves(
                     }
                 }
                 let name = roster
-                    .gods
+                    .gods()
                     .iter()
                     .find(|g| g.id == id)
                     .map_or_else(String::new, |g| g.name.clone());
@@ -408,27 +418,6 @@ impl SellCleanup<'_, '_> {
     }
 }
 
-/// 出售后把这张牌退回牌堆：本局持有数减一。返回是否真的减了。
-///
-/// # 为什么单独成函数
-/// 这一行是"牌回牌组"这条需求的**全部实现**。埋在 `handle_sells` 里的话，
-/// 它只能靠实机观察（"卖掉之后商店一整局不出它"）来验证，而那需要打完一局。
-/// 抽成纯函数，`出售后同名卡重新可抽` 就能把它钉住。
-///
-/// # 为什么不减到负数
-/// `held` 记的是"买过几张"。出售一张就是交还一张，减到 0 为止：
-/// 继续往下减会让一尊**从没买过**的神凭空多出一次抽取机会——
-/// 那是玩家看不见、但会改变商店分布的一类偏差。
-pub(crate) fn return_to_pool(held: &mut std::collections::HashMap<String, u8>, name: &str) -> bool {
-    match held.get_mut(name) {
-        Some(h) if *h > 0 => {
-            *h -= 1;
-            true
-        }
-        _ => false,
-    }
-}
-
 /// 执行出售：离场、脱装、返能量、清面板。
 fn handle_sells(
     mut requests: MessageReader<SellRequest>,
@@ -446,7 +435,7 @@ fn handle_sells(
         let outcome = sell_unit(&mut roster, &mut stamina, req.id);
         if let SellOutcome::Sold { id, name, energy } = outcome {
             // 出售 = 把牌退回牌堆。语义与理由见 `return_to_pool`。
-            return_to_pool(&mut shop.held, &name);
+            shop.return_to_pool(&name);
             cleanup.apply(id, &name, energy);
         }
     }
@@ -499,7 +488,7 @@ mod tests {
     #[test]
     fn 拖到空格就移动() {
         let mut r = roster_two();
-        let (a, b) = (r.gods[0].id, r.gods[1].id);
+        let (a, b) = (r.gods()[0].id, r.gods()[1].id);
         assert_eq!(
             move_unit(&mut r, a, (3, 4)),
             MoveOutcome::Moved {
@@ -517,7 +506,7 @@ mod tests {
     #[test]
     fn 拖到有人的格子两尊互换() {
         let mut r = roster_two();
-        let (a, b) = (r.gods[0].id, r.gods[1].id);
+        let (a, b) = (r.gods()[0].id, r.gods()[1].id);
         assert_eq!(
             move_unit(&mut r, a, (2, 3)),
             MoveOutcome::Moved {
@@ -529,23 +518,23 @@ mod tests {
         );
         assert_eq!(r.occupant(2, 3).map(|g| g.id), Some(a));
         assert_eq!(r.occupant(0, 1).map(|g| g.id), Some(b));
-        assert_eq!(r.gods.len(), 2, "交换绝不能把谁挤出阵容");
+        assert_eq!(r.gods().len(), 2, "交换绝不能把谁挤出阵容");
     }
 
     #[test]
     fn 原地松手与不存在的英雄都不改阵容() {
         let mut r = roster_two();
-        let a = r.gods[0].id;
+        let a = r.gods()[0].id;
         assert_eq!(move_unit(&mut r, a, (0, 1)), MoveOutcome::Idle);
         assert_eq!(move_unit(&mut r, 9999, (3, 3)), MoveOutcome::NoSuchGod);
         assert_eq!(r.occupant(0, 1).map(|g| g.id), Some(a));
-        assert_eq!(r.gods.len(), 2);
+        assert_eq!(r.gods().len(), 2);
     }
 
     #[test]
     fn 出售返一点能量并受上限约束() {
         let mut r = roster_two();
-        let a = r.gods[0].id;
+        let a = r.gods()[0].id;
         let mut s = stamina(2, 10);
         assert_eq!(
             sell_unit(&mut r, &mut s, a),
@@ -556,16 +545,16 @@ mod tests {
             }
         );
         assert_eq!(s.current, 3, "固定返 1 点，不随等级/阶位浮动");
-        assert_eq!(r.gods.len(), 1);
+        assert_eq!(r.gods().len(), 1);
         assert_eq!(r.find(a), None);
 
         // 满体力时也能卖（腾位置是目的），只是那 1 点被上限吃掉。
-        let b = r.gods[0].id;
+        let b = r.gods()[0].id;
         let mut full = stamina(10, 10);
         let out = sell_unit(&mut r, &mut full, b);
         assert!(matches!(out, SellOutcome::Sold { energy: 1, .. }));
         assert_eq!(full.current, 10);
-        assert!(r.gods.is_empty());
+        assert!(r.gods().is_empty());
     }
 
     #[test]
@@ -574,32 +563,6 @@ mod tests {
         let mut s = stamina(2, 10);
         assert_eq!(sell_unit(&mut r, &mut s, 9999), SellOutcome::NoSuchGod);
         assert_eq!(s.current, 2);
-        assert_eq!(r.gods.len(), 2);
-    }
-
-    #[test]
-    fn 出售后同名卡重新可抽() {
-        // 抽卡的过滤条件是 `held < cap`（`cards.rs::HeroSource`）。
-        // 用上限 2 模拟"已经抽到顶"：卖掉一张，牌堆里必须重新有空位。
-        const CAP: u8 = 2;
-        let mut held = std::collections::HashMap::new();
-        held.insert("武松".to_string(), CAP);
-        assert!(held["武松"] >= CAP, "先确认起点是抽不出来的满额状态");
-
-        assert!(return_to_pool(&mut held, "武松"));
-        assert_eq!(held["武松"], CAP - 1);
-        assert!(held["武松"] < CAP, "退一张之后，商店必须能再刷出这尊神");
-    }
-
-    #[test]
-    fn 出售没买过的牌不减成负数() {
-        // 从没买过的牌不该因为一次出售而"多出一次机会"：
-        // 那是玩家看不见、但会改变商店分布的偏差。
-        let mut held = std::collections::HashMap::new();
-        held.insert("林冲".to_string(), 0u8);
-        assert!(!return_to_pool(&mut held, "林冲"));
-        assert_eq!(held["林冲"], 0);
-        assert!(!return_to_pool(&mut held, "从没买过"));
-        assert!(!held.contains_key("从没买过"), "不存在的条目不该被创建");
+        assert_eq!(r.gods().len(), 2);
     }
 }

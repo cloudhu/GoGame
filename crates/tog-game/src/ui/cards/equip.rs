@@ -53,7 +53,7 @@ pub(crate) fn resolve_equip_requests(
         // 自动路径：挑穿得最少的一尊（同数按阵容顺序）。
         let god_id = req.god_id.or_else(|| {
             roster
-                .gods
+                .gods()
                 .iter()
                 .min_by_key(|g| gear.worn_on(g.id).len())
                 .map(|g| g.id)
@@ -63,7 +63,7 @@ pub(crate) fn resolve_equip_requests(
             continue;
         };
         let god_name = roster
-            .gods
+            .gods()
             .iter()
             .find(|g| g.id == god_id)
             .map_or_else(|| "英雄".to_string(), |g| g.name.clone());

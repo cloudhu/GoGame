@@ -22,7 +22,7 @@ use crate::resources::enemy::EnemyPreview;
 /// 而 ☆ 也是诚实的一列：扫一眼就知道"这尊没金身"。
 pub(crate) fn face_of(key: PlateKey, roster: &Roster, preview: &EnemyPreview) -> PlateFace {
     match key.side {
-        PlateSide::Player => match roster.find(key.id).and_then(|slot| roster.gods.get(slot)) {
+        PlateSide::Player => match roster.find(key.id).and_then(|slot| roster.gods().get(slot)) {
             Some(god) => player_face(&god.name, god.level, god.awake, god.merges),
             None => PlateFace {
                 text: format!("单位 #{}", key.id),

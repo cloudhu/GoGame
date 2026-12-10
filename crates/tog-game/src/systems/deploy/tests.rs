@@ -154,9 +154,9 @@ fn 选中的牌能打到空格上() {
     };
     let outcome = click_cell_t(&mut roster, &mut hand, &pool, &mut deploy, 0, 3, ctx());
     assert!(matches!(outcome, ClickOutcome::Deployed(_)));
-    assert_eq!(roster.gods.len(), 1);
-    assert_eq!(roster.gods[0].row, 0);
-    assert_eq!(roster.gods[0].col, 3);
+    assert_eq!(roster.gods().len(), 1);
+    assert_eq!(roster.gods()[0].row, 0);
+    assert_eq!(roster.gods()[0].col, 3);
     assert!(hand.slots[0].is_none(), "打出去的牌必须离开手牌");
     assert!(!deploy.pending(), "放置成功后要清掉选中态");
 }
@@ -231,12 +231,12 @@ fn 自动布阵不把新单位放进已经站人的列() {
     }
 
     let mage = roster
-        .gods
+        .gods()
         .iter()
         .find(|g| g.name == "法师甲")
         .expect("已有");
     let tank = roster
-        .gods
+        .gods()
         .iter()
         .find(|g| g.name == "坦克乙")
         .expect("已有");
@@ -359,14 +359,14 @@ fn 没选牌时点单位只查看不撤下() {
         ..Deploy::default()
     };
     place(&mut roster, &mut hand, &pool, &mut deploy, 0, 2, 4);
-    let id = roster.gods[0].id;
+    let id = roster.gods()[0].id;
     let hand_len = hand.len();
 
     // 手上没牌 → 这一下是查看
     deploy.selected = None;
     let outcome = click_cell_t(&mut roster, &mut hand, &pool, &mut deploy, 2, 4, ctx());
     assert_eq!(outcome, ClickOutcome::InspectGod(id));
-    assert_eq!(roster.gods.len(), 1, "点单位绝不能把它撤下来");
+    assert_eq!(roster.gods().len(), 1, "点单位绝不能把它撤下来");
     assert_eq!(hand.len(), hand_len, "点单位也不能凭空多出一张牌");
 }
 
@@ -386,7 +386,7 @@ fn 手牌满时点单位也不能撤下() {
     }
     let outcome = click_cell_t(&mut roster, &mut hand, &pool, &mut deploy, 1, 1, ctx());
     assert!(matches!(outcome, ClickOutcome::InspectGod(_)));
-    assert_eq!(roster.gods.len(), 1, "任何情况下都不能普通撤下");
+    assert_eq!(roster.gods().len(), 1, "任何情况下都不能普通撤下");
 }
 
 /// 点空格且手上没牌：什么也不该发生，更不能误判成"撤下"。
@@ -396,7 +396,7 @@ fn 点空格无操作() {
     let mut deploy = Deploy::default();
     let outcome = click_cell_t(&mut roster, &mut hand, &pool, &mut deploy, 0, 0, ctx());
     assert_eq!(outcome, ClickOutcome::Idle);
-    assert!(roster.gods.is_empty());
+    assert!(roster.gods().is_empty());
 }
 
 /// 选中态指向的槽位被清空时，状态要自愈，否则玩家会卡在"手上有牌"的假状态里。
@@ -437,7 +437,7 @@ fn 同名卡转化为等级而不新增单位() {
     };
     // 香火加成 100 + 阶位 5×2 = 110；新牌自带阶位底子，不是白拿全队等级
     assert_eq!(god.level, 100 + 5 * 2, "新上阵单位取香火加成加自身阶位底子");
-    assert_eq!(roster.gods.len(), 1);
+    assert_eq!(roster.gods().len(), 1);
 
     // 第二张同名：转化，不新增。
     hand.slots[0] = Some(HandCard::Hero(card("神0")));
@@ -451,9 +451,9 @@ fn 同名卡转化为等级而不新增单位() {
     assert_eq!(stacks, 1);
     assert_eq!(max, 3);
     assert_eq!(level, 100 + 5 * 2 + 8, "香火加成 + 阶位底子 + 8");
-    assert_eq!(roster.gods.len(), 1, "同名转化绝不能新增单位");
+    assert_eq!(roster.gods().len(), 1, "同名转化绝不能新增单位");
     assert!(hand.slots[0].is_none(), "牌必须被消耗");
-    assert_eq!(roster.gods[0].merges, 1);
+    assert_eq!(roster.gods()[0].merges, 1);
 }
 
 /// 三次合成 = 觉醒，而且觉醒的英雄**离场回手**。
@@ -463,7 +463,7 @@ fn 第三次合成觉醒并回手() {
     let (mut roster, mut hand, pool) = fixture(6, 1);
     let mut deploy = Deploy::default();
     place(&mut roster, &mut hand, &pool, &mut deploy, 0, 0, 3);
-    let id = roster.gods[0].id;
+    let id = roster.gods()[0].id;
 
     for i in 0..2 {
         hand.slots[0] = Some(HandCard::Hero(card("神0")));
@@ -474,8 +474,8 @@ fn 第三次合成觉醒并回手() {
             i + 2
         );
     }
-    assert_eq!(roster.gods[0].merges, 2);
-    assert!(!roster.gods[0].awake, "两次合成不是觉醒点");
+    assert_eq!(roster.gods()[0].merges, 2);
+    assert!(!roster.gods()[0].awake, "两次合成不是觉醒点");
 
     hand.slots[0] = Some(HandCard::Hero(card("神0")));
     let third = place(&mut roster, &mut hand, &pool, &mut deploy, 0, 0, 0);
@@ -490,7 +490,7 @@ fn 第三次合成觉醒并回手() {
     assert_eq!(gone, id);
     assert_eq!(name, "神0");
     assert!((mult - 1.2).abs() < 1e-6, "乘区来自 ctx，不是写死的");
-    assert!(roster.gods.is_empty(), "觉醒英雄必须离场，不能站在原地");
+    assert!(roster.gods().is_empty(), "觉醒英雄必须离场，不能站在原地");
     assert_eq!(roster.book.awake_count(), 1, "账本要记住这尊已觉醒");
     let c = card("神0");
     let state = roster.book.state(&MergeKey::of(&c.name, c.rank, c.proto));
@@ -525,7 +525,7 @@ fn 觉醒回手后重新上阵保留觉醒状态() {
         hand.slots[0] = Some(HandCard::Hero(card("神0")));
         place(&mut roster, &mut hand, &pool, &mut deploy, 0, 0, 0);
     }
-    assert!(roster.gods.is_empty(), "夹具本身要处于觉醒回手状态");
+    assert!(roster.gods().is_empty(), "夹具本身要处于觉醒回手状态");
 
     // 打出的还是那张留在手里的同名卡（这里取回同一槽位）。
     hand.slots[0] = Some(HandCard::Hero(card("神0")));
@@ -553,9 +553,9 @@ fn 换位后合成了的进度不丢() {
     place(&mut roster, &mut hand, &pool, &mut deploy, 0, 0, 0);
     hand.slots[0] = Some(HandCard::Hero(card("神0")));
     place(&mut roster, &mut hand, &pool, &mut deploy, 0, 0, 0);
-    assert_eq!(roster.gods[0].merges, 1);
+    assert_eq!(roster.gods()[0].merges, 1);
 
-    let id = roster.gods[0].id;
+    let id = roster.gods()[0].id;
     assert_eq!(
         crate::sale::move_unit(&mut roster, id, (2, 4)),
         crate::sale::MoveOutcome::Moved {
@@ -572,8 +572,8 @@ fn 换位后合成了的进度不丢() {
         matches!(out, ClickOutcome::Merged { .. }),
         "换位后同名卡仍应合成，实际 {out:?}"
     );
-    assert_eq!(roster.gods[0].merges, 2, "账本进度不随阵位改变");
-    assert!(!roster.gods[0].awake, "2 次合成还没到觉醒点");
+    assert_eq!(roster.gods()[0].merges, 2, "账本进度不随阵位改变");
+    assert!(!roster.gods()[0].awake, "2 次合成还没到觉醒点");
 }
 
 /// 同名但原型不同（"形态不一致"）不能合成。
@@ -596,7 +596,7 @@ fn 同名但形态不同不能合成() {
         "形态不同的同名卡不该合成，实际 {out:?}"
     );
     assert!(hand.slots[0].is_some(), "被拒绝时牌不能消失");
-    assert_eq!(roster.gods[0].merges, 0, "被拒绝的合成不能算进账本");
+    assert_eq!(roster.gods()[0].merges, 0, "被拒绝的合成不能算进账本");
 }
 
 /// 满员时也该能升级：同名转化与"还有没有空位"无关。
@@ -614,7 +614,7 @@ fn 满员时同名卡仍能转化() {
         matches!(out, ClickOutcome::Merged { .. }),
         "满员不该挡住同名转化，实际 {out:?}"
     );
-    assert_eq!(roster.gods.len(), 1);
+    assert_eq!(roster.gods().len(), 1);
 }
 
 /// 场上没有同名时，同名分支不能误伤普通放置。
@@ -630,7 +630,7 @@ fn 不同名的牌仍走正常上阵() {
         matches!(second, ClickOutcome::Deployed(_)),
         "神1 与神0 不同名，应当正常上阵，实际 {second:?}"
     );
-    assert_eq!(roster.gods.len(), 2);
+    assert_eq!(roster.gods().len(), 2);
 }
 
 // ── 双击 / 拖拽通路 ──────────────────────────────────────────
@@ -646,9 +646,9 @@ fn 自动出牌落在空格上并消耗手牌() {
     let mut deploy = Deploy::default();
     let out = auto_t(&mut roster, &mut hand, &mut deploy, &shape8(), 0, ctx());
     assert!(matches!(out, ClickOutcome::Deployed(_)));
-    assert_eq!(roster.gods.len(), 1);
+    assert_eq!(roster.gods().len(), 1);
     assert!(hand.slots[0].is_none(), "打出去的牌必须离开手牌");
-    let g = &roster.gods[0];
+    let g = &roster.gods()[0];
     assert!(
         roster.occupant(g.row, g.col).is_some(),
         "落点必须真的站着人"
@@ -665,7 +665,7 @@ fn 满员时同名卡仍能升级() {
     let (mut roster, mut hand, _pool) = fixture(1, 2);
     let mut deploy = Deploy::default();
     play_card_t(&mut roster, &mut hand, &mut deploy, 0, (0, 0), ctx());
-    assert_eq!(roster.gods.len(), 1);
+    assert_eq!(roster.gods().len(), 1);
 
     // 第二张也是"神0"：容量 1 已满，但这是一次升级。
     hand.slots[1] = Some(HandCard::Hero(card("神0")));
@@ -678,7 +678,7 @@ fn 满员时同名卡仍能升级() {
         }
         other => panic!("满员时同名卡应升级，实际 {other:?}"),
     }
-    assert_eq!(roster.gods.len(), 1, "升级不该多出一尊");
+    assert_eq!(roster.gods().len(), 1, "升级不该多出一尊");
     assert!(hand.slots[1].is_none());
 }
 
@@ -809,7 +809,7 @@ fn 出牌请求能走完整条链路() {
     app.update();
 
     let roster = app.world().resource::<Roster>();
-    assert_eq!(roster.gods.len(), 1, "消息应该真的把牌打出去了");
+    assert_eq!(roster.gods().len(), 1, "消息应该真的把牌打出去了");
     assert!(
         app.world().resource::<Hand>().slots[0].is_none(),
         "手牌应该少一张"

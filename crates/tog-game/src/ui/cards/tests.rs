@@ -77,20 +77,9 @@ fn ctx() -> RerollCtx<'static> {
 }
 
 fn shop_with(cost: u32) -> Shop {
-    Shop {
-        open: true,
-        offers: vec![Some(card(cost)), None, None],
-        turn: 0,
-        reroll_count: 0,
-        refills: 0,
-        pending_refill: Vec::new(),
-        held: std::collections::HashMap::new(),
-        hold_cap: 3,
-        table: test_table(),
-        pity: PityStreak::default(),
-        offer_count: 3,
-        run_seed: 0x1234_5678,
-    }
+    let mut shop = Shop::new(true, 3, 3, test_table(), 0x1234_5678);
+    shop.set_offers_for_test(vec![Some(card(cost)), None, None]);
+    shop
 }
 
 /// 货架的名字快照。
@@ -385,7 +374,7 @@ fn 买走一格之后补一张新牌() {
     refill_pending(&mut shop, &refill_ctx(&pool));
 
     assert!(shop.offers[0].is_some(), "补货必须把那一格填回来");
-    assert_eq!(shop.refills, 1, "补过一次");
+    assert_eq!(shop.refilled(), 1, "补过一次");
     assert!(shop.pending_refill.is_empty(), "补完就该清队列");
     assert_eq!(st.current, 5, "补货不收费");
 }
@@ -395,7 +384,7 @@ fn 买走一格之后补一张新牌() {
 #[test]
 fn 补货的盐从1起() {
     let shop = shop_with(3);
-    assert_eq!(shop.refills, 0, "refills 的初值是 0");
+    assert_eq!(shop.refilled(), 0, "refills 的初值是 0");
 
     let salt = refill_salt(&shop);
     assert_eq!(salt, 1, "上货占了 0，第一次补货必须从 1 起");
@@ -834,8 +823,8 @@ fn 每回合开张会换货() {
         RoundOpen::Advance(2),
     );
     assert_eq!(first.gained, 3, "常规回合按 per_turn 恢复");
-    assert_eq!(shop.turn, 1);
-    assert_eq!(shop.reroll_count, 0, "换了回合，手动刷新计数要归零");
+    assert_eq!(shop.turn(), 1);
+    assert_eq!(shop.rerolled(), 0, "换了回合，手动刷新计数要归零");
     let a: Vec<String> = names(&shop.offers);
 
     start_round(
@@ -1115,7 +1104,7 @@ fn named_card(name: &str, rank: u8, proto: ProtoKeyCfg) -> Card {
 fn 教学货架给一张能合的牌() {
     let c = tutor_cfg(3);
     let mut shop = shop_with(3);
-    shop.turn = 1;
+    shop.set_turn_for_test(1);
     let gods = [board_hero("甲", ProtoKeyCfg::Mage, false)];
     let book = crate::board::MergeBook::default();
     let pool = [named_card("甲", 1, ProtoKeyCfg::Mage)];
@@ -1130,7 +1119,7 @@ fn 教学货架给一张能合的牌() {
 fn 教学窗口之外不给() {
     let c = tutor_cfg(3);
     let mut shop = shop_with(3);
-    shop.turn = 4;
+    shop.set_turn_for_test(4);
     let gods = [board_hero("甲", ProtoKeyCfg::Mage, false)];
     let book = crate::board::MergeBook::default();
     let pool = [named_card("甲", 1, ProtoKeyCfg::Mage)];
@@ -1144,7 +1133,7 @@ fn 教学窗口之外不给() {
 fn 配置为零等于关闭() {
     let c = tutor_cfg(0);
     let mut shop = shop_with(3);
-    shop.turn = 1;
+    shop.set_turn_for_test(1);
     let gods = [board_hero("甲", ProtoKeyCfg::Mage, false)];
     let book = crate::board::MergeBook::default();
     let pool = [named_card("甲", 1, ProtoKeyCfg::Mage)];
@@ -1158,7 +1147,7 @@ fn 配置为零等于关闭() {
 fn 已经合过就不再给() {
     let c = tutor_cfg(3);
     let mut shop = shop_with(3);
-    shop.turn = 1;
+    shop.set_turn_for_test(1);
     let gods = [board_hero("甲", ProtoKeyCfg::Mage, false)];
     let pool = [named_card("甲", 1, ProtoKeyCfg::Mage)];
     let mut book = crate::board::MergeBook::default();
@@ -1179,7 +1168,7 @@ fn 已经合过就不再给() {
 fn 已经买过两张同名就不再给() {
     let c = tutor_cfg(3);
     let mut shop = shop_with(3);
-    shop.turn = 1;
+    shop.set_turn_for_test(1);
     let gods = [board_hero("甲", ProtoKeyCfg::Mage, false)];
     let book = crate::board::MergeBook::default();
     let pool = [named_card("甲", 1, ProtoKeyCfg::Mage)];
@@ -1201,7 +1190,7 @@ fn 已经买过两张同名就不再给() {
 fn 已觉醒的不教() {
     let c = tutor_cfg(3);
     let mut shop = shop_with(3);
-    shop.turn = 1;
+    shop.set_turn_for_test(1);
     let gods = [board_hero("甲", ProtoKeyCfg::Mage, true)];
     let book = crate::board::MergeBook::default();
     let pool = [named_card("甲", 1, ProtoKeyCfg::Mage)];
@@ -1215,7 +1204,7 @@ fn 已觉醒的不教() {
 fn 超出当前阶位上限的不教() {
     let c = tutor_cfg(3);
     let mut shop = shop_with(3);
-    shop.turn = 1;
+    shop.set_turn_for_test(1);
     let mut god = board_hero("甲", ProtoKeyCfg::Mage, false);
     god.rank = 5;
     let book = crate::board::MergeBook::default();
@@ -1656,7 +1645,7 @@ fn 手牌内容一致时不换实体() {
 #[test]
 fn 商店显隐只在开关变过时才写() {
     let mut shop = shop_with(1);
-    shop.open = false;
+    shop.set_open_for_test(false);
 
     let mut app = App::new();
     app.insert_resource(shop);
@@ -1680,7 +1669,9 @@ fn 商店显隐只在开关变过时才写() {
         "`Shop` 没变，这条系统不该跑"
     );
 
-    app.world_mut().resource_mut::<Shop>().open = true;
+    app.world_mut()
+        .resource_mut::<Shop>()
+        .set_open_for_test(true);
     app.update();
     assert_eq!(
         app.world().get::<Node>(root).map(|n| n.display),
@@ -1995,4 +1986,124 @@ fn 用掉效果牌就落账并清槽() {
         "提示行要说明落了什么账，实际是 {:?}",
         app.world().resource::<Toast>().text
     );
+}
+
+#[test]
+fn 三种提示各停各的时长且拒绝比普通久() {
+    // 这条测试钉的是**一张表的顺序**，不是三个数字本身。
+    // 顺序有意义：拒绝附带"接下来该怎么做"，玩家此刻正在疑惑，读得慢；
+    // 觉醒是一局里最重的一次正反馈，要留到玩家看见。哪天有人把觉醒调到
+    // 2.0 秒，它就不再是"庆祝"，只是又一条流水账——那种改动必须红。
+    assert!(
+        ToastKind::Refused.secs() > ToastKind::Info.secs(),
+        "拒绝提示必须比普通提示停得久"
+    );
+    assert!(
+        ToastKind::Awake.secs() > ToastKind::Refused.secs(),
+        "觉醒提示必须停得最久"
+    );
+    assert_eq!(
+        ToastKind::default(),
+        ToastKind::Info,
+        "缺省必须是普通态：`Toast::default()` 不该一出生就是警告色"
+    );
+}
+
+#[test]
+fn 三个入口各自写对分类与时长() {
+    // `put` 一个入口同时写 kind 与 ttl，于是"分类是拒绝、时长是普通"这种
+    // 半旧半新的一帧不可能出现。这里从三个入口各走一遍，钉住配对关系。
+    let mut toast = Toast::default();
+    assert_eq!(toast.ttl, 0.0, "刚出生的提示不该有心跳");
+
+    toast.show("已购入");
+    assert_eq!(toast.kind, ToastKind::Info);
+    assert_eq!(toast.ttl, ToastKind::Info.secs());
+
+    toast.warn("手牌已满");
+    assert_eq!(toast.kind, ToastKind::Refused);
+    assert_eq!(toast.ttl, ToastKind::Refused.secs());
+
+    toast.awake("关胜 觉醒！");
+    assert_eq!(toast.kind, ToastKind::Awake);
+    assert_eq!(toast.ttl, ToastKind::Awake.secs());
+    // 上一态的两个 bool 换成枚举后，这里不存在"还是拒绝"这种残留：
+    // kind 是单值，覆盖即清空。
+}
+
+#[test]
+fn 出售后同名卡重新可抽() {
+    // 抽卡的过滤条件是 `held < cap`（`shop::HeroSource`）。
+    // 用上限 2 模拟"已经抽到顶"：卖掉一张，牌堆里必须重新有空位。
+    let mut shop = Shop::new(true, 3, 2, test_table(), 0x1234_5678);
+    shop.set_held_for_test("武松", 2);
+    assert_eq!(shop.held_of("武松"), 2);
+
+    assert!(shop.return_to_pool("武松"), "买过一张就该退掉一张");
+    assert_eq!(shop.held_of("武松"), 1);
+    assert!(
+        shop.held_of("武松") < 2,
+        "退一张之后，商店必须能再刷出这尊神"
+    );
+}
+
+#[test]
+fn 出售没买过的牌不减成负数() {
+    // 从没买过的牌不该因为一次出售而"多出一次机会"：
+    // 那是玩家看不见、但会改变商店分布的偏差。
+    let mut shop = Shop::new(true, 3, 2, test_table(), 0x1234_5678);
+    shop.set_held_for_test("林冲", 0);
+
+    assert!(!shop.return_to_pool("林冲"), "已经是 0 就不该再退");
+    assert_eq!(shop.held_of("林冲"), 0);
+    assert!(!shop.return_to_pool("从没买过"));
+    assert_eq!(
+        shop.held_of("从没买过"),
+        0,
+        "不存在的条目不该被创建（创建了就是凭空多一次抽取机会）"
+    );
+}
+
+/// 种子的金值：重构记账结构时，这串数字**一个都不许变**。
+///
+/// 它守的不是"散列写得好不好"，而是"截图与录像可复现"这条约束——
+/// 种子变一位，之前所有基线（止步点、血线、逐波 PV）量的就是另外一局。
+/// 把 `turn` / `reroll_count` / `refills` 合成 `Ledger` 时，允许变的只有
+/// "谁把参数递进来"，不是"算出什么"。
+#[test]
+fn 货架种子的金值不许变() {
+    const RUN: u64 = 0x5EED_0C0F_FEE1_D00D;
+    assert_eq!(shop_seed(RUN, 0, 0, 0), 0x1678_4E75_2E24_DC64, "开局上货");
+    assert_eq!(
+        shop_seed(RUN, 0, 0, 1),
+        0xB433_E0A4_AA47_4EC7,
+        "本局第一次补货"
+    );
+    assert_eq!(
+        shop_seed(RUN, 0, 1, 0),
+        0xAB48_9835_EB53_0036,
+        "同一回合第二刷"
+    );
+    assert_eq!(
+        shop_seed(RUN, 1, 0, 0),
+        0x594D_3288_C0C6_4DCB,
+        "第 2 回合上货"
+    );
+}
+
+/// 商店的种子只认账本：三分量由 `Ledger` 一次交出，`Shop::seed` 是唯一拼装点。
+///
+/// 顺带钉住 `next_turn` 的两件事写在一句里这件事：推进要加一，**而且要清零**。
+/// 上一版这两行分在 `round.rs`，漏掉后一行时症状是"新回合第一刷与上一回合
+/// 最后一刷同一手"，看起来像"随机性不够"。
+#[test]
+fn 商店的种子只认账本() {
+    const RUN: u64 = 0x5EED_0C0F_FEE1_D00D;
+    let mut shop = Shop::new(true, 3, 3, test_table(), RUN);
+    assert_eq!(shop.seed(0), shop_seed(RUN, 0, 0, 0), "开局");
+
+    shop.next_turn();
+    assert_eq!(shop.turn(), 1);
+    assert_eq!(shop.rerolled(), 0, "推进回合必须清掉刷新计数");
+    assert_eq!(shop.seed(0), shop_seed(RUN, 1, 0, 0), "换回合必须换种子");
 }

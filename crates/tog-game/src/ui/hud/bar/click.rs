@@ -20,7 +20,7 @@ pub(crate) fn click_battle(
     if *state.get() != AppState::Ready {
         return;
     }
-    if roster.gods.is_empty() {
+    if roster.gods().is_empty() {
         toast.warn("先把手里的人打到场上：点手牌，再点己方格");
         return;
     }

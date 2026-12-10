@@ -29,7 +29,7 @@ pub(super) fn apply(tier: u8, t: &mut EffectTable) -> String {
     let slots = &t.data.config.equipment.slots;
     t.gear.grant(i, tier, tiers);
     // 上限是全队件数：按每神槽数铺满。
-    let cap = usize::from(slots.per_god).saturating_mul(t.roster.gods.len());
+    let cap = usize::from(slots.per_god).saturating_mul(t.roster.gods().len());
     let worn = t.gear.auto_equip(&t.roster, slots, cap);
     format!("{name} T{tier} 到手 · 全队已穿 {worn} 件")
 }

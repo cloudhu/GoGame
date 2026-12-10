@@ -29,8 +29,10 @@ pub(crate) const ROSTER_SEATS: [(u8, u8); 6] = [(0, 3), (0, 4), (1, 2), (1, 5), 
 /// 不必拉起一个 App 读配置。
 #[derive(Resource)]
 pub struct Roster {
-    /// 上阵神祇。
-    pub gods: Vec<GodEntry>,
+    /// 上阵神祇。**写它只有下面那几个意图方法**（`deploy` / `undeploy` /
+    /// `set_level` / `mirror_merge` / `place_at` / `swap_seats` / `clear`），
+    /// 读走 [`Roster::gods`]。
+    gods: Vec<GodEntry>,
     /// 本局每尊英雄的合成进度。**比 `GodEntry::merges` 权威**。
     pub book: MergeBook,
     /// 当前选中下标。
@@ -70,6 +72,94 @@ impl Roster {
             pinned,
             next_id: 0,
         }
+    }
+
+    /// 阵中诸尊，按上阵顺序。
+    ///
+    /// 这是 `gods` 唯一的读出口。字段本身是私有的——**不是**为了藏数据，
+    /// 是为了让"改这一行"只可能发生在写完之后再走这里的那几个方法上。
+    /// 与字段同名是刻意的：调用点从 `roster.gods.iter()` 改成
+    /// `roster.gods().iter()`，一眼看得出"这是一次查询"，
+    /// 而越界写会在编译期直接报错。
+    #[must_use]
+    pub fn gods(&self) -> &[GodEntry] {
+        &self.gods
+    }
+
+    /// 改某一尊的个人等级。返回是否找到了这尊。
+    ///
+    /// 等级是**算出来的**（阶位 + 合成 + 香火），所以生产路径不该随手写它；
+    /// 这里的两个调用方都是"要构造某一档看画面"（调试加五十级、演示档位）。
+    /// 收成一个方法的价值不在封装，而在**只剩一处能写**：
+    /// 上一版是 `roster.gods[i].level = …` 直接改，改错人（下标算错）不报错。
+    pub(crate) fn set_level(&mut self, id: u32, level: u16) -> bool {
+        let Some(index) = self.find(id) else {
+            return false;
+        };
+        self.gods[index].level = level;
+        true
+    }
+
+    /// 按顺序给每一尊摆一个等级（演示档位用）。
+    ///
+    /// `zip` 而不是按下标循环：等级表比阵长时多出来的项被丢弃，
+    /// 比阵短时后面的英雄保持原样——两头都不会越界。
+    pub(crate) fn set_levels_in_order(&mut self, levels: &[u16]) {
+        for (god, level) in self.gods.iter_mut().zip(levels) {
+            god.level = *level;
+        }
+    }
+
+    /// 把账本的一行镜像到英雄身上（合成张数、觉醒、个人等级）。
+    ///
+    /// 三个字段总是同一拍写下去的，所以合成一个动作：分成三次写，
+    /// 中间任何一次早退都会留下"觉醒了但没有金冠"或"等级到了但合成没记"。
+    /// 账本（[`Roster::book`]）仍然是权威，这里只写缓存。
+    pub(crate) fn mirror_merge(&mut self, id: u32, merges: u8, awake: bool, level: u16) -> bool {
+        let Some(index) = self.find(id) else {
+            return false;
+        };
+        let god = &mut self.gods[index];
+        god.merges = merges;
+        god.awake = awake;
+        god.level = level;
+        true
+    }
+
+    /// 把某一尊摆到某一格。只动座位，不动 id、等级、账本。
+    pub(crate) fn place_at(&mut self, id: u32, seat: (u8, u8)) -> bool {
+        let Some(index) = self.find(id) else {
+            return false;
+        };
+        self.gods[index].row = seat.0;
+        self.gods[index].col = seat.1;
+        true
+    }
+
+    /// 两尊互换座位。
+    ///
+    /// 交换而不是覆盖：被占格的那位去对方原来的位置，谁都不会掉出阵容，
+    /// 也不会出现"两个人站同一格"这种只有渲染时才看得出的错。
+    pub(crate) fn swap_seats(&mut self, a: u32, b: u32) -> bool {
+        let (Some(ia), Some(ib)) = (self.find(a), self.find(b)) else {
+            return false;
+        };
+        let (ar, ac) = (self.gods[ia].row, self.gods[ia].col);
+        let (br, bc) = (self.gods[ib].row, self.gods[ib].col);
+        self.gods[ia].row = br;
+        self.gods[ia].col = bc;
+        self.gods[ib].row = ar;
+        self.gods[ib].col = ac;
+        true
+    }
+
+    /// 清空阵容（换局用）。
+    ///
+    /// 只清人，不清账本：账本是另一个资源字段，两个清空点分开写是有意的
+    /// ——`book.clear()` 与 `gods.clear()` 是两件事，合并会让"清了一半"更难查。
+    pub(crate) fn clear(&mut self) {
+        self.gods.clear();
+        self.selected = 0;
     }
 
     /// 该格上站着谁。

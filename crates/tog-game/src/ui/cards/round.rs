@@ -100,8 +100,7 @@ pub(crate) fn start_round(
     // 回合推进也要推进抽卡种子的两个分量之一。
     // 不推进的话，每回合的"自动上货"都是同一手牌——
     // 而症状是"商店从来不变"，看起来像 bug，其实是种子少了一个输入。
-    shop.turn = shop.turn.saturating_add(1);
-    shop.reroll_count = 0;
+    shop.next_turn();
 
     let stamina_before = stamina.current;
     let level_before = pilot.level();
@@ -141,7 +140,7 @@ pub(crate) fn start_round(
     let pin = tutor_card(
         config,
         shop,
-        &roster.gods,
+        roster.gods(),
         &roster.book,
         pool,
         pilot.rank_cap(config),
@@ -160,7 +159,7 @@ pub(crate) fn start_round(
     // 否则验证 A1 的唯一手段就是截图，而截图看不出"和上一回合比变了没有"。
     println!(
         "货架：{}",
-        shop.offers
+        shop.offers()
             .iter()
             .map(|o| o
                 .as_ref()

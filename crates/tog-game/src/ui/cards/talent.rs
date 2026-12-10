@@ -354,7 +354,7 @@ pub(crate) fn click_pilot_book(
     };
     if node.display == Display::None {
         // 与商店互斥：两块面板抢的是同一片屏幕中央。
-        shop.open = false;
+        shop.close();
         open_talent_book(&mut commands, &mut root, &body, &pilot, &data.config);
     } else {
         close_talent_book(&mut root, "再次点击按钮");
@@ -388,7 +388,7 @@ pub(crate) fn pilot_book_hotkey(
         return;
     };
     if node.display == Display::None {
-        shop.open = false;
+        shop.close();
         open_talent_book(&mut commands, &mut root, &body, &pilot, &data.config);
     } else {
         close_talent_book(&mut root, "再按一次 T");
@@ -441,7 +441,7 @@ pub(crate) fn debug_open_talent_book(
         return;
     }
     // 与按钮 / `T` 键同一条规则：开天赋册就收起商店。
-    shop.open = false;
+    shop.close();
     open_talent_book(&mut commands, &mut root, &body, &pilot, &data.config);
     *done = true;
 }
@@ -625,7 +625,7 @@ pub(crate) fn sync_roster_capacity(
             } else {
                 why.join("、")
             },
-            roster.gods.len()
+            roster.gods().len()
         );
     }
 }

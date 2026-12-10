@@ -22,12 +22,12 @@ pub(crate) fn card_hotkeys(
     }
     if keys.just_pressed(KeyCode::KeyB) {
         toggle_shop(&mut wallet.shop, &mut wallet.toast);
-        if wallet.shop.open {
+        if wallet.shop.is_open() {
             close_talent_book(&mut book, "与商店互斥");
         }
         return;
     }
-    if !wallet.shop.open {
+    if !wallet.shop.is_open() {
         return;
     }
     if keys.just_pressed(KeyCode::KeyF) {

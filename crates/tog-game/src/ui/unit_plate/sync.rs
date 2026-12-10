@@ -131,7 +131,7 @@ pub(crate) fn sync_plates(
     // 敌方不随等级缩放，但仍走同一个公式——"两边牌一样高"本身就是要读的信息。
     let lift = |t: &GlobalTransform| t.translation() + Vec3::Y * (t.scale().y * 1.45 + 0.12);
     let mut heads: Vec<(PlateKey, Vec3)> =
-        Vec::with_capacity(roster.gods.len() + preview.units.len());
+        Vec::with_capacity(roster.gods().len() + preview.units.len());
     for (root, transform) in &gods {
         // 只在 `Roster` 里认得的才算上阵：`GodRoot` 的 despawn 与 `Roster`
         // 的移除不是同一帧，中间那一帧不该留一块写着旧名字的孤牌。

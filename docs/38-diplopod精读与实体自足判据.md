@@ -542,9 +542,9 @@ slots: Query<(Entity, &SlotIndex), With<EmptyOfferSlot>>,
 | 手势层回查模型 | 2 个 observer | **本轮完成** §7.1 | — |
 | 规则函数持整份模型 | `play_card` 等 5 入口 | **本轮完成** §7.2 | — |
 | `OfferBg` 双消费者 | 1 处 | **本轮完成** §7.4 | — |
-| `Shop.offers: Vec<Option<Card>>` → 实体 | 55 处 | 未动 | `offers[i] = None` → `remove::<HeroFace>()` |
-| `Roster.gods: Vec<GodEntry>` → 实体 | 153 处 | 未动 | `GodRoot { id }` 是"指向 Resource 行的句柄"，要连 `tog-core` 的 id 映射一起动 |
-| `Toast::show/warn/awake`（`&mut self` + 三个魔法数 2.6/3.4/4.2） | 72 处 | 未动 | 三态枚举 + 一张时长表；数值本就该进 RON（`docs/07 §7`） |
+| `Shop.offers: Vec<Option<Card>>` → 实体 | 55 处 | **决定不做**（`docs/42 §1/§5.1`）：写者只有 `shop.rs` 一处，实体化是拿最贵的办法解最便宜的问题 | — |
+| `Roster.gods: Vec<GodEntry>` → 实体 | 153 处 | **改用访问器，不实体化**（`docs/42 §5`）：字段私有 + 同名 `gods()` + 六个写意图；判据是"读者要不要 `With<…>` 过滤、数量是否随负载增长" | — |
+| `Toast::show/warn/awake`（`&mut self` + 三个魔法数 2.6/3.4/4.2） | 77 处 | **本轮完成**（`docs/42 §3`）：三态枚举 + 一张 `secs()` 表；三个方法名保留，调用点一行未改；数值进 RON 仍欠 `docs/07 §7` | — |
 | 2.3 消费者抽象（`Obstacle` 那一角色） | 3 个 observer + 1 条 16 参系统 | **下一轮完成**（`docs/39`） | 见下 |
 | `sync_shop_entities` 的 O(n²) | 1 处 | **决定不做** | 见下 |
 

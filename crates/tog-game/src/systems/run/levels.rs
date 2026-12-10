@@ -43,20 +43,30 @@ pub fn apply_levels(roster: &mut Roster, session: &Session, rules: &Rules) {
     // 两者分开相加，合成的 24 级才不会被"新买的也白拿 19 级"稀释掉。
     let faith = session.run.level();
     let max = rules.level.range().max;
-    // 先把账本读成快照，再写回 `gods`：同一时刻既要 `&roster.gods` 又要
-    // `&mut roster.gods` 编译不过，而分两段就够——账本在这一步里不会变。
-    let states: Vec<_> = roster.gods.iter().map(|g| roster.state_of(g)).collect();
-    for (god, state) in roster.gods.iter_mut().zip(states) {
-        // 镜像同步：账本是唯一真相，`GodEntry` 上的两个字段只是给它做缓存，
-        // 让战斗组装与单位牌不必每次反查哈希表。
-        god.merges = state.merges();
-        god.awake = state.awake;
-        let own = tog_core::personal_level(
-            god.rank,
-            god.merges,
-            session.rank_levels,
-            session.merge_levels,
-        );
-        god.level = faith.saturating_add(own).min(max);
+    // 先把账本读成一张"该写成什么"的清单，再一次性写回：这样账本与英雄
+    // 不会在循环中途互相看见对方的半截状态，也就不必靠借用检查器来提醒。
+    let plan: Vec<(u32, u8, bool, u16)> = roster
+        .gods()
+        .iter()
+        .map(|god| {
+            // 镜像同步：账本是唯一真相，`GodEntry` 上的三个字段只是给它做缓存，
+            // 让战斗组装与单位牌不必每次反查哈希表。
+            let state = roster.state_of(god);
+            let own = tog_core::personal_level(
+                god.rank,
+                state.merges(),
+                session.rank_levels,
+                session.merge_levels,
+            );
+            (
+                god.id,
+                state.merges(),
+                state.awake,
+                faith.saturating_add(own).min(max),
+            )
+        })
+        .collect();
+    for (id, merges, awake, level) in plan {
+        roster.mirror_merge(id, merges, awake, level);
     }
 }

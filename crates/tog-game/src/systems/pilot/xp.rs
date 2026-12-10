@@ -63,7 +63,7 @@ impl Pilot {
     /// 收益不翻倍，玩家就没有动机去钻这个洞。
     pub fn sync_xp_bonus(&mut self, roster: &Roster, pool: &[Card], config: &Config) {
         let hero = roster
-            .gods
+            .gods()
             .iter()
             .filter_map(|g| pool.iter().find(|c| c.name == g.name))
             .map(|c| c.xp_on_level_up)

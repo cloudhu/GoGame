@@ -18,7 +18,7 @@ use crate::board::Roster;
 #[must_use]
 pub fn resonance_counts(roster: &Roster) -> Vec<(&str, usize)> {
     let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
-    for god in &roster.gods {
+    for god in roster.gods() {
         // 【S2】中立「江湖客」不计数。它若计入，会有两个后果，
         // 而且都不会报错：
         //   ① 场上 3 尊江湖客会凑出一个叫 "Neutral" 的"行"，

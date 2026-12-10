@@ -232,7 +232,7 @@ fn upgrade_fixture() -> (
     // 用 `deploy` 分配出来的 id，不要硬编码：`Roster::deploy` 会用
     // 自己的 `next_id` **覆盖**传进来的 `GodEntry.id`，硬编码 1 会得到
     // 一个不存在的 god_id（本测试第一版就是这样红的）。
-    let god_id = roster.gods[0].id;
+    let god_id = roster.gods()[0].id;
     pool.equip(idx, god_id, &roster, &slots).expect("能穿上");
     (d, pool, roster, slots, idx)
 }

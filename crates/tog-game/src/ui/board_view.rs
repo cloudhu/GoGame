@@ -131,7 +131,7 @@ pub(crate) fn setup_board(
             height: 0.42,
         }),
     };
-    for god in &roster.gods {
+    for god in roster.gods() {
         spawn_god(&mut commands, &assets, &mut materials, &shape, god);
     }
     commands.insert_resource(assets);
@@ -151,7 +151,7 @@ pub(crate) fn setup_board(
 
     println!(
         "棋盘就绪：{} 尊神祇，{}×{} = {} 格（每方 {}×{} = {} 格，中间一条河界）",
-        roster.gods.len(),
+        roster.gods().len(),
         shape.rows,
         shape.cols,
         u16::from(shape.rows) * u16::from(shape.cols),
@@ -161,7 +161,7 @@ pub(crate) fn setup_board(
     );
     println!(
         "操作：数字 1-{} 选择 / + - 调整等级 ±50 / Tab 跳到下一质变节点 / 空格 开战",
-        roster.gods.len()
+        roster.gods().len()
     );
 }
 
@@ -217,7 +217,7 @@ pub(crate) fn apply_level_visuals(
     // ① 根实体缩放，同时建立 实体 → 神祇 id 的映射，供部件反查
     let mut id_by_entity: HashMap<Entity, u32> = HashMap::new();
     for (entity, root, mut transform) in roots.iter_mut() {
-        let Some(god) = roster.find(root.id).and_then(|i| roster.gods.get(i)) else {
+        let Some(god) = roster.find(root.id).and_then(|i| roster.gods().get(i)) else {
             continue;
         };
         let t = f32::from(god.level) / max_level;
@@ -233,7 +233,7 @@ pub(crate) fn apply_level_visuals(
         let Some(&id) = id_by_entity.get(&child_of.0) else {
             continue;
         };
-        let Some(god) = roster.find(id).and_then(|i| roster.gods.get(i)) else {
+        let Some(god) = roster.find(id).and_then(|i| roster.gods().get(i)) else {
             continue;
         };
         let (glow, r, g, b) = grade_visual(&data.rules.grades, god.level);
@@ -263,7 +263,7 @@ pub(crate) fn update_selection_ring(
     if !roster.is_changed() {
         return;
     }
-    let Some(god) = roster.gods.get(roster.selected) else {
+    let Some(god) = roster.gods().get(roster.selected) else {
         return;
     };
     let pos = shape.seat(Side::Player, god.row, god.col);

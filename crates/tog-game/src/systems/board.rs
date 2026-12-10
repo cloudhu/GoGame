@@ -39,9 +39,9 @@ fn build_roster(mut commands: Commands, data: Res<GameData>, pilot: Res<crate::p
     let roster = Roster::from_config(&data.config, &pilot);
     println!(
         "上阵 {} 尊：{}",
-        roster.gods.len(),
+        roster.gods().len(),
         roster
-            .gods
+            .gods()
             .iter()
             .map(|g| format!("{}({})", g.name, g.pantheon.id))
             .collect::<Vec<_>>()
@@ -63,11 +63,7 @@ fn apply_demo_levels(mut roster: ResMut<Roster>, data: Res<GameData>) {
         return;
     }
     let levels = demo_levels(&data.rules);
-    for (i, god) in roster.gods.iter_mut().enumerate() {
-        if let Some(level) = levels.get(i) {
-            god.level = *level;
-        }
-    }
+    roster.set_levels_in_order(&levels);
     println!("▶ 已应用 demo 等级：{levels:?}");
 }
 

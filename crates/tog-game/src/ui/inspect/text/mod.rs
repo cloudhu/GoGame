@@ -67,21 +67,21 @@ pub(crate) fn describe(
             ),
             None => ("手牌".to_string(), "这一格已经空了。".to_string()),
         },
-        Target::Offer(slot) => match shop.offers.get(slot).and_then(Option::as_ref) {
+        Target::Offer(slot) => match shop.offer(slot) {
             Some(card) => (
                 format!("货架 {} · 英雄", slot + 1),
                 card_text(&HandCard::Hero(card.clone()), data),
             ),
             None => ("货架".to_string(), "这一格已经买走了。".to_string()),
         },
-        Target::God(id) => match roster.gods.iter().find(|g| g.id == id) {
+        Target::God(id) => match roster.gods().iter().find(|g| g.id == id) {
             Some(god) => (
                 format!("上阵 · {}", god.name),
                 god_text(god, data, pool, gear, shape, session, pilot),
             ),
             None => ("上阵".to_string(), "这尊神已经不在场上。".to_string()),
         },
-        Target::Gear { gear: index, god } => match roster.gods.iter().find(|g| g.id == god) {
+        Target::Gear { gear: index, god } => match roster.gods().iter().find(|g| g.id == god) {
             Some(owner) => (
                 format!("装备 · {}", gear_name(gear, index)),
                 gear_detail(index, owner.id, &owner.name, data, gear),
