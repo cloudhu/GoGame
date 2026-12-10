@@ -358,7 +358,7 @@ pub(crate) fn init_cards(
     // 放在 `PreStartup` 的话，`build_roster`（同样在 `PreStartup`，另一个插件）
     // 读不读得到它取决于调度顺序——这就是 `Roster::from_config` 曾经
     // 自己再造一个棋手的原因。
-    commands.insert_resource(Toast::default());
+    commands.insert_resource(Toast::from_config(&data.config.ui));
 
     println!(
         "卡牌：池 {pool_len} 张 / 手牌 {}/{} / 体力 {}/{}（每回合 +{}）",

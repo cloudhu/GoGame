@@ -47,6 +47,9 @@ fn 全部配置文件都能加载() {
     assert_eq!(c.shop.schema_version, 1);
     assert_eq!(c.audio.schema_version, 1);
     assert_eq!(c.narrative.schema_version, 1);
+    // v1（2026-12-10）：提示时长从代码搬进配置。此前三个数散在
+    //     `ToastKind::secs` 的三个分支里，改一个要重新编译。
+    assert_eq!(c.ui.schema_version, 1);
     // 序章卡表不能空：空表在运行时是"黑屏等按键"，不是"跳过片头"。
     assert_eq!(c.narrative.cards.len(), 5);
 }
@@ -2592,6 +2595,40 @@ fn 默认棋手有开场白其余没有() {
         assert!(
             c.pilot.pilot(id).is_some_and(|p| p.intro.is_none()),
             "{id:?} 不该有开场白"
+        );
+    }
+}
+
+#[test]
+fn 提示时长按阅读负担递增() {
+    let c = config();
+    let t = &c.ui.toast;
+
+    // 这条断言守的是**顺序**，不是三个数字本身（`docs/43 §2`）。
+    // 拒绝提示附带一条"接下来该怎么做"，玩家此刻正在疑惑，读得比平常慢；
+    // 觉醒一局只发生几次，停短了玩家会错过，而错过没有第二次。
+    // 哪天有人把 awake 调到比 info 还短，它就不再是"庆祝"，
+    // 只是又一条流水账——那种改动必须在这里被看见一次。
+    assert!(
+        t.info < t.refused,
+        "拒绝提示必须比普通提示停得久（info {} / refused {}）",
+        t.info,
+        t.refused
+    );
+    assert!(
+        t.refused < t.awake,
+        "觉醒提示必须停得最久（refused {} / awake {}）",
+        t.refused,
+        t.awake
+    );
+
+    // 绝对值也要钉一下，但钉的是**量级**不是数值：三个数都在
+    // "一秒以上、五秒以内"这个区间里，说明它们还是"提示"。
+    // 全部挤到 0.5 秒或全部拉到 8 秒，上面两条顺序断言照样通过。
+    for (name, v) in [("info", t.info), ("refused", t.refused), ("awake", t.awake)] {
+        assert!(
+            (1.0..=5.0).contains(&v),
+            "{name} = {v} 秒不在「人类读得完」的量级里（1..=5）"
         );
     }
 }

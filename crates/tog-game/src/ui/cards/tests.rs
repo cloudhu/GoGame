@@ -122,7 +122,7 @@ fn buy_moves_card_and_spends_stamina() {
 
     assert_eq!(st.current, 5, "应扣 3 点体力");
     assert!(hand.slots[0].is_some(), "卡应进第一格");
-    assert!(shop.offers[0].is_none(), "货架该位置应清空");
+    assert!(shop.offer(0).is_none(), "货架该位置应清空");
 }
 
 /// 按钮与 `E` 走的是同一条买经验规则：补齐制扣体力、升级、弹出天赋三选一。
@@ -315,7 +315,7 @@ fn buy_refuses_when_hand_full() {
     buy(&mut shop, &mut hand, &mut st, &mut Toast::default(), 0);
 
     assert_eq!(st.current, 12, "手牌满时不该扣体力");
-    assert!(shop.offers[0].is_some(), "手牌满时货架不该清空");
+    assert!(shop.offer(0).is_some(), "手牌满时货架不该清空");
 }
 
 #[test]
@@ -367,13 +367,13 @@ fn 买走一格之后补一张新牌() {
     buy(&mut shop, &mut hand, &mut st, &mut Toast::default(), 0);
 
     assert_eq!(st.current, 5, "只该扣买牌的 3 点");
-    assert!(shop.offers[0].is_none(), "成交那一刻这一格是空的");
+    assert!(shop.offer(0).is_none(), "成交那一刻这一格是空的");
     assert_eq!(shop.pending_refill, vec![0], "买走的格子进补货队列");
 
     let pool = wide_pool(12);
     refill_pending(&mut shop, &refill_ctx(&pool));
 
-    assert!(shop.offers[0].is_some(), "补货必须把那一格填回来");
+    assert!(shop.offer(0).is_some(), "补货必须把那一格填回来");
     assert_eq!(shop.refilled(), 1, "补过一次");
     assert!(shop.pending_refill.is_empty(), "补完就该清队列");
     assert_eq!(st.current, 5, "补货不收费");
@@ -480,7 +480,7 @@ fn 阶位门控按棋手等级生效() {
     let mut seen6 = 0;
     for _ in 0..40 {
         reroll(&mut shop, &pool, &mut st, &mut Toast::default(), &ctx());
-        for o in shop.offers.iter().flatten() {
+        for o in shop.offers().iter().flatten() {
             if o.rank == 6 {
                 seen6 += 1;
             }
@@ -507,7 +507,7 @@ fn 阶位门控按棋手等级生效() {
     let mut seen6 = 0;
     for _ in 0..40 {
         reroll(&mut shop, &pool, &mut st, &mut Toast::default(), &ctx());
-        for o in shop.offers.iter().flatten() {
+        for o in shop.offers().iter().flatten() {
             if o.rank == 6 {
                 seen6 += 1;
             }
@@ -537,7 +537,7 @@ fn 持有上限会过滤掉已满的神() {
     }
     for _ in 0..30 {
         reroll(&mut shop, &pool, &mut st, &mut Toast::default(), &ctx());
-        for o in shop.offers.iter().flatten() {
+        for o in shop.offers().iter().flatten() {
             assert_eq!(o.name, "神0", "已满的神不该再出现：{}", o.name);
         }
     }
@@ -545,7 +545,7 @@ fn 持有上限会过滤掉已满的神() {
     shop.held.insert("神0".to_string(), shop.hold_cap);
     reroll(&mut shop, &pool, &mut st, &mut Toast::default(), &ctx());
     assert!(
-        shop.offers.iter().all(Option::is_none),
+        shop.offers().iter().all(Option::is_none),
         "全员持满时应抽不出牌，而不是无视上限照出"
     );
     pool.clear();
@@ -576,8 +576,8 @@ fn reroll_charges_and_refills() {
     reroll(&mut shop, &pool, &mut st, &mut Toast::default(), &ctx());
 
     assert_eq!(st.current, 4, "刷新应扣 1 点");
-    assert_eq!(shop.offers.len(), 3, "货架应补满");
-    assert!(shop.offers.iter().all(Option::is_some), "三格都该有卡");
+    assert_eq!(shop.offers().len(), 3, "货架应补满");
+    assert!(shop.offers().iter().all(Option::is_some), "三格都该有卡");
 }
 
 #[test]
@@ -585,12 +585,12 @@ fn reroll_refuses_when_stamina_short() {
     let pool: Vec<Card> = (1..=6).map(card).collect();
     let mut shop = shop_with(3);
     let mut st = stamina(0);
-    let before: Vec<Option<Card>> = shop.offers.clone();
+    let before: Vec<Option<Card>> = shop.offers().to_vec();
 
     reroll(&mut shop, &pool, &mut st, &mut Toast::default(), &ctx());
 
     assert_eq!(st.current, 0, "体力不足时不该扣");
-    assert_eq!(shop.offers.len(), before.len());
+    assert_eq!(shop.offers().len(), before.len());
 }
 
 /// 六张以内不重叠：间距就是卡宽 + 间距本身。
@@ -624,7 +624,7 @@ fn 手牌超宽时折叠且不溢出() {
 #[test]
 fn affordable_picks_the_first_buyable() {
     let mut shop = shop_with(5);
-    shop.offers[1] = Some(card(2));
+    shop.set_offer_for_test(1, Some(card(2)));
     assert_eq!(shop.affordable(3), Some(1), "5 买不起，应选中第 2 张");
     assert_eq!(shop.affordable(5), Some(0), "够钱时先买第一张");
     assert_eq!(shop.affordable(1), None, "都买不起时返回 None");
@@ -825,7 +825,7 @@ fn 每回合开张会换货() {
     assert_eq!(first.gained, 3, "常规回合按 per_turn 恢复");
     assert_eq!(shop.turn(), 1);
     assert_eq!(shop.rerolled(), 0, "换了回合，手动刷新计数要归零");
-    let a: Vec<String> = names(&shop.offers);
+    let a: Vec<String> = names(shop.offers());
 
     start_round(
         &mut stamina,
@@ -836,7 +836,7 @@ fn 每回合开张会换货() {
         &c,
         RoundOpen::Advance(3),
     );
-    let b: Vec<String> = names(&shop.offers);
+    let b: Vec<String> = names(shop.offers());
     assert_ne!(a, b, "连续两回合的货架不该一模一样");
 }
 
@@ -1273,7 +1273,7 @@ fn 开战前的货架第一格是教学牌() {
         RoundOpen::Advance(1),
     );
     assert_eq!(
-        shop.offers[0].as_ref().map(|c| c.name.as_str()),
+        shop.offer(0).map(|c| c.name.as_str()),
         Some("甲"),
         "第 1 波开战前的货架第一格应当是那尊神的同名卡"
     );
@@ -1456,7 +1456,9 @@ fn 货架只换变了的那一格且按槽位插入() {
     // 只换第 0 格：另外两格必须原样，且新实体要插回**最左边**。
     let mut other = card(3);
     other.name = "丙".to_string();
-    world.resource_mut::<Shop>().offers[0] = Some(other);
+    world
+        .resource_mut::<Shop>()
+        .set_offer_for_test(0, Some(other));
 
     world.run_system_once(sync_shop_entities).expect("改一格");
     let after = row_slots(&world, row);
@@ -1483,7 +1485,7 @@ fn 买走一格会补占位而不是塌缩() {
     let row = world.spawn(ShopRow).id();
     world.run_system_once(sync_shop_entities).expect("首铺");
 
-    world.resource_mut::<Shop>().offers[0] = None;
+    world.resource_mut::<Shop>().set_offer_for_test(0, None);
     world.run_system_once(sync_shop_entities).expect("买走");
 
     let slots = row_slots(&world, row);
@@ -1994,12 +1996,18 @@ fn 三种提示各停各的时长且拒绝比普通久() {
     // 顺序有意义：拒绝附带"接下来该怎么做"，玩家此刻正在疑惑，读得慢；
     // 觉醒是一局里最重的一次正反馈，要留到玩家看见。哪天有人把觉醒调到
     // 2.0 秒，它就不再是"庆祝"，只是又一条流水账——那种改动必须红。
+    //
+    // 数字本身住在 `config/ui.ron`，顺序由 `config_contract.rs`
+    // 的 `提示时长按阅读负担递增` 守着。这里用的是**出厂默认值**
+    // （`ToastCfg::default()`），与 `Toast::default()` 同一份——
+    // 于是这条测试不依赖磁盘上的配置文件，改 RON 不会让它红。
+    let cfg = ToastCfg::default();
     assert!(
-        ToastKind::Refused.secs() > ToastKind::Info.secs(),
+        ToastKind::Refused.secs(&cfg) > ToastKind::Info.secs(&cfg),
         "拒绝提示必须比普通提示停得久"
     );
     assert!(
-        ToastKind::Awake.secs() > ToastKind::Refused.secs(),
+        ToastKind::Awake.secs(&cfg) > ToastKind::Refused.secs(&cfg),
         "觉醒提示必须停得最久"
     );
     assert_eq!(
@@ -2013,22 +2021,49 @@ fn 三种提示各停各的时长且拒绝比普通久() {
 fn 三个入口各自写对分类与时长() {
     // `put` 一个入口同时写 kind 与 ttl，于是"分类是拒绝、时长是普通"这种
     // 半旧半新的一帧不可能出现。这里从三个入口各走一遍，钉住配对关系。
+    let cfg = ToastCfg::default();
     let mut toast = Toast::default();
     assert_eq!(toast.ttl, 0.0, "刚出生的提示不该有心跳");
 
     toast.show("已购入");
     assert_eq!(toast.kind, ToastKind::Info);
-    assert_eq!(toast.ttl, ToastKind::Info.secs());
+    assert_eq!(toast.ttl, ToastKind::Info.secs(&cfg));
 
     toast.warn("手牌已满");
     assert_eq!(toast.kind, ToastKind::Refused);
-    assert_eq!(toast.ttl, ToastKind::Refused.secs());
+    assert_eq!(toast.ttl, ToastKind::Refused.secs(&cfg));
 
     toast.awake("关胜 觉醒！");
     assert_eq!(toast.kind, ToastKind::Awake);
-    assert_eq!(toast.ttl, ToastKind::Awake.secs());
+    assert_eq!(toast.ttl, ToastKind::Awake.secs(&cfg));
     // 上一态的两个 bool 换成枚举后，这里不存在"还是拒绝"这种残留：
     // kind 是单值，覆盖即清空。
+}
+
+#[test]
+fn 配置里的时长真的落到了提示上() {
+    // 上一条用的是出厂默认值，它证明不了"配置生效"——两个默认值相等，
+    // 用代码里的常数和用 RON 里的数会得到同一个结果。这里给一份
+    // **故意不同**的配置，确认 `from_config` 真的把数拷进去了。
+    //
+    // 这是"搬进配置"这件事唯一会被漏掉的环节：`ToastKind::secs` 改对了、
+    // `ui.ron` 也读进来了，但 `deck.rs` 若仍写 `Toast::default()`，
+    // 一切编译通过、测试全绿，而配置**没有生效**。
+    let ui = UiFile {
+        schema_version: 1,
+        toast: ToastCfg {
+            info: 1.0,
+            refused: 1.5,
+            awake: 2.0,
+        },
+    };
+    let mut toast = Toast::from_config(&ui);
+    toast.show("已购入");
+    assert_eq!(toast.ttl, 1.0, "普通提示应读 ui.ron 的 info");
+    toast.warn("手牌已满");
+    assert_eq!(toast.ttl, 1.5, "拒绝提示应读 ui.ron 的 refused");
+    toast.awake("关胜 觉醒！");
+    assert_eq!(toast.ttl, 2.0, "觉醒提示应读 ui.ron 的 awake");
 }
 
 #[test]

@@ -7,6 +7,7 @@
 //! 入口是 [`play_card`]：点击、双击、拖拽、自动布阵四条路最终都走它。
 
 use super::*;
+use crate::board::MergeState;
 /// 处理一次格子点击。
 ///
 /// 两态语义，不需要"模式切换"按钮：
@@ -145,16 +146,11 @@ pub(crate) fn play_card(
         // 还在手里（take 之前就 clone 出来了），这一下只动账本与场上单位。
         // 手牌满时锦囊可能发不出来，但英雄卡绝不丢——它从未离开手牌。
         if will_awake {
-            let state = roster.book.record_copy(key, ctx.merge_max);
+            // 觉醒这一下同样算一次合成：锦囊照常结算。
+            let state = record_merge(roster, key, ctx, &mut ops);
             let id = roster.gods()[idx].id;
             let name = roster.gods()[idx].name.clone();
             let rank = roster.gods()[idx].rank;
-            // 觉醒这一下同样算一次合成：锦囊照常结算。
-            roster.book.bump_pact();
-            if roster.book.take_pact(ctx.pact_need) {
-                ops.push(HandOp::Push(Box::new(HandCard::Trick)));
-                println!("▶ 锦囊：累计 {} 次合成 → 得一张锦囊牌", ctx.pact_need);
-            }
             let own =
                 tog_core::personal_level(rank, state.merges(), ctx.rank_levels, ctx.merge_levels);
             println!(
@@ -190,23 +186,13 @@ pub(crate) fn play_card(
         // 牌在这一刻离手。写进 ops 而不是立刻改，是为了让"合成了"与
         // "牌真的没了"由同一个施加点保证——中间任何一步 panic，世界不变。
         ops.push(HandOp::Take(slot));
-        let state = roster.book.record_copy(key, ctx.merge_max);
         // ── 合成契约：攒够 `pact_need` 次合成，换一张锦囊牌 ──
         //
-        // 顺序是"先加、再取"两件事，不是一行：
-        //   `bump_pact` 无条件 +1；`take_pact` 只在**够了**的时候扣 `need`。
-        // 于是不够时计数留着等下一次合成——这正是"攒"的字面意思。
-        //
-        // 扣在**发牌成功**这一侧（`take_pact` 与 `push` 紧挨着）：
-        // 手牌满时牌发不出去，若计数已经清掉，那三次合成就是白费。
         // 这里恰好不会满——同名牌刚从槽里被 `take` 走，至少空出一格。
-        roster.book.bump_pact();
-        if roster.book.take_pact(ctx.pact_need) {
-            ops.push(HandOp::Push(Box::new(HandCard::Trick)));
-            // 自动路径靠这一行回答"锦囊到底有没有发出来"；
-            // 玩家看到的是手牌栏里多了一张金色的「锦囊」。
-            println!("▶ 锦囊：累计 {} 次合成 → 得一张锦囊牌", ctx.pact_need);
-        }
+        // 于是"牌发不出去、计数却已清"那条风险不成立，`record_merge`
+        // 里"扣在发牌成功这一侧"的守卫在这条路径上是白付的，但保留它
+        // 比让两条路径各有一套扣账时机便宜。
+        let state = record_merge(roster, key, ctx, &mut ops);
         // 先读、再算、最后一次写完：`mirror_merge` 收的是算好的结果，
         // 于是"账本读了一半、英雄已经改了一半"这种中间态不存在。
         let id = roster.gods()[idx].id;
@@ -338,6 +324,43 @@ pub(crate) fn play_card(
             }
         }
     }
+}
+
+/// 记一次合成，并结算"攒够几次换一张锦囊"。**两条出牌路径共用这一份**。
+///
+/// # 为什么必须是一处
+///
+/// 觉醒回手（第 4 张同名）与普通合成（第 2、3 张）走的是两条分支，
+/// 但"记一次账、加一次计数、够了就发锦囊"是**同一件事**。上一版两条分支
+/// 各写一遍，连 `println!` 都一字不差——于是改"锦囊扣在什么时机"要改两处，
+/// 漏一处的症状是"觉醒那一次不给锦囊"，而它只在第四次合成时出现。
+///
+/// # 顺序是"先加、再取"两件事
+///
+/// [`crate::board::MergeBook::bump_pact`] 无条件 +1；
+/// [`crate::board::MergeBook::take_pact`] 只在**够了**的时候扣 `need`。于是不够时计数留着等下一次合成——这正是"攒"
+/// 的字面意思。扣在**发牌成功**这一侧（`take_pact` 与 `push` 紧挨着）：
+/// 手牌满时牌发不出去，若计数已经清掉，那几次合成就是白费。
+///
+/// # `ops` 由调用方持有
+///
+/// 手牌变更只往 `ops` 里记，最后由 [`apply_hand_ops`] 一次施加
+/// （"要么全做、要么全不做"）。本函数只**追加**，不施加。
+fn record_merge(
+    roster: &mut Roster,
+    key: MergeKey,
+    ctx: DeployCtx,
+    ops: &mut Vec<HandOp>,
+) -> MergeState {
+    let state = roster.book.record_copy(key, ctx.merge_max);
+    roster.book.bump_pact();
+    if roster.book.take_pact(ctx.pact_need) {
+        ops.push(HandOp::Push(Box::new(HandCard::Trick)));
+        // 自动路径靠这一行回答"锦囊到底有没有发出来"；
+        // 玩家看到的是手牌栏里多了一张金色的「锦囊」。
+        println!("▶ 锦囊：累计 {} 次合成 → 得一张锦囊牌", ctx.pact_need);
+    }
+    state
 }
 
 /// 同名即升级：场上已有这尊，落点无意义。

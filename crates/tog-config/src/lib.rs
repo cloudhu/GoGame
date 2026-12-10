@@ -16,8 +16,9 @@
 //! 都是规则层类型。手写一遍映射等价于把同一个枚举抄两遍，漏一处就是静默丢字段。）
 //!
 //! # 加载哪些文件
-//! 10 个：`grades` / `combat` / `enemies` / `rooms` / `economy` / `equipment` /
-//! `factions` / `meta` / `pilot` / `shop`。
+//! 15 个：`grades` / `combat` / `enemies` / `enemy_cards` / `enemy_ai` /
+//! `rooms` / `economy` / `equipment` / `factions` / `meta` / `pilot` /
+//! `shop` / `audio` / `narrative` / `ui`。
 //! `tags.ron` 是 v1 归档（`factions.ron` 头部已声明以 v2 为准），仍然不加载。
 //!
 //! `meta.ron` 原本也不加载，理由曾是"局外系统，不装的配置不会有人误以为它生效了"。
@@ -43,6 +44,7 @@ pub mod pilot;
 pub mod rooms;
 pub mod run;
 pub mod shop;
+pub mod ui;
 
 use crate::combat::ProtoKeyCfg;
 use crate::factions::ElementCfg;
@@ -84,6 +86,8 @@ pub struct Config {
     pub audio: audio::AudioFile,
     /// 序章逐字字幕：文案与节奏。
     pub narrative: narrative::NarrativeFile,
+    /// 界面节奏：提示行的停留时长。
+    pub ui: ui::UiFile,
 }
 
 /// 配置错误。
@@ -120,7 +124,7 @@ pub enum ConfigError {
 }
 
 impl Config {
-    /// 从目录加载全部 10 个文件。
+    /// 从目录加载全部配置文件。
     ///
     /// # Errors
     /// 任一文件缺失、语法错误时返回 [`ConfigError`]。
@@ -140,6 +144,7 @@ impl Config {
             shop: read_ron(dir, "shop.ron")?,
             audio: read_ron(dir, "audio.ron")?,
             narrative: read_ron(dir, "narrative.ron")?,
+            ui: read_ron(dir, "ui.ron")?,
         })
     }
 
@@ -243,6 +248,7 @@ impl Config {
         self.check_shop()?;
         self.check_audio()?;
         self.check_narrative()?;
+        self.check_ui()?;
         Ok(())
     }
 
@@ -2341,6 +2347,23 @@ impl Config {
                 self.audio.battle,
                 self.audio.reactions,
                 self.audio.min_gap
+            )));
+        }
+        Ok(())
+    }
+
+    /// 提示时长自检。
+    ///
+    /// 只管"这个数是不是打错了"，不管三个数的**顺序**——顺序是设计声明，
+    /// 由 `config_contract.rs` 守着。把顺序也写进来，会让"策划想让拒绝
+    /// 停得比觉醒更久"变成一件必须改代码的事，而那是一次正当的调整。
+    fn check_ui(&self) -> Result<(), ConfigError> {
+        let t = &self.ui.toast;
+        if !self.ui.is_valid() {
+            return Err(ConfigError::Validation(format!(
+                "ui.ron 越界：toast 的三个时长必须在 0.2..=12 秒\
+                 （当前 info {} / refused {} / awake {}）",
+                t.info, t.refused, t.awake
             )));
         }
         Ok(())

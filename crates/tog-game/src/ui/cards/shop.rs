@@ -75,7 +75,14 @@ pub struct Shop {
     /// 是否展开。
     open: bool,
     /// 候选卡（已买走的位留 `None`，不塌缩——位置固定，玩家才不会扑空）。
-    pub(crate) offers: Vec<Option<Card>>,
+    ///
+    /// **私有**：写者只有本模块（`docs/43 §3`）。外部读点早就在走
+    /// [`Shop::offers`] / [`Shop::offer`]，所以封它没让任何调用方改一行——
+    /// 与 `Roster.gods` 同一条路（`docs/42 §2.2`）。
+    ///
+    /// 判据不是"有几处访问"，而是"这一格由谁决定"：抽卡、买走、补货
+    /// 三件事都在本模块里，别处只该看见结果。
+    offers: Vec<Option<Card>>,
     /// 刚买走、等着补货的格子下标。
     ///
     /// [`buy`] 只记账，补货由 [`refill_purchased`] 结算：`buy` 有三个调用点，
@@ -242,6 +249,18 @@ impl Shop {
     #[cfg(test)]
     pub(crate) fn set_offers_for_test(&mut self, offers: Vec<Option<Card>>) {
         self.offers = offers;
+    }
+
+    /// 单测专用：换掉某一格。
+    ///
+    /// 比 [`Self::set_offers_for_test`] 更窄——"只换一格"的测试若走整表替换，
+    /// 就得在测试里把另外两格也抄一遍，而那正是"换一格不动其余"这条
+    /// 断言要证明的东西，抄一遍等于把前提写进断言。
+    #[cfg(test)]
+    pub(crate) fn set_offer_for_test(&mut self, slot: usize, card: Option<Card>) {
+        if let Some(cell) = self.offers.get_mut(slot) {
+            *cell = card;
+        }
     }
 
     /// 单测专用：直接摆某尊神的本局持有数。

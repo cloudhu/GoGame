@@ -83,6 +83,7 @@ pub(crate) use crate::ui::card_text::{card_subtitle, gear_subtitle};
 pub(crate) use tog_config::Config;
 pub(crate) use tog_config::combat::ProtoKeyCfg;
 pub(crate) use tog_config::shop::EffectKind;
+pub(crate) use tog_config::ui::{ToastCfg, UiFile};
 pub(crate) use tog_core::shop::{CardKind, PityCfg, PityStreak, Request, ShopTable, Source};
 
 // 卡牌域的三个家，在这里汇成一个门面——`crate::cards::X` 的历史路径全部照旧。
@@ -184,17 +185,21 @@ pub enum ToastKind {
 impl ToastKind {
     /// 这一类提示停留多久。**唯一的时长表**。
     ///
-    /// 三个数本级暂时留在代码里：它们进 `ui.ron` 要连带改配置契约测试
-    /// （`docs/07 §7` 那条欠账），是另一件事。但"在哪儿改"已经收成一处——
-    /// 以前是三个方法体里各写一个 `self.ttl = …`。
+    /// 三个数在 `config/ui.ron`（`docs/43`）。这里只剩"哪一类读哪个数"，
+    /// 而那张表本身有契约测试守着顺序——所以这条 `match` 的职责
+    /// 不是"定值"，是**把配置里的三个名字接到三个状态上**。
+    ///
+    /// 收 `&ToastCfg` 而不是自己去读 `Config`：调用点有 77 处，
+    /// 让每一处都多要一个参数，换来的是"分类与时长在同一个函数里写下去"
+    /// 这个性质反而更难看见。
     #[must_use]
-    pub(crate) fn secs(self) -> f32 {
+    pub(crate) fn secs(self, cfg: &ToastCfg) -> f32 {
         match self {
-            Self::Info => 2.6,
+            Self::Info => cfg.info,
             // 拒绝要多留一会儿：它附带一条"接下来该怎么做"，
             // 而玩家此刻正在疑惑，读得比平常慢。
-            Self::Refused => 3.4,
-            Self::Awake => 4.2,
+            Self::Refused => cfg.refused,
+            Self::Awake => cfg.awake,
         }
     }
 }
@@ -211,9 +216,28 @@ pub struct Toast {
     pub ttl: f32,
     /// 这是哪一类提示。**唯一的分类字段**，时长由它决定。
     pub kind: ToastKind,
+    /// 三类提示的停留时长，开局从 `config/ui.ron` 拷一份。
+    ///
+    /// 存副本而不是每次 `put` 去查 `Config`：`put` 有 77 个调用点，
+    /// 让它们各多收一个 `&Config` 是纯粹的噪音。副本只在启动时写一次
+    /// （[`Toast::from_config`]），运行期改配置本就无效——配置是启动期的事。
+    cfg: ToastCfg,
 }
 
 impl Toast {
+    /// 按 `config/ui.ron` 构造。**开局唯一的构造入口**。
+    ///
+    /// `Toast::default()` 仍然可用（测试夹具、没有配置的单测），
+    /// 它给的是 `ToastCfg::default()`，与 `ui.ron` 的出厂值一致——
+    /// 于是"改了 RON 之后单测全红"这件事不会发生。
+    #[must_use]
+    pub(crate) fn from_config(ui: &UiFile) -> Self {
+        Self {
+            cfg: ui.toast,
+            ..Self::default()
+        }
+    }
+
     /// 显示一条普通提示。
     ///
     /// 三个入口都只是 [`Toast::put`] 的薄壳：分类与时长必须成对写下去，
@@ -235,7 +259,7 @@ impl Toast {
     /// 唯一写入口：分类、文本、时长一起换。
     fn put(&mut self, kind: ToastKind, text: impl Into<String>) {
         self.kind = kind;
-        self.ttl = kind.secs();
+        self.ttl = kind.secs(&self.cfg);
         self.text = text.into();
     }
 }
