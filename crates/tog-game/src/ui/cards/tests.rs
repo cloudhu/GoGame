@@ -1342,6 +1342,8 @@ fn 天赋的刷新价手牌格与香火会真的变() {
         rallied: false,
         round_no: None,
         xp_round: 0,
+        reversal_levels: 0,
+        reversal_done: None,
     };
 
     let base_reroll = c.economy.stamina.reroll_cost;
@@ -1934,6 +1936,8 @@ fn 用掉效果牌就落账并清槽() {
         rallied: false,
         round_no: None,
         xp_round: 0,
+        reversal_levels: 0,
+        reversal_done: None,
     };
     let data = crate::data::GameData {
         config: c.clone(),

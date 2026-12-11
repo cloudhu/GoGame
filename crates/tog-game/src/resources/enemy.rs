@@ -284,6 +284,8 @@ mod tests {
             rallied: false,
             round_no: None,
             xp_round: 0,
+            reversal_levels: 0,
+            reversal_done: None,
         }
     }
 

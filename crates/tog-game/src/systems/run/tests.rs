@@ -34,6 +34,8 @@ fn session_of(c: &Config) -> Session {
         rallied: false,
         round_no: None,
         xp_round: 0,
+        reversal_levels: 0,
+        reversal_done: None,
     }
 }
 
@@ -305,6 +307,8 @@ fn 上阵等级等于香火折算的全队等级() {
         rallied: false,
         round_no: None,
         xp_round: 0,
+        reversal_levels: 0,
+        reversal_done: None,
     };
     let mut roster = Roster::empty(6);
     roster.deploy(god("关胜", 0, 2));
@@ -341,6 +345,8 @@ fn 同名卡等级叠在香火等级之上() {
         rallied: false,
         round_no: None,
         xp_round: 0,
+        reversal_levels: 0,
+        reversal_done: None,
     };
     let base = session.run.level();
 
@@ -646,4 +652,180 @@ fn 等级与整队战力互逆() {
             "Lv{lv} 的整队战力反查偏了：实得 Lv{got}"
         );
     }
+}
+
+// ════════════════════════════════════════════════════════════
+// 倒转链（对标「三分倒转」）
+// ════════════════════════════════════════════════════════════
+
+/// 土、金、木三行各自就位。
+///
+/// # 这条钉的是"绑词条"这件事真的成立
+///
+/// `reversal.ron` 里写的是四个**词条 id**，而将身上带什么词条由
+/// `native_tag`（按 `mult_axis` 命中）决定。两者对不上时，
+/// 链永远接不上——不会报错，只是"凑齐三行一级都不涨"。
+///
+/// 更具体地说：`offering`（供奉）与 `reincarnation`（轮转）名字最贴这套机制，
+/// 但它们不是任何一行的本命，**永远不会出现在将身上**。
+/// 这条测试就是用来接住"有人凭名字挑词条"这个错误的。
+#[test]
+fn 土金木三行各就各位() {
+    let c = config();
+    let rules = c.rules().expect("grades.ron 应能折成规则包");
+    let mut roster = Roster::empty(6);
+    // 土 → 礼序 → 引擎；金 → 显圣 → 登场；木 → 丰饶 → 观察者。
+    roster.deploy(god_of("呼延灼", "Earth", 0, 0));
+    roster.deploy(god_of("关胜", "Metal", 0, 2));
+    roster.deploy(god_of("吴用", "Wood", 0, 4));
+
+    let units = reversal::chain_units(&roster, &rules, &c);
+    assert_eq!(units.len(), 3, "三尊都该折出来");
+    assert_eq!(
+        units.iter().filter(|u| u.roles.engine).count(),
+        1,
+        "引擎应当且只有土行那一尊"
+    );
+    assert_eq!(
+        units.iter().filter(|u| u.roles.epiphany).count(),
+        1,
+        "登场应当且只有金行那一尊"
+    );
+    assert_eq!(
+        units.iter().filter(|u| u.roles.amplifier).count(),
+        1,
+        "观察者应当且只有木行那一尊"
+    );
+    assert_eq!(
+        units.iter().filter(|u| u.roles.detonator).count(),
+        0,
+        "水行没上阵，引爆位不该有人"
+    );
+}
+
+/// 倒转攒下的等级叠在"香火 + 个人"之上。
+///
+/// 等级是派生量（`faith + own`），倒转是**第三条线**。
+/// 这条测试守的是"记了但没用"——`reversal_levels` 涨了而 `apply_levels`
+/// 不认它，症状是日志写着"全队 +6 级"而面板一级没动。
+#[test]
+fn 倒转等级叠在香火与个人等级之上() {
+    let c = config();
+    let rules = c.rules().expect("grades.ron 应能折成规则包");
+    let plan = c.run_plan(1).expect("幕一应能装配");
+    let bonus = 7u16;
+    let session = Session {
+        run: build_run(&plan, &rules),
+        plan,
+        rank_levels: c.shop.pools.rank_levels,
+        merge_levels: c.shop.pools.same_name_levels,
+        merge_max: c.shop.pools.same_name_max_stacks,
+        awake_mult: c.shop.pools.awake_pv_mult,
+        pact_need: 3,
+        rallied: false,
+        round_no: None,
+        xp_round: 0,
+        reversal_levels: bonus,
+        reversal_done: None,
+    };
+    let mut roster = Roster::empty(6);
+    roster.deploy(god("关胜", 0, 2));
+    apply_levels(&mut roster, &session, &rules);
+    // 夹具的 rank 是 1，所以 own = 1 × rank_levels。
+    let expect = session.run.level() + c.shop.pools.rank_levels + bonus;
+    for g in roster.gods() {
+        assert_eq!(g.level, expect, "倒转攒下的 {bonus} 级没进等级");
+    }
+}
+
+/// 同一波只认领一次倒转，推进到下一波才能再认领。
+///
+/// # 这条钉的是"输一次白涨一次级"
+///
+/// 倒转挂在 `OnExit(Ready)`。输一波退回本房重打，"回整备 → 再点开战"
+/// 同样会离开 `Ready`。没有这道闸，故意输就能无限刷级——
+/// 而它的症状只是"某些局升级特别快"，归因不到任何一处。
+#[test]
+fn 同一波只认领一次倒转() {
+    let c = config();
+    let rules = c.rules().expect("grades.ron 应能折成规则包");
+    let plan = c.run_plan(1).expect("幕一应能装配");
+    let mut session = Session {
+        run: build_run(&plan, &rules),
+        plan,
+        rank_levels: c.shop.pools.rank_levels,
+        merge_levels: c.shop.pools.same_name_levels,
+        merge_max: c.shop.pools.same_name_max_stacks,
+        awake_mult: c.shop.pools.awake_pv_mult,
+        pact_need: 3,
+        rallied: false,
+        round_no: None,
+        xp_round: 0,
+        reversal_levels: 0,
+        reversal_done: None,
+    };
+    assert!(session.claim_reversal(), "第一次应当认领成功");
+    assert!(!session.claim_reversal(), "同一波不该认领第二次");
+
+    let first = session.run.wave_no();
+    session.run.settle(true);
+    assert_ne!(session.run.wave_no(), first, "赢一波应当推进波次");
+    assert!(session.claim_reversal(), "新的一波应当能再认领");
+}
+
+/// 土、金、木三行凑齐 → 真的滚起 6 级，且同一波不重复。
+///
+/// # 这条是端到端的
+///
+/// 它走的是 [`reversal::settle`]——认领、折角色、跑链、写回，四步全在。
+/// 上面那条 `土金木三行各就各位` 只验到"角色折对了"，
+/// 这条验的是"折对之后真的涨了、涨的级真的进了等级表"。
+///
+/// 三个数一起钉：2 跳（`engine_count`）× (2 级登场 + 1 级观察者) = 6。
+/// 任何一个数被改动，这条都会红——这正是它存在的意义：
+/// 这套机制的强度只有三个旋钮，而它们都在 `reversal.ron` 里。
+#[test]
+fn 土金木凑齐就滚六级且不重复() {
+    let data = crate::data::GameData::load().expect("配置应能加载");
+    let c = &data.config;
+    let plan = c.run_plan(1).expect("幕一应能装配");
+    let mut session = Session {
+        run: build_run(&plan, &data.rules),
+        plan,
+        rank_levels: c.shop.pools.rank_levels,
+        merge_levels: c.shop.pools.same_name_levels,
+        merge_max: c.shop.pools.same_name_max_stacks,
+        awake_mult: c.shop.pools.awake_pv_mult,
+        pact_need: 3,
+        rallied: false,
+        round_no: None,
+        xp_round: 0,
+        reversal_levels: 0,
+        reversal_done: None,
+    };
+    let mut roster = Roster::empty(6);
+    roster.deploy(god_of("呼延灼", "Earth", 0, 0));
+    roster.deploy(god_of("关胜", "Metal", 0, 2));
+    roster.deploy(god_of("吴用", "Wood", 0, 4));
+
+    let gained = reversal::settle(&mut session, &roster, &data);
+    let cfg = &c.reversal;
+    let expect = u16::from(cfg.engine_count) * (cfg.epiphany_levels + cfg.amplifier_levels);
+    assert_eq!(gained, expect, "三行凑齐应当滚满一整轮");
+    assert_eq!(session.reversal_levels, expect);
+
+    // 同一波再来一次：认领失败，一级都不该涨。
+    let again = reversal::settle(&mut session, &roster, &data);
+    assert_eq!(again, 0, "同一波不该重复结算");
+    assert_eq!(session.reversal_levels, expect, "累计量也不该变");
+
+    // 攒下的级数必须真的进等级表，否则日志写着涨了、面板一级没动。
+    let before = roster.gods()[0].level;
+    apply_levels(&mut roster, &session, &data.rules);
+    assert!(
+        roster.gods()[0].level >= before + expect,
+        "倒转的 {expect} 级没进等级：{} → {}",
+        before,
+        roster.gods()[0].level
+    );
 }

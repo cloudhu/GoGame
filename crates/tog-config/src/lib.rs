@@ -16,9 +16,9 @@
 //! 都是规则层类型。手写一遍映射等价于把同一个枚举抄两遍，漏一处就是静默丢字段。）
 //!
 //! # 加载哪些文件
-//! 15 个：`grades` / `combat` / `enemies` / `enemy_cards` / `enemy_ai` /
+//! 16 个：`grades` / `combat` / `enemies` / `enemy_cards` / `enemy_ai` /
 //! `rooms` / `economy` / `equipment` / `factions` / `meta` / `pilot` /
-//! `shop` / `audio` / `narrative` / `ui`。
+//! `shop` / `audio` / `narrative` / `ui` / `reversal`。
 //! `tags.ron` 是 v1 归档（`factions.ron` 头部已声明以 v2 为准），仍然不加载。
 //!
 //! `meta.ron` 原本也不加载，理由曾是"局外系统，不装的配置不会有人误以为它生效了"。
@@ -41,6 +41,7 @@ pub mod meta;
 pub mod narrative;
 pub mod party;
 pub mod pilot;
+pub mod reversal;
 pub mod rooms;
 pub mod run;
 pub mod shop;
@@ -88,6 +89,8 @@ pub struct Config {
     pub narrative: narrative::NarrativeFile,
     /// 界面节奏：提示行的停留时长。
     pub ui: ui::UiFile,
+    /// 倒转链：整备阶段滚等级的角色绑定与数值。
+    pub reversal: reversal::ReversalFile,
 }
 
 /// 配置错误。
@@ -145,6 +148,7 @@ impl Config {
             audio: read_ron(dir, "audio.ron")?,
             narrative: read_ron(dir, "narrative.ron")?,
             ui: read_ron(dir, "ui.ron")?,
+            reversal: read_ron(dir, "reversal.ron")?,
         })
     }
 
@@ -249,6 +253,7 @@ impl Config {
         self.check_audio()?;
         self.check_narrative()?;
         self.check_ui()?;
+        self.check_reversal()?;
         Ok(())
     }
 
@@ -2365,6 +2370,65 @@ impl Config {
                  （当前 info {} / refused {} / awake {}）",
                 t.info, t.refused, t.awake
             )));
+        }
+        Ok(())
+    }
+
+    /// 倒转链自检。
+    ///
+    /// # 三道，最后一道最重要
+    ///
+    /// 1. 文件内自洽：四个 id 互不相同、数值闸不互相矛盾（[`ReversalFile::is_valid`]）。
+    /// 2. 四个 id 都真的在 `factions.ron` 的 `tags` 里。
+    /// 3. **引擎 / 登场 / 观察者三条必须是某一行的本命词条**。
+    ///
+    /// 第三道是这次踩出来的：`offering`（供奉）与 `reincarnation`（轮转）
+    /// 名字最贴这套机制，但它们**永远不会被任何将带上**——
+    /// `native_tag` 按 `mult_axis` 命中，土行取 `rite`、木行取 `growth`，
+    /// 于是那两条只活在掉落与流派的经济面里。
+    /// 绑到它们身上的症状是"凑齐三行却一级都不涨"，而且不会报错。
+    ///
+    /// 这一条只有配置层能查：`native_tag` 要整份 `factions`，而
+    /// `ReversalFile::is_valid` 只认识自己。
+    fn check_reversal(&self) -> Result<(), ConfigError> {
+        let r = &self.reversal;
+        if !r.is_valid() {
+            return Err(ConfigError::Validation(format!(
+                "reversal.ron 非法：四个角色 id 必须非空且互不相同\
+                 （engine {} / epiphany {} / amplifier {} / detonator {}），\
+                 数值闸也要自洽（engine_count ≥1、epiphany_levels ≥1、max_levels ≥ epiphany_levels）",
+                r.roles.engine, r.roles.epiphany, r.roles.amplifier, r.roles.detonator
+            )));
+        }
+        for id in r.role_ids() {
+            if self.factions.tag(id).is_none() {
+                return Err(ConfigError::Validation(format!(
+                    "reversal.ron 绑定了不存在的词条「{id}」——\
+                     它必须出现在 factions.ron 的 tags 里，否则这条链永远接不上"
+                )));
+            }
+        }
+        // 只有"本命词条"会出现在将身上（`run::god_tags` 的第一条）。
+        // 相生槽要 Lv100，且取的是**别行**的本命——指望它凑链等于要求全员 100 级。
+        let natives: Vec<&str> = self
+            .factions
+            .pantheons
+            .iter()
+            .filter_map(|p| self.factions.native_tag(p))
+            .map(|t| t.id.as_str())
+            .collect();
+        for (role, id) in [
+            ("引擎", &r.roles.engine),
+            ("登场", &r.roles.epiphany),
+            ("观察者", &r.roles.amplifier),
+            ("引爆", &r.roles.detonator),
+        ] {
+            if !natives.contains(&id.as_str()) {
+                return Err(ConfigError::Validation(format!(
+                    "reversal.ron 的{role}绑定了「{id}」，但它不是任何一行的本命词条——\
+                     将身上不会出现它，这条链永远接不上。五行本命是：{natives:?}"
+                )));
+            }
         }
         Ok(())
     }

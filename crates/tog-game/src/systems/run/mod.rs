@@ -23,17 +23,20 @@
 //! preview     整备阶段的敌情：三档判定 + 相克提示
 //! tags        一尊神带进战斗的词条（本命 / 相生）
 //! levels      把全队等级写回每尊神
+//! reversal    倒转链：整备结束前跑一次，把涨的级记进 `Session`
 //! boot        启动时建局（配置唯一被读的地方）
 //! ```
 //!
 //! 依赖方向：`power → resonance`、`preview → power + resonance`、
-//! `boot → session + levels`。`resonance` 与 `tags` 只读配置，谁都不依赖。
+//! `boot → session + levels`、`reversal → tags + session`。
+//! `resonance` 与 `tags` 只读配置，谁都不依赖。
 
 mod boot;
 mod levels;
 mod power;
 mod preview;
 mod resonance;
+mod reversal;
 mod session;
 mod tags;
 
@@ -57,6 +60,16 @@ pub struct RunPlugin;
 impl Plugin for RunPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(Startup, boot::init_session)
-            .add_systems(OnExit(crate::state::AppState::Reward), levels::sync_levels);
+            .add_systems(OnExit(crate::state::AppState::Reward), levels::sync_levels)
+            // 开战前结算一次倒转，**紧接着**把等级写进阵容。
+            //
+            // 两步必须 `chain`：`resolve_reversal` 只改 `Session` 上的累积量，
+            // 真正落到 `GodEntry::level` 的是 `sync_levels`。少这一步，
+            // 玩家会在整备页看到"全队 +6 级"的日志，而这一场战斗用的还是旧等级
+            // ——症状是"涨了但打起来没变"，且只持续一场。
+            .add_systems(
+                OnExit(crate::state::AppState::Ready),
+                (reversal::resolve_reversal, levels::sync_levels).chain(),
+            );
     }
 }

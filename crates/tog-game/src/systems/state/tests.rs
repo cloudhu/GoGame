@@ -172,6 +172,8 @@ fn 结算之后按当前波决定去哪() {
         rallied: false,
         round_no: None,
         xp_round: 0,
+        reversal_levels: 0,
+        reversal_done: None,
     };
 
     // ① 刚建成：还有当前波 → 回整备接着打。

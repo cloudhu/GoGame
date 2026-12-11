@@ -342,7 +342,7 @@ pub fn apply_stat(unit: &mut Unit, stat: TagStat, pct: f32) {
 /// 为什么可以叫随机、又不违反零随机：它只依赖输入，不依赖时间或系统熵。
 /// 同一套阵容、同一个房号，重打一百次点着的是同一条链——
 /// 玩家可以复盘，也可以据此布阵。
-fn mix(seed: u32) -> u32 {
+pub(crate) fn mix(seed: u32) -> u32 {
     let mut x = seed.wrapping_add(0x9e37_79b9);
     x ^= x >> 16;
     x = x.wrapping_mul(0x7feb_352d);

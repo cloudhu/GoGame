@@ -767,6 +767,8 @@ fn 出牌请求能走完整条链路() {
         rallied: false,
         round_no: None,
         xp_round: 0,
+        reversal_levels: 0,
+        reversal_done: None,
     };
 
     let (roster, mut hand, _pool) = fixture(6, 2);

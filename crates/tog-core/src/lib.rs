@@ -28,6 +28,8 @@
 //! - [`gear`]：装备运行时（整场加成 + 条件触发），把"每 N 次攻击"变成引擎执行的东西
 //! - [`arts`]：战技（每尊神自带的一门条件触发），把"32 尊神只有 6 种打法"补上第三样东西
 //! - [`run`]：单局推进（房 → 波 → 香火 → 全队等级），把"再打一场"变成"打到下一房"
+//! - [`synergy`]：战斗内的词条连携（开战那一刻谁点亮谁）
+//! - [`reversal`]：整备阶段的倒转链（跨回合滚等级，对标「三分倒转」）
 
 #![forbid(unsafe_code)]
 // 模块与公开类型均有文档；字段级 missing_docs 在原型阶段只会淹没真实警告，
@@ -40,6 +42,7 @@ pub mod gear;
 pub mod level;
 pub mod pilot;
 pub mod power;
+pub mod reversal;
 pub mod role;
 pub mod rules;
 pub mod run;
@@ -59,6 +62,9 @@ pub use level::{
 };
 pub use pilot::{Draft, LevelUp, MAX_LEVEL, PilotError, PilotProgress};
 pub use power::PowerModel;
+pub use reversal::{
+    ChainRole, ChainRoles, ChainUnit, ReversalError, ReversalEvent, ReversalOutcome, ReversalRules,
+};
 pub use role::{BattleRole, Func, Reach};
 pub use rules::Rules;
 pub use run::{Outcome, RoomKind, Run, RunError, Step, WaveSpec, resonance_mult};

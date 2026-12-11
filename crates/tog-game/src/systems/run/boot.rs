@@ -61,6 +61,8 @@ pub(crate) fn init_session(
         rallied: false,
         round_no: None,
         xp_round: 0,
+        reversal_levels: 0,
+        reversal_done: None,
     };
     // 建局之后**当场**把等级写进阵容。
     //

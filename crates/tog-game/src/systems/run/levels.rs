@@ -42,6 +42,8 @@ pub fn apply_levels(roster: &mut Roster, session: &Session, rules: &Rules) {
     // 香火加成是全队普涨的那一份；个人等级（阶位 + 合成）才是玩家挣来的。
     // 两者分开相加，合成的 24 级才不会被"新买的也白拿 19 级"稀释掉。
     let faith = session.run.level();
+    // 第三条线：倒转链攒下的等级。它与前两条分开，理由见 `Session::reversal_levels`。
+    let reversal = session.reversal_levels;
     let max = rules.level.range().max;
     // 先把账本读成一张"该写成什么"的清单，再一次性写回：这样账本与英雄
     // 不会在循环中途互相看见对方的半截状态，也就不必靠借用检查器来提醒。
@@ -62,7 +64,7 @@ pub fn apply_levels(roster: &mut Roster, session: &Session, rules: &Rules) {
                 god.id,
                 state.merges(),
                 state.awake,
-                faith.saturating_add(own).min(max),
+                faith.saturating_add(own).saturating_add(reversal).min(max),
             )
         })
         .collect();
